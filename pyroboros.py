@@ -1,0 +1,2839 @@
+#!/usr/bin/env python3
+"""Pyroboros -- a Python interpreter written in Python, from scratch.
+
+No ast, no tokenize, no eval/exec/compile: the lexer, parser and
+evaluator below are all hand-written.  The host Python only provides
+primitive values (int, str, list, ...) and the standard library.
+
+The long-term goal is self-hosting: Pyroboros running Pyroboros.
+"""
+
+import builtins as _host_builtins
+import importlib
+import os
+import sys
+
+VERSION = "0.1.0"
+
+
+class PyroborosError(Exception):
+    """Syntax / runtime error in the interpreted program."""
+
+    def __init__(self, message, line=None, filename=None):
+        super().__init__(message)
+        self.message = message
+        self.line = line
+        self.filename = filename
+
+
+class _Return(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+class _Break(Exception):
+    pass
+
+
+class _Continue(Exception):
+    pass
+
+
+class _Raise(Exception):
+    """A user-level exception travelling through the interpreter."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+# --------------------------------------------------------------------------
+# Lexer
+# --------------------------------------------------------------------------
+
+KEYWORDS = {
+    "False", "None", "True", "and", "as", "assert", "async", "await",
+    "break", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with", "yield",
+}
+
+OPERATORS = [
+    "**=", "//=", "<<=", ">>=", "...", "->", ":=", "==", "!=", "<=", ">=",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "//", "<<", ">>",
+    "+", "-", "*", "/", "%", "&", "|", "^", "~", "<", ">", "=", "(", ")",
+    "[", "]", "{", "}", ",", ":", ".", ";", "@",
+]
+
+
+class Token:
+    __slots__ = ("kind", "value", "line")
+
+    def __init__(self, kind, value, line):
+        self.kind = kind      # NAME NUMBER STRING OP NEWLINE INDENT DEDENT EOF
+        self.value = value
+        self.line = line
+
+    def __repr__(self):
+        return "Token(%s, %r, line %d)" % (self.kind, self.value, self.line)
+
+
+_ESCAPES = {
+    "n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"',
+    "a": "\a", "b": "\b", "f": "\f", "v": "\v", "0": "\0",
+}
+
+
+def _decode_escapes(text, line, filename):
+    out = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch != "\\" or i + 1 >= len(text):
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt == "\n":
+            i += 2
+        elif nxt in _ESCAPES:
+            out.append(_ESCAPES[nxt])
+            i += 2
+        elif nxt == "x":
+            out.append(chr(int(text[i + 2:i + 4], 16)))
+            i += 4
+        elif nxt == "u":
+            out.append(chr(int(text[i + 2:i + 6], 16)))
+            i += 6
+        elif nxt == "U":
+            out.append(chr(int(text[i + 2:i + 10], 16)))
+            i += 10
+        elif nxt == "N" and i + 2 < len(text) and text[i + 2] == "{":
+            end = text.find("}", i + 3)
+            import unicodedata
+            out.append(unicodedata.lookup(text[i + 3:end]))
+            i = end + 1
+        else:
+            out.append("\\" + nxt)
+            i += 2
+    return "".join(out)
+
+
+class Lexer:
+    def __init__(self, source, filename="<pyroboros>"):
+        self.src = source.replace("\r\n", "\n").replace("\r", "\n")
+        self.filename = filename
+        self.i = 0
+        self.line = 1
+        self.tokens = []
+        self.indent_stack = [0]
+        self.bracket_depth = 0
+        self.at_line_start = True
+        self.logical_line_has_tokens = False
+
+    def error(self, message):
+        raise PyroborosError(message, self.line, self.filename)
+
+    def peek_char(self, ahead=0):
+        pos = self.i + ahead
+        if pos < len(self.src):
+            return self.src[pos]
+        return ""
+
+    def emit(self, kind, value=None):
+        self.tokens.append(Token(kind, value, self.line))
+        if kind not in ("NEWLINE", "INDENT", "DEDENT"):
+            self.logical_line_has_tokens = True
+
+    def tokenize(self):
+        while self.i < len(self.src):
+            if self.at_line_start and self.bracket_depth == 0:
+                if not self._handle_indentation():
+                    continue  # blank or comment-only line, already skipped
+            ch = self.peek_char()
+            if ch in " \t\f":
+                self.i += 1
+            elif ch == "#":
+                self._skip_comment()
+            elif ch == "\\" and self.peek_char(1) == "\n":
+                self.i += 2
+                self.line += 1
+            elif ch == "\n":
+                self.i += 1
+                self.line += 1
+                self.at_line_start = True
+                if self.bracket_depth == 0 and self.logical_line_has_tokens:
+                    self.emit("NEWLINE")
+                    self.logical_line_has_tokens = False
+            elif ch == ";":
+                self.i += 1
+                if self.bracket_depth == 0:
+                    self.emit("NEWLINE")
+                    self.logical_line_has_tokens = False
+            elif ch.isdigit() or (ch == "." and self.peek_char(1).isdigit()):
+                self._lex_number()
+            elif ch in "\"'" or (ch in "fFrRbB" and self._string_prefix_ahead()):
+                self._lex_string()
+            elif ch == "_" or ch.isalpha():
+                self._lex_name()
+            else:
+                self._lex_operator()
+            if ch != "\n":
+                self.at_line_start = False
+        if self.logical_line_has_tokens:
+            self.emit("NEWLINE")
+        while len(self.indent_stack) > 1:
+            self.indent_stack.pop()
+            self.emit("DEDENT")
+        self.emit("EOF")
+        return self.tokens
+
+    def _handle_indentation(self):
+        """Measure indentation. Return False if the line is blank/comment."""
+        start = self.i
+        indent = 0
+        while self.peek_char() in (" ", "\t"):
+            indent += 8 if self.peek_char() == "\t" else 1
+            self.i += 1
+        ch = self.peek_char()
+        if ch in ("", "\n", "#"):
+            # Blank or comment-only line: skip it entirely.
+            while self.peek_char() not in ("", "\n"):
+                self.i += 1
+            if self.peek_char() == "\n":
+                self.i += 1
+                self.line += 1
+            self.at_line_start = True
+            return False
+        if indent > self.indent_stack[-1]:
+            self.indent_stack.append(indent)
+            self.emit("INDENT")
+        elif indent < self.indent_stack[-1]:
+            while len(self.indent_stack) > 1 and indent < self.indent_stack[-1]:
+                self.indent_stack.pop()
+                self.emit("DEDENT")
+            if indent != self.indent_stack[-1]:
+                self.error("IndentationError: unindent does not match")
+        return True
+
+    def _skip_comment(self):
+        while self.peek_char() not in ("", "\n"):
+            self.i += 1
+
+    def _string_prefix_ahead(self):
+        j = self.i
+        while j < len(self.src) and self.src[j] in "fFrRbB":
+            j += 1
+        return j < len(self.src) and self.src[j] in "\"'"
+
+    def _lex_name(self):
+        start = self.i
+        while True:
+            ch = self.peek_char()
+            if ch == "_" or ch.isalnum():
+                self.i += 1
+            else:
+                break
+        self.emit("NAME", self.src[start:self.i])
+
+    def _lex_number(self):
+        start = self.i
+        src = self.src
+        if src[self.i:self.i + 2].lower() in ("0x", "0o", "0b"):
+            self.i += 2
+            while self.peek_char() and (self.peek_char().isalnum()
+                                        or self.peek_char() == "_"):
+                self.i += 1
+            text = src[start:self.i].replace("_", "")
+            self.emit("NUMBER", int(text, 0))
+            return
+        seen_dot = False
+        seen_exp = False
+        while True:
+            ch = self.peek_char()
+            if ch.isdigit() or ch == "_":
+                self.i += 1
+            elif ch == "." and not seen_dot and not seen_exp:
+                # A dot only belongs to the number if a digit follows,
+                # so that "1 .real" and "x = 1; y = x.bit_length" work.
+                if self.peek_char(1).isdigit() or start == self.i:
+                    seen_dot = True
+                    self.i += 1
+                else:
+                    break
+            elif ch in "eE" and not seen_exp:
+                seen_exp = True
+                self.i += 1
+                if self.peek_char() in "+-":
+                    self.i += 1
+            else:
+                break
+        text = src[start:self.i].replace("_", "")
+        if self.peek_char() and self.peek_char() in "jJ":
+            self.i += 1
+            self.emit("NUMBER", complex(text + "j"))
+        elif seen_dot or seen_exp:
+            self.emit("NUMBER", float(text))
+        else:
+            self.emit("NUMBER", int(text))
+
+    def _lex_string(self):
+        prefix = ""
+        while self.peek_char() in "fFrRbB" and self._string_prefix_ahead():
+            prefix += self.peek_char().lower()
+            self.i += 1
+        quote = self.peek_char()
+        start_line = self.line
+        triple = self.src[self.i:self.i + 3] == quote * 3
+        self.i += 3 if triple else 1
+        chars = []
+        while True:
+            ch = self.peek_char()
+            if ch == "":
+                self.error("SyntaxError: unterminated string")
+            if triple and self.src[self.i:self.i + 3] == quote * 3:
+                self.i += 3
+                break
+            if not triple and ch == quote:
+                self.i += 1
+                break
+            if not triple and ch == "\n":
+                self.error("SyntaxError: unterminated string")
+            if ch == "\\" and "r" not in prefix:
+                # Keep the escape pair for _decode_escapes, but an escaped
+                # quote must not end the string.
+                chars.append(ch)
+                if self.peek_char(1):
+                    if self.peek_char(1) == "\n":
+                        self.line += 1
+                    chars.append(self.peek_char(1))
+                    self.i += 2
+                else:
+                    self.i += 1
+                continue
+            if ch == "\n":
+                self.line += 1
+            chars.append(ch)
+            self.i += 1
+        raw = "".join(chars)
+        if "f" in prefix:
+            self.tokens.append(Token("STRING", ("f", raw), start_line))
+            self.logical_line_has_tokens = True
+        elif "b" in prefix:
+            value = _decode_escapes(raw, start_line, self.filename)
+            self.tokens.append(
+                Token("STRING", value.encode("latin-1"), start_line))
+            self.logical_line_has_tokens = True
+        elif "r" in prefix:
+            self.tokens.append(Token("STRING", raw, start_line))
+            self.logical_line_has_tokens = True
+        else:
+            value = _decode_escapes(raw, start_line, self.filename)
+            self.tokens.append(Token("STRING", value, start_line))
+            self.logical_line_has_tokens = True
+
+    def _lex_operator(self):
+        for op in OPERATORS:
+            if self.src.startswith(op, self.i):
+                self.i += len(op)
+                if op in "([{":
+                    self.bracket_depth += 1
+                elif op in ")]}":
+                    self.bracket_depth -= 1
+                    if self.bracket_depth < 0:
+                        self.error("SyntaxError: unmatched %r" % op)
+                self.emit("OP", op)
+                return
+        self.error("SyntaxError: unexpected character %r" % self.peek_char())
+
+
+
+# --------------------------------------------------------------------------
+# Parser (recursive descent + precedence climbing)
+# --------------------------------------------------------------------------
+
+class Node:
+    __slots__ = ("kind", "line", "fields")
+
+    def __init__(self, kind, line=0, **fields):
+        self.kind = kind
+        self.line = line
+        self.fields = fields
+
+    def __getattr__(self, name):
+        try:
+            return self.fields[name]
+        except KeyError:
+            raise AttributeError(name)
+
+
+class Parser:
+    def __init__(self, tokens, filename="<pyroboros>"):
+        self.tokens = tokens
+        self.pos = 0
+        self.filename = filename
+
+    # -- token helpers ------------------------------------------------------
+    def peek(self, ahead=0):
+        idx = min(self.pos + ahead, len(self.tokens) - 1)
+        return self.tokens[idx]
+
+    def advance(self):
+        tok = self.tokens[self.pos]
+        if self.pos < len(self.tokens) - 1:
+            self.pos += 1
+        return tok
+
+    def at_op(self, *ops):
+        tok = self.peek()
+        return tok.kind == "OP" and tok.value in ops
+
+    def at_name(self, *names):
+        tok = self.peek()
+        return tok.kind == "NAME" and tok.value in names
+
+    def at_kind(self, *kinds):
+        return self.peek().kind in kinds
+
+    def accept_op(self, *ops):
+        if self.at_op(*ops):
+            return self.advance()
+        return None
+
+    def accept_name(self, *names):
+        if self.at_name(*names):
+            return self.advance()
+        return None
+
+    def expect_op(self, op):
+        if not self.at_op(op):
+            self.error("expected %r, got %r" % (op, self.peek().value))
+        return self.advance()
+
+    def expect_name(self, name=None):
+        tok = self.peek()
+        if tok.kind != "NAME" or (name and tok.value != name):
+            self.error("expected %s, got %r" % (name or "a name", tok.value))
+        return self.advance()
+
+    def error(self, message):
+        tok = self.peek()
+        raise PyroborosError("SyntaxError: " + message, tok.line,
+                             self.filename)
+
+    # -- program / statements ----------------------------------------------
+    def parse_program(self):
+        body = []
+        while not self.at_kind("EOF"):
+            if self.at_kind("NEWLINE"):
+                self.advance()
+                continue
+            body.extend(self.parse_statement())
+        return Node("module", 1, body=body)
+
+    def parse_statement(self):
+        tok = self.peek()
+        if tok.kind == "OP" and tok.value == "@":
+            decorators = []
+            while self.accept_op("@"):
+                decorators.append(self.parse_expression())
+                if not self.at_kind("NEWLINE"):
+                    self.error("expected newline after decorator")
+                self.advance()
+            stmt = self.parse_statement()[0]
+            if stmt.kind not in ("def", "class"):
+                self.error("decorator only allowed on def/class")
+            stmt.fields["decorators"] = decorators
+            return [stmt]
+        if tok.kind == "NAME":
+            word = tok.value
+            if word == "def":
+                return [self.parse_def()]
+            if word == "class":
+                return [self.parse_class()]
+            if word == "if":
+                return [self.parse_if()]
+            if word == "while":
+                return [self.parse_while()]
+            if word == "for":
+                return [self.parse_for()]
+            if word == "try":
+                return [self.parse_try()]
+            if word == "with":
+                return [self.parse_with()]
+            if word == "async":
+                self.error("async is not supported yet in Pyroboros")
+        stmt = self.parse_simple_statement()
+        if self.at_kind("NEWLINE"):
+            self.advance()
+        elif not self.at_kind("EOF", "DEDENT"):
+            self.error("expected end of line, got %r" % self.peek().value)
+        return [stmt]
+
+    def parse_suite(self):
+        """The body after a colon: inline statement(s) or indented block."""
+        if self.at_kind("NEWLINE"):
+            self.advance()
+            if not self.at_kind("INDENT"):
+                self.error("expected an indented block")
+            self.advance()
+            body = []
+            while not self.at_kind("DEDENT", "EOF"):
+                if self.at_kind("NEWLINE"):
+                    self.advance()
+                    continue
+                body.extend(self.parse_statement())
+            self.advance()  # DEDENT
+            return body
+        body = [self.parse_simple_statement()]
+        # Inline compound statements are not allowed, like real Python.
+        if self.at_kind("NEWLINE"):
+            self.advance()
+        return body
+
+    def parse_simple_statement(self):
+        tok = self.peek()
+        if tok.kind == "NAME":
+            word = tok.value
+            if word == "return":
+                self.advance()
+                if self.at_kind("NEWLINE", "EOF", "DEDENT"):
+                    return Node("return", tok.line, value=None)
+                return Node("return", tok.line,
+                            value=self.parse_expression_list())
+            if word == "break":
+                self.advance()
+                return Node("break", tok.line)
+            if word == "continue":
+                self.advance()
+                return Node("continue", tok.line)
+            if word == "pass":
+                self.advance()
+                return Node("pass", tok.line)
+            if word == "raise":
+                self.advance()
+                if self.at_kind("NEWLINE", "EOF", "DEDENT"):
+                    return Node("raise", tok.line, value=None)
+                value = self.parse_expression()
+                if self.accept_name("from"):
+                    self.parse_expression()  # cause: parsed, not chained yet
+                return Node("raise", tok.line, value=value)
+            if word == "assert":
+                self.advance()
+                test = self.parse_expression()
+                msg = None
+                if self.accept_op(","):
+                    msg = self.parse_expression()
+                return Node("assert", tok.line, test=test, msg=msg)
+            if word in ("global", "nonlocal"):
+                self.advance()
+                names = [self.expect_name().value]
+                while self.accept_op(","):
+                    names.append(self.expect_name().value)
+                return Node(word, tok.line, names=names)
+            if word == "del":
+                self.advance()
+                targets = [self.parse_postfix()]
+                while self.accept_op(","):
+                    targets.append(self.parse_postfix())
+                return Node("del", tok.line, targets=targets)
+            if word == "import":
+                return self.parse_import()
+            if word == "from":
+                return self.parse_from_import()
+            if word == "yield":
+                self.error("yield/generators are not supported yet")
+        # Annotated assignment:  x: int = 1
+        if (tok.kind == "NAME" and tok.value not in KEYWORDS
+                and self.peek(1).kind == "OP" and self.peek(1).value == ":"):
+            self.advance()
+            self.advance()
+            self.parse_expression()  # annotation, evaluated nowhere
+            if self.accept_op("="):
+                return Node("assign", tok.line,
+                            targets=[Node("name", tok.line, id=tok.value)],
+                            value=self.parse_expression_list())
+            return Node("pass", tok.line)
+        # Expression / assignment.
+        first = self.parse_expression()
+        targets = [first]
+        while self.at_op(","):
+            # Could be a tuple display or a tuple target.
+            self.advance()
+            if self.at_kind("NEWLINE", "EOF", "DEDENT") or self.at_op("="):
+                break
+            targets.append(self.parse_expression())
+        if len(targets) > 1:
+            first = Node("tuple", tok.line, elts=targets)
+            targets = [first]
+        if self.at_op("=", "+=", "-=", "*=", "/=", "//=", "%=", "**=",
+                      "&=", "|=", "^=", "<<=", ">>="):
+            op = self.advance().value
+            if op == "=":
+                all_targets = [first]
+                value = self.parse_expression_list()
+                while self.at_op("="):
+                    # chained assignment a = b = 1: previous value was a target
+                    all_targets.append(value)
+                    self.advance()
+                    value = self.parse_expression_list()
+                return Node("assign", tok.line, targets=all_targets,
+                            value=value)
+            return Node("augassign", tok.line, target=first, op=op[:-1],
+                        value=self.parse_expression_list())
+        return Node("expr", tok.line, value=first)
+
+    def parse_expression_list(self):
+        first = self.parse_expression()
+        if not self.at_op(","):
+            return first
+        elts = [first]
+        while self.accept_op(","):
+            if self.at_kind("NEWLINE", "EOF", "DEDENT") or self.at_op("=", ")",
+                                                                      "]", "}"):
+                break
+            elts.append(self.parse_expression())
+        return Node("tuple", first.line, elts=elts)
+
+    def parse_import(self):
+        tok = self.advance()  # import
+        names = []
+        while True:
+            parts = [self.expect_name().value]
+            while self.accept_op("."):
+                parts.append(self.expect_name().value)
+            alias = None
+            if self.accept_name("as"):
+                alias = self.expect_name().value
+            names.append((".".join(parts), alias))
+            if not self.accept_op(","):
+                break
+        return Node("import", tok.line, names=names)
+
+    def parse_from_import(self):
+        tok = self.advance()  # from
+        level = 0
+        while self.accept_op("."):
+            level += 1
+        if self.accept_op("..."):
+            level += 3
+        module = ""
+        if self.peek().kind == "NAME" and self.peek().value != "import":
+            parts = [self.advance().value]
+            while self.accept_op("."):
+                parts.append(self.expect_name().value)
+            module = ".".join(parts)
+        self.expect_name("import")
+        names = []
+        star = False
+        paren = bool(self.accept_op("("))
+        while True:
+            if self.accept_op("*"):
+                star = True
+            else:
+                name = self.expect_name().value
+                alias = None
+                if self.accept_name("as"):
+                    alias = self.expect_name().value
+                names.append((name, alias))
+            if not self.accept_op(","):
+                break
+            if paren and self.at_op(")"):
+                break
+        if paren:
+            self.expect_op(")")
+        return Node("fromimport", tok.line, module=module, level=level,
+                    names=names, star=star)
+
+    def parse_params(self):
+        """Parse a parameter list; current token is '('. Returns dict."""
+        self.expect_op("(")
+        params = {"posonly": [], "args": [], "defaults": {},
+                  "vararg": None, "kwonly": [], "kwdefaults": {},
+                  "kwarg": None}
+        seen_star = False
+        while not self.at_op(")"):
+            if self.accept_op("/"):
+                params["posonly"] = params["args"]
+                params["args"] = []
+            elif self.accept_op("**"):
+                params["kwarg"] = self.expect_name().value
+            elif self.accept_op("*"):
+                seen_star = True
+                if self.peek().kind == "NAME":
+                    params["vararg"] = self.advance().value
+            else:
+                name = self.expect_name().value
+                if self.accept_op(":"):
+                    self.parse_expression()  # annotation
+                default = None
+                if self.accept_op("="):
+                    default = self.parse_expression()
+                if seen_star:
+                    params["kwonly"].append(name)
+                    if default is not None:
+                        params["kwdefaults"][name] = default
+                else:
+                    params["args"].append(name)
+                    if default is not None:
+                        params["defaults"][name] = default
+            if not self.accept_op(","):
+                break
+        self.expect_op(")")
+        return params
+
+    def parse_def(self):
+        tok = self.advance()  # def
+        name = self.expect_name().value
+        params = self.parse_params()
+        if self.accept_op("->"):
+            self.parse_expression()  # return annotation
+        self.expect_op(":")
+        body = self.parse_suite()
+        return Node("def", tok.line, name=name, params=params, body=body,
+                    decorators=[])
+
+    def parse_class(self):
+        tok = self.advance()  # class
+        name = self.expect_name().value
+        bases = []
+        if self.accept_op("("):
+            while not self.at_op(")"):
+                if self.peek().kind == "NAME" and self.peek(1).value == "=":
+                    self.advance()
+                    self.advance()
+                    self.parse_expression()  # e.g. metaclass=... ignored
+                else:
+                    bases.append(self.parse_expression())
+                if not self.accept_op(","):
+                    break
+            self.expect_op(")")
+        self.expect_op(":")
+        body = self.parse_suite()
+        return Node("class", tok.line, name=name, bases=bases, body=body,
+                    decorators=[])
+
+    def parse_if(self):
+        tok = self.advance()  # if / elif handled by caller recursion
+        test = self.parse_expression()
+        self.expect_op(":")
+        body = self.parse_suite()
+        orelse = []
+        if self.at_name("elif"):
+            orelse = [self.parse_if()]
+        elif self.accept_name("else"):
+            self.expect_op(":")
+            orelse = self.parse_suite()
+        return Node("if", tok.line, test=test, body=body, orelse=orelse)
+
+    def parse_while(self):
+        tok = self.advance()
+        test = self.parse_expression()
+        self.expect_op(":")
+        body = self.parse_suite()
+        orelse = []
+        if self.accept_name("else"):
+            self.expect_op(":")
+            orelse = self.parse_suite()
+        return Node("while", tok.line, test=test, body=body, orelse=orelse)
+
+    def parse_target_list(self):
+        targets = [self.parse_postfix()]
+        while self.accept_op(","):
+            if self.at_name("in") or self.at_op(")", "]", ":"):
+                break
+            targets.append(self.parse_postfix())
+        if len(targets) == 1:
+            return targets[0]
+        return Node("tuple", targets[0].line, elts=targets)
+
+    def parse_for(self):
+        tok = self.advance()
+        target = self.parse_target_list()
+        self.expect_name("in")
+        iterable = self.parse_expression_list()
+        self.expect_op(":")
+        body = self.parse_suite()
+        orelse = []
+        if self.accept_name("else"):
+            self.expect_op(":")
+            orelse = self.parse_suite()
+        return Node("for", tok.line, target=target, iter=iterable, body=body,
+                    orelse=orelse)
+
+    def parse_try(self):
+        tok = self.advance()
+        self.expect_op(":")
+        body = self.parse_suite()
+        handlers = []
+        orelse = []
+        finalbody = []
+        while self.at_name("except"):
+            htok = self.advance()
+            exc_type = None
+            exc_name = None
+            if not self.at_op(":"):
+                exc_type = self.parse_expression()
+                if self.accept_name("as"):
+                    exc_name = self.expect_name().value
+            self.expect_op(":")
+            handlers.append(Node("handler", htok.line, type=exc_type,
+                                 name=exc_name, body=self.parse_suite()))
+        if self.accept_name("else"):
+            self.expect_op(":")
+            orelse = self.parse_suite()
+        if self.accept_name("finally"):
+            self.expect_op(":")
+            finalbody = self.parse_suite()
+        if not handlers and not finalbody:
+            self.error("try needs except or finally")
+        return Node("try", tok.line, body=body, handlers=handlers,
+                    orelse=orelse, finalbody=finalbody)
+
+    def parse_with(self):
+        tok = self.advance()
+        items = []
+        while True:
+            context = self.parse_expression()
+            target = None
+            if self.accept_name("as"):
+                target = self.parse_target_list()
+            items.append((context, target))
+            if not self.accept_op(","):
+                break
+        self.expect_op(":")
+        return Node("with", tok.line, items=items, body=self.parse_suite())
+
+    # -- expressions ---------------------------------------------------------
+    def parse_expression(self):
+        if self.at_name("lambda"):
+            tok = self.advance()
+            params = {"posonly": [], "args": [], "defaults": {},
+                      "vararg": None, "kwonly": [], "kwdefaults": {},
+                      "kwarg": None}
+            seen_star = False
+            while not self.at_op(":"):
+                if self.accept_op("**"):
+                    params["kwarg"] = self.expect_name().value
+                elif self.accept_op("*"):
+                    seen_star = True
+                    if self.peek().kind == "NAME":
+                        params["vararg"] = self.advance().value
+                else:
+                    name = self.expect_name().value
+                    default = None
+                    if self.accept_op("="):
+                        default = self.parse_expression()
+                    if seen_star:
+                        params["kwonly"].append(name)
+                        if default is not None:
+                            params["kwdefaults"][name] = default
+                    else:
+                        params["args"].append(name)
+                        if default is not None:
+                            params["defaults"][name] = default
+                if not self.accept_op(","):
+                    break
+            self.expect_op(":")
+            body = [Node("return", tok.line, value=self.parse_expression())]
+            return Node("lambda", tok.line, params=params, body=body)
+        expr = self.parse_or()
+        if self.at_name("if"):
+            tok = self.advance()
+            test = self.parse_or()
+            self.expect_name("else")
+            orelse = self.parse_expression()
+            return Node("ifexp", tok.line, test=test, body=expr,
+                        orelse=orelse)
+        return expr
+
+    def parse_or(self):
+        expr = self.parse_and()
+        while self.at_name("or"):
+            tok = self.advance()
+            expr = Node("boolop", tok.line, op="or", left=expr,
+                        right=self.parse_and())
+        return expr
+
+    def parse_and(self):
+        expr = self.parse_not()
+        while self.at_name("and"):
+            tok = self.advance()
+            expr = Node("boolop", tok.line, op="and", left=expr,
+                        right=self.parse_not())
+        return expr
+
+    def parse_not(self):
+        if self.at_name("not"):
+            tok = self.advance()
+            return Node("unary", tok.line, op="not",
+                        operand=self.parse_not())
+        return self.parse_comparison()
+
+    def parse_comparison(self):
+        expr = self.parse_bitor()
+        ops = []
+        comparators = []
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value in ("==", "!=", "<", "<=",
+                                                  ">", ">="):
+                self.advance()
+                ops.append(tok.value)
+            elif self.at_name("in"):
+                self.advance()
+                ops.append("in")
+            elif self.at_name("is"):
+                self.advance()
+                if self.accept_name("not"):
+                    ops.append("is not")
+                else:
+                    ops.append("is")
+            elif self.at_name("not") and self.peek(1).value == "in":
+                self.advance()
+                self.advance()
+                ops.append("not in")
+            else:
+                break
+            comparators.append(self.parse_bitor())
+        if ops:
+            return Node("compare", expr.line, left=expr, ops=ops,
+                        comparators=comparators)
+        return expr
+
+    def _binary_level(self, sub, ops):
+        expr = sub()
+        while self.at_op(*ops):
+            tok = self.advance()
+            expr = Node("binop", tok.line, op=tok.value, left=expr,
+                        right=sub())
+        return expr
+
+    def parse_bitor(self):
+        return self._binary_level(self.parse_bitxor, ("|",))
+
+    def parse_bitxor(self):
+        return self._binary_level(self.parse_bitand, ("^",))
+
+    def parse_bitand(self):
+        return self._binary_level(self.parse_shift, ("&",))
+
+    def parse_shift(self):
+        return self._binary_level(self.parse_arith, ("<<", ">>"))
+
+    def parse_arith(self):
+        return self._binary_level(self.parse_term, ("+", "-"))
+
+    def parse_term(self):
+        return self._binary_level(self.parse_factor,
+                                  ("*", "@", "/", "//", "%"))
+
+    def parse_factor(self):
+        if self.at_op("+", "-", "~"):
+            tok = self.advance()
+            return Node("unary", tok.line, op=tok.value,
+                        operand=self.parse_factor())
+        if self.at_name("await"):
+            self.error("await is not supported yet in Pyroboros")
+        return self.parse_power()
+
+    def parse_power(self):
+        expr = self.parse_postfix()
+        if self.at_op("**"):
+            tok = self.advance()
+            expr = Node("binop", tok.line, op="**", left=expr,
+                        right=self.parse_factor())
+        return expr
+
+    def parse_postfix(self):
+        expr = self.parse_atom()
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value == ".":
+                self.advance()
+                name = self.expect_name().value
+                expr = Node("attr", tok.line, value=expr, attr=name)
+            elif tok.kind == "OP" and tok.value == "(":
+                args, kwargs = self.parse_call_args()
+                expr = Node("call", tok.line, func=expr, args=args,
+                            kwargs=kwargs)
+            elif tok.kind == "OP" and tok.value == "[":
+                self.advance()
+                index = self.parse_subscript()
+                self.expect_op("]")
+                expr = Node("subscript", tok.line, value=expr, slice=index)
+            else:
+                return expr
+
+    def parse_call_args(self):
+        self.expect_op("(")
+        args = []
+        kwargs = []
+        while not self.at_op(")"):
+            if self.accept_op("**"):
+                kwargs.append((None, self.parse_expression()))
+            elif self.accept_op("*"):
+                args.append(Node("starred", self.peek().line,
+                                 value=self.parse_expression()))
+            elif (self.peek().kind == "NAME"
+                  and self.peek().value not in KEYWORDS
+                  and self.peek(1).kind == "OP"
+                  and self.peek(1).value == "="):
+                name = self.advance().value
+                self.advance()
+                kwargs.append((name, self.parse_expression()))
+            else:
+                arg = self.parse_expression()
+                if self.at_name("for"):
+                    arg = self.parse_comprehension(arg, "genexp")
+                args.append(arg)
+            if not self.accept_op(","):
+                break
+        self.expect_op(")")
+        return args, kwargs
+
+    def parse_subscript(self):
+        parts = []
+        while True:
+            if self.at_op(":"):
+                lower = None
+            else:
+                lower = self.parse_expression()
+            if self.accept_op(":"):
+                upper = None
+                step = None
+                if not self.at_op(":", ",", "]"):
+                    upper = self.parse_expression()
+                if self.accept_op(":"):
+                    if not self.at_op(",", "]"):
+                        step = self.parse_expression()
+                parts.append(Node("slice", self.peek().line, lower=lower,
+                                  upper=upper, step=step))
+            else:
+                parts.append(lower)
+            if not self.accept_op(","):
+                break
+            if self.at_op("]"):
+                break
+        if len(parts) == 1:
+            return parts[0]
+        return Node("tuple", parts[0].line, elts=parts)
+
+    def parse_comprehension(self, elt, kind):
+        generators = []
+        while self.at_name("for"):
+            tok = self.advance()
+            target = self.parse_target_list()
+            self.expect_name("in")
+            # The iterable binds looser than 'if' of the comprehension:
+            # parse an or-expression so a following 'if' is a filter.
+            iterable = self.parse_or()
+            ifs = []
+            while self.at_name("if"):
+                self.advance()
+                ifs.append(self.parse_or())
+            generators.append(Node("generator", tok.line, target=target,
+                                   iter=iterable, ifs=ifs))
+        return Node(kind, elt.line, elt=elt, generators=generators)
+
+    def parse_atom(self):
+        tok = self.peek()
+        if tok.kind == "NUMBER":
+            self.advance()
+            return Node("const", tok.line, value=tok.value)
+        if tok.kind == "STRING":
+            parts = []
+            while self.peek().kind == "STRING":
+                value = self.advance().value
+                if isinstance(value, tuple) and value[0] == "f":
+                    parts.append(self.parse_fstring(value[1], tok.line))
+                else:
+                    parts.append(Node("const", tok.line, value=value))
+            if len(parts) == 1:
+                return parts[0]
+            return Node("joinstr", tok.line, parts=parts)
+        if tok.kind == "NAME":
+            if tok.value in ("True", "False", "None"):
+                self.advance()
+                value = {"True": True, "False": False, "None": None}[tok.value]
+                return Node("const", tok.line, value=value)
+            if tok.value in KEYWORDS:
+                self.error("unexpected keyword %r" % tok.value)
+            self.advance()
+            return Node("name", tok.line, id=tok.value)
+        if tok.kind == "OP":
+            if tok.value == "...":
+                self.advance()
+                return Node("const", tok.line, value=Ellipsis)
+            if tok.value == "(":
+                self.advance()
+                if self.accept_op(")"):
+                    return Node("tuple", tok.line, elts=[])
+                if self.accept_op("*"):
+                    first = Node("starred", tok.line,
+                                 value=self.parse_expression())
+                else:
+                    first = self.parse_expression()
+                if self.at_name("for"):
+                    node = self.parse_comprehension(first, "genexp")
+                    self.expect_op(")")
+                    return node
+                if self.accept_op(","):
+                    elts = [first]
+                    while not self.at_op(")"):
+                        if self.accept_op("*"):
+                            elts.append(Node(
+                                "starred", tok.line,
+                                value=self.parse_expression()))
+                        else:
+                            elts.append(self.parse_expression())
+                        if not self.accept_op(","):
+                            break
+                    self.expect_op(")")
+                    return Node("tuple", tok.line, elts=elts)
+                self.expect_op(")")
+                return first
+            if tok.value == "[":
+                self.advance()
+                if self.accept_op("]"):
+                    return Node("list", tok.line, elts=[])
+                if self.accept_op("*"):
+                    first = Node("starred", tok.line,
+                                 value=self.parse_expression())
+                else:
+                    first = self.parse_expression()
+                if self.at_name("for"):
+                    node = self.parse_comprehension(first, "listcomp")
+                    self.expect_op("]")
+                    return node
+                elts = [first]
+                while self.accept_op(","):
+                    if self.at_op("]"):
+                        break
+                    if self.accept_op("*"):
+                        elts.append(Node("starred", tok.line,
+                                         value=self.parse_expression()))
+                    else:
+                        elts.append(self.parse_expression())
+                self.expect_op("]")
+                return Node("list", tok.line, elts=elts)
+            if tok.value == "{":
+                return self.parse_dict_or_set()
+            if tok.value == "*":
+                self.advance()
+                return Node("starred", tok.line,
+                            value=self.parse_expression())
+        self.error("unexpected %r" % (tok.value,))
+
+    def parse_dict_or_set(self):
+        tok = self.advance()  # {
+        if self.accept_op("}"):
+            return Node("dict", tok.line, keys=[], values=[])
+        if self.accept_op("**"):
+            first_key = None
+            first_value = self.parse_expression()
+            is_dict = True
+        else:
+            first = self.parse_expression()
+            if self.accept_op(":"):
+                first_key = first
+                first_value = self.parse_expression()
+                is_dict = True
+            else:
+                first_key = first
+                first_value = None
+                is_dict = False
+        if self.at_name("for"):
+            if is_dict:
+                elt = Node("dictelt", tok.line, key=first_key,
+                           value=first_value)
+                node = self.parse_comprehension(elt, "dictcomp")
+            else:
+                node = self.parse_comprehension(first_key, "setcomp")
+            self.expect_op("}")
+            return node
+        if is_dict:
+            keys = [first_key]
+            values = [first_value]
+            while self.accept_op(","):
+                if self.at_op("}"):
+                    break
+                if self.accept_op("**"):
+                    keys.append(None)
+                    values.append(self.parse_expression())
+                else:
+                    keys.append(self.parse_expression())
+                    self.expect_op(":")
+                    values.append(self.parse_expression())
+            self.expect_op("}")
+            return Node("dict", tok.line, keys=keys, values=values)
+        elts = [first_key]
+        while self.accept_op(","):
+            if self.at_op("}"):
+                break
+            if self.accept_op("*"):
+                elts.append(Node("starred", tok.line,
+                                 value=self.parse_expression()))
+            else:
+                elts.append(self.parse_expression())
+        self.expect_op("}")
+        return Node("set", tok.line, elts=elts)
+
+    def parse_fstring(self, raw, line):
+        """Turn f-string raw text into a joinstr node, parsing {expr} parts
+        with our own lexer/parser."""
+        parts = []
+        buf = []
+        i = 0
+        while i < len(raw):
+            ch = raw[i]
+            if ch == "{" and raw[i + 1:i + 2] == "{":
+                buf.append("{")
+                i += 2
+            elif ch == "}" and raw[i + 1:i + 2] == "}":
+                buf.append("}")
+                i += 2
+            elif ch == "{":
+                if buf:
+                    parts.append(Node(
+                        "const", line,
+                        value=_decode_escapes("".join(buf), line,
+                                              self.filename)))
+                    buf = []
+                depth = 1
+                j = i + 1
+                while j < len(raw) and depth:
+                    if raw[j] == "{":
+                        depth += 1
+                    elif raw[j] == "}":
+                        depth -= 1
+                    j += 1
+                inner = raw[i + 1:j - 1]
+                parts.append(self._parse_fstring_field(inner, line))
+                i = j
+            else:
+                buf.append(ch)
+                i += 1
+        if buf:
+            parts.append(Node("const", line,
+                              value=_decode_escapes("".join(buf), line,
+                                                    self.filename)))
+        if not parts:
+            return Node("const", line, value="")
+        if len(parts) == 1:
+            return parts[0]
+        return Node("joinstr", line, parts=parts)
+
+    def _parse_fstring_field(self, inner, line):
+        # Split expr [!conversion] [:format-spec] at top level.
+        depth = 0
+        split = None
+        conversion = None
+        for idx, ch in enumerate(inner):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif depth == 0 and ch == ":":
+                split = idx
+                break
+            elif depth == 0 and ch == "!" and idx + 1 < len(inner) \
+                    and inner[idx + 1] in "rsa":
+                conversion = inner[idx + 1]
+                rest = inner[idx + 2:]
+                spec = rest[1:] if rest.startswith(":") else ""
+                return self._fstring_value(inner[:idx], conversion, spec,
+                                           line)
+        if split is None:
+            return self._fstring_value(inner, None, "", line)
+        return self._fstring_value(inner[:split], None,
+                                   inner[split + 1:], line)
+
+    def _fstring_value(self, expr_src, conversion, spec, line):
+        tokens = Lexer(expr_src.strip(), self.filename).tokenize()
+        sub = Parser(tokens, self.filename)
+        expr = sub.parse_expression()
+        spec_node = None
+        if spec:
+            spec_node = self.parse_fstring(spec, line)
+        return Node("formatted", line, value=expr, conversion=conversion,
+                    spec=spec_node)
+
+
+def parse(source, filename="<pyroboros>"):
+    tokens = Lexer(source, filename).tokenize()
+    return Parser(tokens, filename).parse_program()
+
+
+# --------------------------------------------------------------------------
+# Runtime objects
+# --------------------------------------------------------------------------
+
+class Env:
+    __slots__ = ("vars", "parent", "global_names", "nonlocal_names")
+
+    def __init__(self, parent=None):
+        self.vars = {}
+        self.parent = parent
+        self.global_names = set()
+        self.nonlocal_names = set()
+
+    def root(self):
+        env = self
+        while env.parent is not None:
+            env = env.parent
+        return env
+
+    def find_env(self, name):
+        env = self
+        while env is not None:
+            if name in env.vars:
+                return env
+            env = env.parent
+        return None
+
+
+class PyFunction:
+    def __init__(self, interp, name, params, body, closure, defaults,
+                 kwdefaults):
+        self.interp = interp
+        self.name = name
+        self.params = params
+        self.body = body
+        self.closure = closure
+        self.defaults = defaults
+        self.kwdefaults = kwdefaults
+        self.owner_class = None
+        self.bound_self = None
+
+    def bind(self, instance):
+        bound = PyFunction(self.interp, self.name, self.params, self.body,
+                           self.closure, self.defaults, self.kwdefaults)
+        bound.owner_class = self.owner_class
+        bound.bound_self = instance
+        return bound
+
+    def __call__(self, *args, **kwargs):
+        # Lets host code (e.g. sorted(key=...)) call interpreted functions.
+        return self.interp.call_value(self, list(args), kwargs, None)
+
+    def __repr__(self):
+        return "<function %s>" % self.name
+
+
+class PyClass:
+    def __init__(self, name, bases, namespace):
+        self.name = name
+        self.bases = bases
+        self.namespace = namespace
+        for value in namespace.values():
+            if isinstance(value, PyFunction):
+                value.owner_class = self
+
+    def mro(self):
+        result = []
+        seen = set()
+
+        def visit(cls):
+            if id(cls) in seen:
+                return
+            seen.add(id(cls))
+            result.append(cls)
+            for base in cls.bases:
+                if isinstance(base, PyClass):
+                    visit(base)
+
+        visit(self)
+        return result
+
+    def lookup(self, name):
+        for cls in self.mro():
+            if name in cls.namespace:
+                return cls.namespace[name]
+        return None
+
+    def is_subclass_of(self, other):
+        return any(cls is other for cls in self.mro())
+
+    def __repr__(self):
+        return "<class '%s'>" % self.name
+
+
+class PyInstance:
+    def __init__(self, cls):
+        self.cls = cls
+        self.dict = {}
+
+    def __repr__(self):
+        return "<%s object>" % self.cls.name
+
+
+class PyModule:
+    def __init__(self, name, env):
+        self.name = name
+        self.env = env
+
+    def __repr__(self):
+        return "<module '%s' (pyroboros)>" % self.name
+
+
+class PySuper:
+    def __init__(self, cls, instance):
+        self.cls = cls
+        self.instance = instance
+
+
+class _StaticMethod:
+    def __init__(self, func):
+        self.func = func
+
+
+class _ClassMethod:
+    def __init__(self, func):
+        self.func = func
+
+
+class _Property:
+    def __init__(self, fget=None, fset=None, fdel=None):
+        self.fget = fget
+        self.fset = fset
+        self.fdel = fdel
+
+    def setter(self, fset):
+        return _Property(self.fget, fset, self.fdel)
+
+    def getter(self, fget):
+        return _Property(fget, self.fset, self.fdel)
+
+
+OBJECT_CLASS = PyClass("object", [], {})
+
+_BINOP_DUNDERS = {
+    "+": "__add__", "-": "__sub__", "*": "__mul__", "@": "__matmul__",
+    "/": "__truediv__", "//": "__floordiv__", "%": "__mod__",
+    "**": "__pow__", "<<": "__lshift__", ">>": "__rshift__",
+    "&": "__and__", "|": "__or__", "^": "__xor__",
+}
+_COMPARE_DUNDERS = {
+    "==": "__eq__", "!=": "__ne__", "<": "__lt__", "<=": "__le__",
+    ">": "__gt__", ">=": "__ge__",
+}
+
+
+class Interpreter:
+    def __init__(self, base_dir=None):
+        self.base_dir = base_dir or os.getcwd()
+        self.modules = {}
+        self.exception_stack = []
+        self.builtins = make_builtins(self)
+
+    # -- entry points ---------------------------------------------------------
+    def run(self, source, filename="<pyroboros>", env=None):
+        if env is None:
+            env = Env()
+            env.vars["__name__"] = "__main__"
+            env.vars["__file__"] = filename
+        tree = parse(source, filename)
+        self.filename = filename
+        self.exec_body(tree.body, env)
+        return env
+
+    def error(self, message, node=None):
+        line = node.line if node is not None else None
+        raise PyroborosError(message, line, getattr(self, "filename", None))
+
+    # -- statements -----------------------------------------------------------
+    def exec_body(self, body, env):
+        result = None
+        for stmt in body:
+            result = self.exec_stmt(stmt, env)
+        return result
+
+    def exec_stmt(self, node, env):
+        kind = node.kind
+        if kind == "expr":
+            return self.evaluate(node.value, env)
+        if kind == "pass":
+            return None
+        if kind == "assign":
+            value = self.evaluate(node.value, env)
+            for target in node.targets:
+                self.assign(target, value, env)
+            return None
+        if kind == "augassign":
+            current = self.evaluate(node.target, env)
+            value = self.evaluate(node.value, env)
+            result = self.augmented(node.op, current, value, node)
+            self.assign(node.target, result, env)
+            return None
+        if kind == "return":
+            value = self.evaluate(node.value, env) if node.value else None
+            raise _Return(value)
+        if kind == "break":
+            raise _Break()
+        if kind == "continue":
+            raise _Continue()
+        if kind == "if":
+            if self.truthy(self.evaluate(node.test, env)):
+                return self.exec_body(node.body, env)
+            return self.exec_body(node.orelse, env)
+        if kind == "while":
+            broke = False
+            while self.truthy(self.evaluate(node.test, env)):
+                try:
+                    self.exec_body(node.body, env)
+                except _Break:
+                    broke = True
+                    break
+                except _Continue:
+                    continue
+            if not broke:
+                self.exec_body(node.orelse, env)
+            return None
+        if kind == "for":
+            broke = False
+            for item in self.iterate(self.evaluate(node.iter, env), node):
+                self.assign(node.target, item, env)
+                try:
+                    self.exec_body(node.body, env)
+                except _Break:
+                    broke = True
+                    break
+                except _Continue:
+                    continue
+            if not broke:
+                self.exec_body(node.orelse, env)
+            return None
+        if kind == "def":
+            func = self.make_function(node, env, node.name)
+            for decorator in reversed(node.decorators):
+                func = self.call_value(self.evaluate(decorator, env), [func],
+                                       {}, node)
+            env.vars[node.name] = func
+            return None
+        if kind == "class":
+            bases = []
+            for base_node in node.bases:
+                base = self.evaluate(base_node, env)
+                bases.append(base)
+            if not bases:
+                bases = [OBJECT_CLASS]
+            class_env = Env(env)
+            self.exec_body(node.body, class_env)
+            cls = PyClass(node.name, bases, dict(class_env.vars))
+            for decorator in reversed(node.decorators):
+                cls = self.call_value(self.evaluate(decorator, env), [cls], {},
+                                      node)
+            env.vars[node.name] = cls
+            return None
+        if kind == "try":
+            return self.exec_try(node, env)
+        if kind == "with":
+            return self.exec_with(node, env, 0)
+        if kind == "raise":
+            if node.value is None:
+                if not self.exception_stack:
+                    self.error("RuntimeError: No active exception to "
+                               "re-raise", node)
+                raise _Raise(self.exception_stack[-1])
+            value = self.evaluate(node.value, env)
+            if isinstance(value, PyClass):
+                value = self.call_value(value, [], {}, node)
+            raise _Raise(value)
+        if kind == "assert":
+            if not self.truthy(self.evaluate(node.test, env)):
+                msg = self.evaluate(node.msg, env) if node.msg else ""
+                raise _Raise(AssertionError(msg))
+            return None
+        if kind == "global":
+            env.global_names.update(node.names)
+            return None
+        if kind == "nonlocal":
+            env.nonlocal_names.update(node.names)
+            return None
+        if kind == "del":
+            for target in node.targets:
+                self.delete(target, env)
+            return None
+        if kind == "import":
+            for dotted, alias in node.names:
+                module = self.import_module(dotted, node)
+                if alias:
+                    env.vars[alias] = module
+                else:
+                    top = dotted.split(".")[0]
+                    env.vars[top] = self.import_module(top, node)
+            return None
+        if kind == "fromimport":
+            module = self.import_module(node.module, node) \
+                if node.module else None
+            if node.star:
+                names = self.module_names(module)
+                for name in names:
+                    if not name.startswith("_"):
+                        env.vars[name] = self.get_attr(module, name, node)
+                return None
+            for name, alias in node.names:
+                try:
+                    value = self.get_attr(module, name, node)
+                except PyroborosError:
+                    # Maybe a submodule: from package import submodule
+                    value = self.import_module(
+                        (node.module + "." + name) if node.module else name,
+                        node)
+                env.vars[alias or name] = value
+            return None
+        self.error("unsupported statement %r" % kind, node)
+
+    def exec_try(self, node, env):
+        try:
+            try:
+                self.exec_body(node.body, env)
+            except (_Return, _Break, _Continue):
+                raise
+            except _Raise as exc:
+                self.handle_exception(node, env, exc.value)
+            except PyroborosError:
+                raise
+            except Exception as exc:  # host exception from primitives
+                self.handle_exception(node, env, exc)
+            else:
+                self.exec_body(node.orelse, env)
+        finally:
+            if node.finalbody:
+                self.exec_body(node.finalbody, env)
+        return None
+
+    def handle_exception(self, node, env, value):
+        for handler in node.handlers:
+            if handler.type is None:
+                matched = True
+            else:
+                exc_type = self.evaluate(handler.type, env)
+                matched = self.exception_matches(value, exc_type)
+            if matched:
+                if handler.name:
+                    env.vars[handler.name] = value
+                self.exception_stack.append(value)
+                try:
+                    self.exec_body(handler.body, env)
+                finally:
+                    self.exception_stack.pop()
+                    if handler.name:
+                        env.vars.pop(handler.name, None)
+                return
+        raise _Raise(value)
+
+    def exception_matches(self, value, exc_type):
+        if isinstance(exc_type, tuple):
+            return any(self.exception_matches(value, t) for t in exc_type)
+        if isinstance(value, PyInstance) and isinstance(exc_type, PyClass):
+            return value.cls.is_subclass_of(exc_type)
+        pyro_class = getattr(value, "_pyroboros_class", None)
+        if pyro_class is not None and isinstance(exc_type, PyClass):
+            return pyro_class.is_subclass_of(exc_type)
+        if isinstance(value, PyInstance) and isinstance(exc_type, type):
+            for klass in value.cls.mro():
+                for base in klass.bases:
+                    if isinstance(base, type) and issubclass(base, exc_type):
+                        return True
+            return False
+        if isinstance(exc_type, type):
+            return isinstance(value, exc_type)
+        return False
+
+    def exec_with(self, node, env, index):
+        if index >= len(node.items):
+            return self.exec_body(node.body, env)
+        context_node, target = node.items[index]
+        manager = self.evaluate(context_node, env)
+        enter = self.get_attr(manager, "__enter__", node)
+        value = self.call_value(enter, [], {}, node)
+        if target is not None:
+            self.assign(target, value, env)
+        exit_method = self.get_attr(manager, "__exit__", node)
+        try:
+            result = self.exec_with(node, env, index + 1)
+        except (_Return, _Break, _Continue):
+            self.call_value(exit_method, [None, None, None], {}, node)
+            raise
+        except _Raise as exc:
+            suppressed = self.call_value(
+                exit_method, [type(exc.value), exc.value, None], {}, node)
+            if not self.truthy(suppressed):
+                raise
+            return None
+        except Exception as exc:
+            suppressed = self.call_value(
+                exit_method, [type(exc), exc, None], {}, node)
+            if not self.truthy(suppressed):
+                raise
+            return None
+        self.call_value(exit_method, [None, None, None], {}, node)
+        return result
+
+    # -- functions --------------------------------------------------------------
+    def make_function(self, node, env, name):
+        defaults = {}
+        for param, default_node in node.params["defaults"].items():
+            defaults[param] = self.evaluate(default_node, env)
+        kwdefaults = {}
+        for param, default_node in node.params["kwdefaults"].items():
+            kwdefaults[param] = self.evaluate(default_node, env)
+        return PyFunction(self, name, node.params, node.body, env,
+                          defaults, kwdefaults)
+
+    def call_function(self, func, args, kwargs, node):
+        params = func.params
+        if func.bound_self is not None:
+            args = [func.bound_self] + list(args)
+        local = Env(func.closure)
+        positional = params["posonly"] + params["args"]
+        bound = {}
+        if len(args) > len(positional) and params["vararg"] is None:
+            self.error("TypeError: %s() takes %d positional arguments but "
+                       "%d were given" % (func.name, len(positional),
+                                          len(args)), node)
+        for name, value in zip(positional, args):
+            bound[name] = value
+        extra = list(args[len(positional):])
+        if params["vararg"]:
+            bound[params["vararg"]] = tuple(extra)
+        remaining_kwargs = dict(kwargs)
+        for name in params["args"]:
+            if name in remaining_kwargs:
+                if name in bound:
+                    self.error("TypeError: %s() got multiple values for "
+                               "argument %r" % (func.name, name), node)
+                bound[name] = remaining_kwargs.pop(name)
+        for name in positional:
+            if name not in bound:
+                if name in func.defaults:
+                    bound[name] = func.defaults[name]
+                else:
+                    self.error("TypeError: %s() missing required argument "
+                               "%r" % (func.name, name), node)
+        for name in params["kwonly"]:
+            if name in remaining_kwargs:
+                bound[name] = remaining_kwargs.pop(name)
+            elif name in func.kwdefaults:
+                bound[name] = func.kwdefaults[name]
+            else:
+                self.error("TypeError: %s() missing keyword-only argument "
+                           "%r" % (func.name, name), node)
+        if params["kwarg"]:
+            bound[params["kwarg"]] = remaining_kwargs
+        elif remaining_kwargs:
+            self.error("TypeError: %s() got an unexpected keyword argument "
+                       "%r" % (func.name, next(iter(remaining_kwargs))), node)
+        local.vars.update(bound)
+        if func.owner_class is not None and args:
+            owner = func.owner_class
+            first = args[0]
+
+            def _super(*a, _owner=owner, _first=first):
+                if len(a) == 0:
+                    return PySuper(_owner, _first)
+                return PySuper(a[0], a[1])
+
+            local.vars.setdefault("super", _super)
+        try:
+            self.exec_body(func.body, local)
+        except _Return as ret:
+            return ret.value
+        return None
+
+    def call_value(self, func, args, kwargs, node):
+        if isinstance(func, PyFunction):
+            return self.call_function(func, args, kwargs, node)
+        if isinstance(func, _StaticMethod):
+            return self.call_value(func.func, args, kwargs, node)
+        if isinstance(func, _ClassMethod):
+            self.error("TypeError: classmethod needs a class", node)
+        if isinstance(func, PyClass):
+            return self.instantiate(func, args, kwargs, node)
+        if isinstance(func, PyInstance):
+            call = func.cls.lookup("__call__")
+            if call is not None:
+                return self.call_value(self.bind_maybe(call, func), args,
+                                       kwargs, node)
+            self.error("TypeError: %r object is not callable"
+                       % func.cls.name, node)
+        if callable(func):
+            try:
+                return func(*args, **kwargs)
+            except _Raise:
+                raise
+            except PyroborosError:
+                raise
+            except Exception as exc:
+                raise _Raise(exc)
+        self.error("TypeError: %r object is not callable"
+                   % type(func).__name__, node)
+
+    def instantiate(self, cls, args, kwargs, node):
+        instance = PyInstance(cls)
+        # Exception subclasses keep their args like real exceptions.
+        for base in cls.bases:
+            if isinstance(base, type) and issubclass(base, BaseException):
+                instance.dict["args"] = tuple(args)
+        init = cls.lookup("__init__")
+        if init is not None:
+            result = self.call_value(self.bind_maybe(init, instance), args,
+                                     kwargs, node)
+            if result is not None:
+                self.error("TypeError: __init__() should return None", node)
+        elif (args or kwargs) and "args" not in instance.dict:
+            self.error("TypeError: %s() takes no arguments" % cls.name, node)
+        return instance
+
+    def bind_maybe(self, value, instance):
+        if isinstance(value, PyFunction):
+            return value.bind(instance)
+        if isinstance(value, _StaticMethod):
+            return value.func
+        if isinstance(value, _ClassMethod):
+            return _BoundClassMethod(self, value.func, instance.cls)
+        return value
+
+
+    # -- assignment -------------------------------------------------------------
+    def assign(self, target, value, env):
+        kind = target.kind
+        if kind == "name":
+            name = target.id
+            if name in env.global_names:
+                env.root().vars[name] = value
+            elif name in env.nonlocal_names:
+                outer = env.parent
+                while outer is not None and name not in outer.vars:
+                    outer = outer.parent
+                if outer is None:
+                    self.error("SyntaxError: no binding for nonlocal %r"
+                               % name, target)
+                outer.vars[name] = value
+            else:
+                env.vars[name] = value
+            return
+        if kind in ("tuple", "list"):
+            items = list(self.iterate(value, target))
+            starred = [i for i, e in enumerate(target.elts)
+                       if e.kind == "starred"]
+            if starred:
+                idx = starred[0]
+                before = target.elts[:idx]
+                after = target.elts[idx + 1:]
+                if len(items) < len(before) + len(after):
+                    self.error("ValueError: not enough values to unpack",
+                               target)
+                for elt, item in zip(before, items[:len(before)]):
+                    self.assign(elt, item, env)
+                middle = items[len(before):len(items) - len(after)]
+                self.assign(target.elts[idx].value, middle, env)
+                for elt, item in zip(after, items[len(items) - len(after):]):
+                    self.assign(elt, item, env)
+                return
+            if len(items) != len(target.elts):
+                self.error("ValueError: %s values to unpack (expected %d, "
+                           "got %d)" % ("too many" if len(items) >
+                                        len(target.elts) else "not enough",
+                                        len(target.elts), len(items)),
+                           target)
+            for elt, item in zip(target.elts, items):
+                self.assign(elt, item, env)
+            return
+        if kind == "attr":
+            obj = self.evaluate(target.value, env)
+            self.set_attr(obj, target.attr, value, target)
+            return
+        if kind == "subscript":
+            obj = self.evaluate(target.value, env)
+            key = self.evaluate(target.slice, env)
+            self.set_item(obj, key, value, target)
+            return
+        if kind == "starred":
+            self.assign(target.value, value, env)
+            return
+        self.error("SyntaxError: cannot assign to %s" % kind, target)
+
+    def delete(self, target, env):
+        if target.kind == "name":
+            found = env.find_env(target.id)
+            if found is None:
+                self.error("NameError: name %r is not defined" % target.id,
+                           target)
+            del found.vars[target.id]
+        elif target.kind == "attr":
+            obj = self.evaluate(target.value, env)
+            if isinstance(obj, PyInstance):
+                obj.dict.pop(target.attr, None)
+            else:
+                delattr(obj, target.attr)
+        elif target.kind == "subscript":
+            obj = self.evaluate(target.value, env)
+            del obj[self.evaluate(target.slice, env)]
+        else:
+            self.error("SyntaxError: cannot delete", target)
+
+    # -- evaluation ---------------------------------------------------------------
+    def evaluate(self, node, env):
+        kind = node.kind
+        if kind == "const":
+            return node.value
+        if kind == "name":
+            found = env.find_env(node.id)
+            if found is not None:
+                return found.vars[node.id]
+            if node.id in self.builtins:
+                return self.builtins[node.id]
+            self.error("NameError: name %r is not defined" % node.id, node)
+        if kind == "list":
+            return self.eval_display(node.elts, env)
+        if kind == "tuple":
+            return tuple(self.eval_display(node.elts, env))
+        if kind == "set":
+            return set(self.eval_display(node.elts, env))
+        if kind == "dict":
+            result = {}
+            for key_node, value_node in zip(node.keys, node.values):
+                if key_node is None:
+                    result.update(self.evaluate(value_node, env))
+                else:
+                    result[self.evaluate(key_node, env)] = \
+                        self.evaluate(value_node, env)
+            return result
+        if kind == "joinstr":
+            return "".join(self.to_str(self.evaluate(part, env))
+                           for part in node.parts)
+        if kind == "formatted":
+            value = self.evaluate(node.value, env)
+            if node.conversion == "r":
+                value = self.to_repr(value)
+            elif node.conversion == "a":
+                value = ascii(self.to_repr(value))
+            elif node.conversion == "s":
+                value = self.to_str(value)
+            spec = ""
+            if node.spec is not None:
+                spec = self.to_str(self.evaluate(node.spec, env))
+            if spec:
+                return format(value, spec)
+            return self.to_str(value)
+        if kind == "boolop":
+            left = self.evaluate(node.left, env)
+            if node.op == "or":
+                return left if self.truthy(left) else self.evaluate(node.right,
+                                                                env)
+            return self.evaluate(node.right, env) if self.truthy(left) else left
+        if kind == "unary":
+            value = self.evaluate(node.operand, env)
+            if node.op == "not":
+                return not self.truthy(value)
+            return self.unary(node.op, value, node)
+        if kind == "binop":
+            left = self.evaluate(node.left, env)
+            right = self.evaluate(node.right, env)
+            return self.binary(node.op, left, right, node)
+        if kind == "compare":
+            left = self.evaluate(node.left, env)
+            for op, comparator in zip(node.ops, node.comparators):
+                right = self.evaluate(comparator, env)
+                if not self.compare(op, left, right, node):
+                    return False
+                left = right
+            return True
+        if kind == "ifexp":
+            if self.truthy(self.evaluate(node.test, env)):
+                return self.evaluate(node.body, env)
+            return self.evaluate(node.orelse, env)
+        if kind == "call":
+            func = self.evaluate(node.func, env)
+            args = []
+            for arg_node in node.args:
+                if arg_node.kind == "starred":
+                    args.extend(self.iterate(self.evaluate(arg_node.value, env),
+                                             node))
+                else:
+                    args.append(self.evaluate(arg_node, env))
+            kwargs = {}
+            for name, value_node in node.kwargs:
+                if name is None:
+                    kwargs.update(self.evaluate(value_node, env))
+                else:
+                    kwargs[name] = self.evaluate(value_node, env)
+            return self.call_value(func, args, kwargs, node)
+        if kind == "attr":
+            return self.get_attr(self.evaluate(node.value, env), node.attr, node)
+        if kind == "subscript":
+            obj = self.evaluate(node.value, env)
+            key = self.evaluate(node.slice, env)
+            return self.get_item(obj, key, node)
+        if kind == "slice":
+            lower = self.evaluate(node.lower, env) if node.lower else None
+            upper = self.evaluate(node.upper, env) if node.upper else None
+            step = self.evaluate(node.step, env) if node.step else None
+            return slice(lower, upper, step)
+        if kind == "lambda":
+            return self.make_function(node, env, "<lambda>")
+        if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
+            return self.eval_comprehension(node, env)
+        if kind == "starred":
+            return self.evaluate(node.value, env)
+        self.error("unsupported expression %r" % kind, node)
+
+    def eval_display(self, elts, env):
+        result = []
+        for elt in elts:
+            if elt.kind == "starred":
+                result.extend(self.iterate(self.evaluate(elt.value, env), elt))
+            else:
+                result.append(self.evaluate(elt, env))
+        return result
+
+    def eval_comprehension(self, node, env):
+        comp_env = Env(env)
+        results = []
+
+        def walk(index):
+            if index >= len(node.generators):
+                if node.kind == "dictcomp":
+                    results.append((self.evaluate(node.elt.key, comp_env),
+                                    self.evaluate(node.elt.value, comp_env)))
+                else:
+                    results.append(self.evaluate(node.elt, comp_env))
+                return
+            gen = node.generators[index]
+            if index == 0:
+                iterable = self.evaluate(gen.iter, env)
+            else:
+                iterable = self.evaluate(gen.iter, comp_env)
+            for item in self.iterate(iterable, node):
+                self.assign(gen.target, item, comp_env)
+                if all(self.truthy(self.evaluate(cond, comp_env))
+                       for cond in gen.ifs):
+                    walk(index + 1)
+
+        walk(0)
+        if node.kind == "listcomp":
+            return results
+        if node.kind == "setcomp":
+            return set(results)
+        if node.kind == "dictcomp":
+            return dict(results)
+        return iter(results)  # genexp: eager for now, still iterable
+
+    # -- operators ----------------------------------------------------------------
+    def truthy(self, value):
+        if isinstance(value, PyInstance):
+            bool_method = value.cls.lookup("__bool__")
+            if bool_method is not None:
+                return bool(self.call_value(
+                    self.bind_maybe(bool_method, value), [], {}, None))
+            len_method = value.cls.lookup("__len__")
+            if len_method is not None:
+                return self.call_value(
+                    self.bind_maybe(len_method, value), [], {}, None) != 0
+            return True
+        return bool(value)
+
+    def unary(self, op, value, node):
+        if isinstance(value, PyInstance):
+            dunder = {"-": "__neg__", "+": "__pos__", "~": "__invert__"}[op]
+            method = value.cls.lookup(dunder)
+            if method is not None:
+                return self.call_value(self.bind_maybe(method, value), [],
+                                       {}, node)
+        try:
+            if op == "-":
+                return -value
+            if op == "+":
+                return +value
+            return ~value
+        except Exception as exc:
+            raise _Raise(exc)
+
+    def binary(self, op, left, right, node):
+        dunder = _BINOP_DUNDERS[op]
+        if isinstance(left, PyInstance):
+            method = left.cls.lookup(dunder)
+            if method is not None:
+                result = self.call_value(self.bind_maybe(method, left),
+                                         [right], {}, node)
+                if result is not NotImplemented:
+                    return result
+        if isinstance(right, PyInstance):
+            reflected = "__r" + dunder[2:]
+            method = right.cls.lookup(reflected)
+            if method is not None:
+                result = self.call_value(self.bind_maybe(method, right),
+                                         [left], {}, node)
+                if result is not NotImplemented:
+                    return result
+        try:
+            if op == "+":
+                return left + right
+            if op == "-":
+                return left - right
+            if op == "*":
+                return left * right
+            if op == "@":
+                return left @ right
+            if op == "/":
+                return left / right
+            if op == "//":
+                return left // right
+            if op == "%":
+                return left % right
+            if op == "**":
+                return left ** right
+            if op == "<<":
+                return left << right
+            if op == ">>":
+                return left >> right
+            if op == "&":
+                return left & right
+            if op == "|":
+                return left | right
+            if op == "^":
+                return left ^ right
+        except Exception as exc:
+            raise _Raise(exc)
+        self.error("unsupported operator %r" % op, node)
+
+    def augmented(self, op, current, value, node):
+        # Keep list/dict/set += in-place so aliases see the change.
+        if op == "+" and isinstance(current, list):
+            current.extend(self.iterate(value, node))
+            return current
+        if op == "|" and isinstance(current, dict):
+            current.update(value)
+            return current
+        if isinstance(current, PyInstance):
+            dunder = "__i" + _BINOP_DUNDERS[op][2:]
+            method = current.cls.lookup(dunder)
+            if method is not None:
+                return self.call_value(self.bind_maybe(method, current),
+                                       [value], {}, node)
+        return self.binary(op, current, value, node)
+
+    def compare(self, op, left, right, node):
+        if op == "is":
+            return left is right
+        if op == "is not":
+            return left is not right
+        if op in ("in", "not in"):
+            if isinstance(right, PyInstance):
+                method = right.cls.lookup("__contains__")
+                if method is not None:
+                    found = self.truthy(self.call_value(
+                        self.bind_maybe(method, right), [left], {}, node))
+                    return found if op == "in" else not found
+            try:
+                found = left in right
+            except Exception as exc:
+                raise _Raise(exc)
+            return found if op == "in" else not found
+        dunder = _COMPARE_DUNDERS[op]
+        if isinstance(left, PyInstance):
+            method = left.cls.lookup(dunder)
+            if method is not None:
+                result = self.call_value(self.bind_maybe(method, left),
+                                         [right], {}, node)
+                if result is not NotImplemented:
+                    return self.truthy(result)
+        try:
+            if op == "==":
+                return left == right
+            if op == "!=":
+                return left != right
+            if op == "<":
+                return left < right
+            if op == "<=":
+                return left <= right
+            if op == ">":
+                return left > right
+            return left >= right
+        except Exception as exc:
+            raise _Raise(exc)
+
+    # -- attributes / items ---------------------------------------------------------
+    def get_attr(self, obj, name, node):
+        if isinstance(obj, PyInstance):
+            class_value = obj.cls.lookup(name)
+            if isinstance(class_value, _Property):
+                if class_value.fget is None:
+                    self.error("AttributeError: unreadable attribute", node)
+                return self.call_value(class_value.fget, [obj], {}, node)
+            if name in obj.dict:
+                return obj.dict[name]
+            if class_value is not None:
+                return self.bind_maybe(class_value, obj)
+            getattr_method = obj.cls.lookup("__getattr__")
+            if getattr_method is not None:
+                return self.call_value(
+                    self.bind_maybe(getattr_method, obj), [name], {}, node)
+            self.error("AttributeError: %r object has no attribute %r"
+                       % (obj.cls.name, name), node)
+        if isinstance(obj, PyClass):
+            if name == "__name__":
+                return obj.name
+            if name == "__bases__":
+                return tuple(obj.bases)
+            value = obj.lookup(name)
+            if value is None:
+                self.error("AttributeError: class %r has no attribute %r"
+                           % (obj.name, name), node)
+            if isinstance(value, _StaticMethod):
+                return value.func
+            if isinstance(value, _ClassMethod):
+                return _BoundClassMethod(self, value.func, obj)
+            return value
+        if isinstance(obj, PySuper):
+            mro = obj.instance.cls.mro()
+            start = 0
+            for idx, cls in enumerate(mro):
+                if cls is obj.cls:
+                    start = idx + 1
+                    break
+            for cls in mro[start:]:
+                if name in cls.namespace:
+                    return self.bind_maybe(cls.namespace[name], obj.instance)
+            # Host base class (e.g. Exception.__init__ via super()).
+            for cls in mro:
+                for base in cls.bases:
+                    if isinstance(base, type) and hasattr(base, name):
+                        instance = obj.instance
+
+                        def host_method(*a, _name=name, **k):
+                            if _name == "__init__":
+                                instance.dict["args"] = tuple(a)
+                                return None
+                            return getattr(base, _name)(*a, **k)
+
+                        return host_method
+            self.error("AttributeError: super has no attribute %r" % name,
+                       node)
+        if isinstance(obj, PyModule):
+            if name in obj.env.vars:
+                return obj.env.vars[name]
+            self.error("AttributeError: module %r has no attribute %r"
+                       % (obj.name, name), node)
+        if isinstance(obj, _Property):
+            if name == "setter":
+                return obj.setter
+            if name == "getter":
+                return obj.getter
+        try:
+            return getattr(obj, name)
+        except AttributeError:
+            self.error("AttributeError: %r object has no attribute %r"
+                       % (type(obj).__name__, name), node)
+
+    def set_attr(self, obj, name, value, node):
+        if isinstance(obj, PyInstance):
+            class_value = obj.cls.lookup(name)
+            if isinstance(class_value, _Property):
+                if class_value.fset is None:
+                    self.error("AttributeError: can't set attribute", node)
+                self.call_value(class_value.fset, [obj, value], {}, node)
+                return
+            obj.dict[name] = value
+            return
+        if isinstance(obj, PyClass):
+            obj.namespace[name] = value
+            if isinstance(value, PyFunction):
+                value.owner_class = obj
+            return
+        if isinstance(obj, PyModule):
+            obj.env.vars[name] = value
+            return
+        try:
+            setattr(obj, name, value)
+        except Exception as exc:
+            raise _Raise(exc)
+
+    def get_item(self, obj, key, node):
+        if isinstance(obj, PyInstance):
+            method = obj.cls.lookup("__getitem__")
+            if method is not None:
+                return self.call_value(self.bind_maybe(method, obj), [key],
+                                       {}, node)
+            self.error("TypeError: %r object is not subscriptable"
+                       % obj.cls.name, node)
+        try:
+            return obj[key]
+        except Exception as exc:
+            raise _Raise(exc)
+
+    def set_item(self, obj, key, value, node):
+        if isinstance(obj, PyInstance):
+            method = obj.cls.lookup("__setitem__")
+            if method is not None:
+                self.call_value(self.bind_maybe(method, obj), [key, value],
+                                {}, node)
+                return
+            self.error("TypeError: %r object does not support item "
+                       "assignment" % obj.cls.name, node)
+        try:
+            obj[key] = value
+        except Exception as exc:
+            raise _Raise(exc)
+
+    def iterate(self, value, node):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__iter__")
+            if method is not None:
+                iterator = self.call_value(self.bind_maybe(method, value),
+                                           [], {}, node)
+                return _PyIterator(self, iterator, node)
+            getitem = value.cls.lookup("__getitem__")
+            if getitem is not None:
+                items = []
+                index = 0
+                while True:
+                    try:
+                        items.append(self.call_value(
+                            self.bind_maybe(getitem, value), [index], {},
+                            node))
+                    except _Raise as exc:
+                        if isinstance(exc.value, IndexError):
+                            break
+                        raise
+                    index += 1
+                return iter(items)
+            self.error("TypeError: %r object is not iterable"
+                       % value.cls.name, node)
+        try:
+            return iter(value)
+        except Exception as exc:
+            raise _Raise(exc)
+
+    # -- string conversion ------------------------------------------------------------
+    def to_str(self, value):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__str__")
+            if method is None:
+                method = value.cls.lookup("__repr__")
+            if method is not None:
+                return self.call_value(self.bind_maybe(method, value), [],
+                                       {}, None)
+            if value.dict.get("args"):
+                args = value.dict["args"]
+                return str(args[0]) if len(args) == 1 else str(args)
+            return "<%s object>" % value.cls.name
+        if isinstance(value, PyClass):
+            return "<class '%s'>" % value.name
+        if isinstance(value, PyFunction):
+            return "<function %s>" % value.name
+        if isinstance(value, (list, tuple, dict, set)):
+            return self.container_repr(value)
+        return str(value)
+
+    def to_repr(self, value):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__repr__")
+            if method is not None:
+                return self.call_value(self.bind_maybe(method, value), [],
+                                       {}, None)
+            return "<%s object>" % value.cls.name
+        if isinstance(value, (list, tuple, dict, set)):
+            return self.container_repr(value)
+        return repr(value)
+
+    def container_repr(self, value):
+        if isinstance(value, list):
+            return "[" + ", ".join(self.to_repr(v) for v in value) + "]"
+        if isinstance(value, tuple):
+            inner = ", ".join(self.to_repr(v) for v in value)
+            if len(value) == 1:
+                inner += ","
+            return "(" + inner + ")"
+        if isinstance(value, dict):
+            return "{" + ", ".join(
+                "%s: %s" % (self.to_repr(k), self.to_repr(v))
+                for k, v in value.items()) + "}"
+        if isinstance(value, set):
+            if not value:
+                return "set()"
+            return "{" + ", ".join(self.to_repr(v) for v in value) + "}"
+        return repr(value)
+
+    # -- imports ------------------------------------------------------------------------
+    def module_names(self, module):
+        if isinstance(module, PyModule):
+            return list(module.env.vars.keys())
+        return dir(module)
+
+    def import_module(self, dotted, node):
+        if dotted in self.modules:
+            return self.modules[dotted]
+        parts = dotted.split(".")
+        # Local .py files are interpreted by Pyroboros itself.
+        path = os.path.join(self.base_dir, *parts) + ".py"
+        package_init = os.path.join(self.base_dir, *parts, "__init__.py")
+        if os.path.isfile(path) or os.path.isfile(package_init):
+            filename = path if os.path.isfile(path) else package_init
+            env = Env()
+            env.vars["__name__"] = dotted
+            env.vars["__file__"] = filename
+            module = PyModule(dotted, env)
+            self.modules[dotted] = module
+            with open(filename, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            old_base = self.base_dir
+            self.base_dir = os.path.dirname(os.path.abspath(filename))
+            try:
+                self.run(source, filename, env)
+            finally:
+                self.base_dir = old_base
+            return module
+        try:
+            module = importlib.import_module(dotted)
+        except Exception as exc:
+            raise _Raise(exc)
+        self.modules[dotted] = module
+        return module
+
+
+class _BoundClassMethod:
+    def __init__(self, interp, func, cls):
+        self.interp = interp
+        self.func = func
+        self.cls = cls
+
+    def __call__(self, *args, **kwargs):
+        return self.interp.call_value(self.func, [self.cls] + list(args),
+                                      kwargs, None)
+
+
+class _PyIterator:
+    def __init__(self, interp, iterator, node):
+        self.interp = interp
+        self.iterator = iterator
+        self.node = node
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if isinstance(self.iterator, PyInstance):
+            method = self.iterator.cls.lookup("__next__")
+            if method is None:
+                raise TypeError("iterator has no __next__")
+            try:
+                return self.interp.call_value(
+                    self.interp.bind_maybe(method, self.iterator), [], {},
+                    self.node)
+            except _Raise as exc:
+                if isinstance(exc.value, StopIteration):
+                    raise StopIteration()
+                raise
+        return next(self.iterator)
+
+
+# --------------------------------------------------------------------------
+# Builtins
+# --------------------------------------------------------------------------
+
+def make_builtins(interp):
+    def _print(*args, sep=" ", end="\n", file=None, flush=False):
+        text = sep.join(interp.to_str(arg) for arg in args) + end
+        (file or sys.stdout).write(text)
+        if flush:
+            (file or sys.stdout).flush()
+
+    def _len(value):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__len__")
+            if method is not None:
+                return interp.call_value(interp.bind_maybe(method, value),
+                                         [], {}, None)
+            raise TypeError("object has no len()")
+        return len(value)
+
+    def _str(value=""):
+        return interp.to_str(value)
+
+    def _repr(value):
+        return interp.to_repr(value)
+
+    def _type(value):
+        if isinstance(value, PyInstance):
+            return value.cls
+        pyro_class = getattr(value, "_pyroboros_class", None)
+        if pyro_class is not None:
+            return pyro_class
+        return type(value)
+
+    def _isinstance(value, cls):
+        if isinstance(cls, tuple):
+            return any(_isinstance(value, c) for c in cls)
+        if isinstance(value, PyInstance) and isinstance(cls, PyClass):
+            return value.cls.is_subclass_of(cls)
+        pyro_class = getattr(value, "_pyroboros_class", None)
+        if pyro_class is not None and isinstance(cls, PyClass):
+            return pyro_class.is_subclass_of(cls)
+        if isinstance(value, PyInstance) and isinstance(cls, type):
+            for klass in value.cls.mro():
+                for base in klass.bases:
+                    if isinstance(base, type) and issubclass(base, cls):
+                        return True
+            return False
+        if isinstance(cls, type):
+            return isinstance(value, cls)
+        return False
+
+    def _issubclass(cls, base):
+        if isinstance(base, tuple):
+            return any(_issubclass(cls, b) for b in base)
+        if isinstance(cls, PyClass) and isinstance(base, PyClass):
+            return cls.is_subclass_of(base)
+        if isinstance(cls, type) and isinstance(base, type):
+            return issubclass(cls, base)
+        return False
+
+    def _iter(value):
+        return interp.iterate(value, None)
+
+    def _next(iterator, *default):
+        try:
+            return next(interp.iterate(iterator, None)
+                        if isinstance(iterator, PyInstance) else iterator)
+        except StopIteration:
+            if default:
+                return default[0]
+            raise
+
+    def _sorted(iterable, key=None, reverse=False):
+        items = list(interp.iterate(iterable, None)) \
+            if isinstance(iterable, PyInstance) else list(iterable)
+        if key is not None:
+            return sorted(items, key=lambda v: interp.call_value(
+                key, [v], {}, None), reverse=reverse)
+        # User objects need their __lt__ honoured: sort via comparisons.
+        if items and isinstance(items[0], PyInstance):
+            from functools import cmp_to_key
+
+            def compare(a, b):
+                if interp.compare("<", a, b, None):
+                    return -1
+                if interp.compare("<", b, a, None):
+                    return 1
+                return 0
+
+            return sorted(items, key=cmp_to_key(compare), reverse=reverse)
+        return sorted(items, reverse=reverse)
+
+    def _getattr(obj, name, *default):
+        try:
+            return interp.get_attr(obj, name, None)
+        except PyroborosError:
+            if default:
+                return default[0]
+            raise _Raise(AttributeError(name))
+
+    def _hasattr(obj, name):
+        try:
+            interp.get_attr(obj, name, None)
+            return True
+        except PyroborosError:
+            return False
+
+    def _callable(value):
+        if isinstance(value, (PyFunction, PyClass)):
+            return True
+        if isinstance(value, PyInstance):
+            return value.cls.lookup("__call__") is not None
+        return callable(value)
+
+    def _super(cls=None, instance=None):
+        if cls is None:
+            raise RuntimeError("super() needs a class outside a method")
+        return PySuper(cls, instance)
+
+    def _items(value):
+        return list(interp.iterate(value, None))
+
+    def _all(iterable):
+        return all(interp.truthy(item) for item in _items(iterable))
+
+    def _any(iterable):
+        return any(interp.truthy(item) for item in _items(iterable))
+
+    def _list(value=()):
+        return _items(value)
+
+    def _tuple(value=()):
+        return tuple(_items(value))
+
+    def _set(value=()):
+        return set(_items(value))
+
+    def _dict(*args, **kwargs):
+        result = {}
+        if args:
+            source = args[0]
+            if isinstance(source, PyModule):
+                result.update(source.env.vars)
+            elif isinstance(source, dict):
+                result.update(source)
+            else:
+                for key, value in _items(source):
+                    result[key] = value
+        result.update(kwargs)
+        return result
+
+    def _int(value=0, base=None):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__int__")
+            if method is not None:
+                return interp.call_value(interp.bind_maybe(method, value),
+                                         [], {}, None)
+        if base is not None:
+            return int(value, base)
+        return int(value)
+
+    def _float(value=0.0):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__float__")
+            if method is not None:
+                return interp.call_value(interp.bind_maybe(method, value),
+                                         [], {}, None)
+        return float(value)
+
+    def _bool(value=False):
+        return interp.truthy(value)
+
+    def _min(*args, **kwargs):
+        if len(args) == 1:
+            args = (_items(args[0]),)
+        return min(*args, **kwargs)
+
+    def _max(*args, **kwargs):
+        if len(args) == 1:
+            args = (_items(args[0]),)
+        return max(*args, **kwargs)
+
+    def _sum(iterable, start=0):
+        total = start
+        for item in _items(iterable):
+            total = interp.binary("+", total, item, None)
+        return total
+
+    def _enumerate(iterable, start=0):
+        return iter([(index + start, item)
+                     for index, item in enumerate(_items(iterable))])
+
+    def _zip(*iterables):
+        return iter(list(zip(*[_items(item) for item in iterables])))
+
+    def _map(func, *iterables):
+        columns = [_items(item) for item in iterables]
+        return iter([interp.call_value(func, list(row), {}, None)
+                     for row in zip(*columns)])
+
+    def _filter(func, iterable):
+        if func is None:
+            return iter([item for item in _items(iterable)
+                         if interp.truthy(item)])
+        return iter([item for item in _items(iterable)
+                     if interp.truthy(interp.call_value(func, [item], {},
+                                                         None))])
+
+    def _reversed(value):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__reversed__")
+            if method is not None:
+                return interp.iterate(interp.call_value(
+                    interp.bind_maybe(method, value), [], {}, None), None)
+            return iter(list(reversed(_items(value))))
+        return reversed(value)
+
+    def _evaluate_builtin(source, globals_dict=None, locals_dict=None):
+        # Interpreted by Pyroboros itself, never by the host evaluator.
+        env = Env()
+        if globals_dict:
+            env.vars.update(globals_dict)
+        if locals_dict:
+            env.vars.update(locals_dict)
+        tree = parse(source, "<eval>")
+        if len(tree.body) == 1 and tree.body[0].kind == "expr":
+            return interp.evaluate(tree.body[0].value, env)
+        return interp.exec_body(tree.body, env)
+
+    def _execute_builtin(source, globals_dict=None, locals_dict=None):
+        env = Env()
+        if globals_dict:
+            env.vars.update(globals_dict)
+        if locals_dict:
+            env.vars.update(locals_dict)
+        interp.exec_body(parse(source, "<exec>").body, env)
+        if globals_dict is not None:
+            globals_dict.update(env.vars)
+        return None
+
+    builtins = {
+        "print": _print, "len": _len, "str": _str, "repr": _repr,
+        "type": _type, "isinstance": _isinstance, "issubclass": _issubclass,
+        "iter": _iter, "next": _next, "sorted": _sorted,
+        "getattr": _getattr, "hasattr": _hasattr, "callable": _callable,
+        "super": _super, "object": OBJECT_CLASS,
+        "staticmethod": lambda f: _StaticMethod(f),
+        "classmethod": lambda f: _ClassMethod(f),
+        "property": lambda fget=None, fset=None, fdel=None:
+            _Property(fget, fset, fdel),
+        "all": _all, "any": _any, "slice": slice,
+        "eval": _evaluate_builtin, "exec": _execute_builtin,
+        "__import__": lambda name, *a, **k: interp.import_module(name, None),
+        "range": range, "int": _int, "float": _float, "bool": _bool,
+        "list": _list, "tuple": _tuple, "dict": _dict, "set": _set,
+        "frozenset": frozenset, "bytes": bytes, "bytearray": bytearray,
+        "complex": complex, "abs": abs, "min": _min, "max": _max,
+        "sum": _sum, "enumerate": _enumerate, "zip": _zip, "map": _map,
+        "filter": _filter, "reversed": _reversed, "input": input,
+        "open": open, "chr": chr, "ord": ord, "hex": hex, "bin": bin,
+        "oct": oct, "round": round, "divmod": divmod, "pow": pow,
+        "id": id, "hash": hash, "format": format, "ascii": ascii,
+        "vars": lambda obj=None: obj.dict if isinstance(obj, PyInstance)
+            else vars(obj),
+        "dir": lambda obj=None: sorted(obj.dict.keys())
+            if isinstance(obj, PyInstance) else dir(obj),
+        "setattr": lambda obj, name, value:
+            interp.set_attr(obj, name, value, None),
+        "delattr": lambda obj, name: interp.delete(
+            Node("attr", 0, value=Node("const", 0, value=obj), attr=name),
+            Env()),
+        "NotImplemented": NotImplemented, "Ellipsis": Ellipsis,
+    }
+    for exc_name in (
+            "BaseException", "Exception", "ArithmeticError", "AssertionError",
+            "AttributeError", "EOFError", "ImportError", "IndexError",
+            "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError",
+            "NameError", "NotImplementedError", "OSError", "OverflowError",
+            "RecursionError", "RuntimeError", "StopIteration", "SyntaxError",
+            "SystemExit", "TypeError", "ValueError", "ZeroDivisionError",
+            "FileNotFoundError", "PermissionError", "TimeoutError",
+            "ConnectionError", "ModuleNotFoundError", "IndentationError"):
+        builtins[exc_name] = getattr(_host_builtins, exc_name)
+    return builtins
+
+
+# --------------------------------------------------------------------------
+# CLI / REPL
+# --------------------------------------------------------------------------
+
+def format_error(exc, interp):
+    if isinstance(exc, PyroborosError):
+        location = ""
+        if exc.filename:
+            location = '  File "%s"' % exc.filename
+            if exc.line:
+                location += ", line %d" % exc.line
+            location += "\n"
+        return "Traceback (most recent call last):\n%s%s" % (
+            location, exc.message)
+    if isinstance(exc, _Raise):
+        value = exc.value
+        if isinstance(value, PyInstance):
+            return "%s: %s" % (value.cls.name, interp.to_str(value))
+        return "%s: %s" % (type(value).__name__, value)
+    return "%s: %s" % (type(exc).__name__, exc)
+
+
+def run_source(source, filename="<pyroboros>", base_dir=None):
+    interp = Interpreter(base_dir=base_dir)
+    env = Env()
+    env.vars["__name__"] = "__main__"
+    env.vars["__file__"] = filename
+    interp.run(source, filename, env)
+    return env
+
+
+def repl():
+    interp = Interpreter()
+    env = Env()
+    env.vars["__name__"] = "__main__"
+    print("Pyroboros %s -- Python, written in Python. "
+          "Ctrl-D to exit." % VERSION)
+    buffer = []
+    while True:
+        try:
+            line = input("... " if buffer else ">>> ")
+        except EOFError:
+            print()
+            return 0
+        except KeyboardInterrupt:
+            print()
+            buffer = []
+            continue
+        buffer.append(line)
+        source = "\n".join(buffer)
+        if line.strip() and (line.endswith(":") or line[:1] in " \t"):
+            continue
+        buffer = []
+        if not source.strip():
+            continue
+        try:
+            tree = parse(source, "<stdin>")
+            result = interp.exec_body(tree.body, env)
+            if result is not None:
+                print(interp.to_repr(result))
+        except (_Raise, PyroborosError) as exc:
+            print(format_error(exc, interp), file=sys.stderr)
+        except RecursionError:
+            print("RecursionError: maximum recursion depth exceeded",
+                  file=sys.stderr)
+
+
+def main(argv=None):
+    # Interpreted calls use several host frames each; give them room.
+    # This is also what lets Pyroboros run Pyroboros run Pyroboros.
+    sys.setrecursionlimit(200000)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("--version", "-V"):
+        print("Pyroboros %s" % VERSION)
+        return 0
+    if argv and argv[0] in ("--help", "-h"):
+        print("usage: pyroboros.py [file.py | -c code | -]")
+        print("       pyroboros.py            start the REPL")
+        return 0
+    interp = Interpreter()
+    env = Env()
+    env.vars["__name__"] = "__main__"
+    try:
+        if not argv:
+            return repl()
+        if argv[0] == "-c":
+            if len(argv) < 2:
+                print("pyroboros: -c needs code", file=sys.stderr)
+                return 2
+            env.vars["__file__"] = "<string>"
+            interp.run(argv[1], "<string>", env)
+        elif argv[0] == "-":
+            env.vars["__file__"] = "<stdin>"
+            interp.run(sys.stdin.read(), "<stdin>", env)
+        else:
+            filename = argv[0]
+            with open(filename, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            env.vars["__file__"] = filename
+            interp.base_dir = os.path.dirname(os.path.abspath(filename))
+            sys.argv = [filename] + argv[1:]
+            interp.run(source, filename, env)
+    except _Raise as exc:
+        if isinstance(exc.value, SystemExit):
+            return exc.value.code or 0
+        print(format_error(exc, interp), file=sys.stderr)
+        return 1
+    except PyroborosError as exc:
+        print(format_error(exc, interp), file=sys.stderr)
+        return 1
+    except RecursionError:
+        print("RecursionError: maximum recursion depth exceeded",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
