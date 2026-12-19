@@ -15,7 +15,7 @@ import queue
 import sys
 import threading
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 
 class PyroborosError(Exception):
@@ -170,8 +170,7 @@ class Lexer:
             elif ch == ";":
                 self.i += 1
                 if self.bracket_depth == 0:
-                    self.emit("NEWLINE")
-                    self.logical_line_has_tokens = False
+                    self.emit("SEMI")
             elif ch.isdigit() or (ch == "." and self.peek_char(1).isdigit()):
                 self._lex_number()
             elif ch in "\"'" or (ch in "fFrRbB" and self._string_prefix_ahead()):
@@ -263,10 +262,10 @@ class Lexer:
                     self.i += 1
                 else:
                     break
-            elif ch in "eE" and not seen_exp:
+            elif ch and ch in "eE" and not seen_exp:
                 seen_exp = True
                 self.i += 1
-                if self.peek_char() in "+-":
+                if self.peek_char() and self.peek_char() in "+-":
                     self.i += 1
             else:
                 break
@@ -465,12 +464,21 @@ class Parser:
                 return [self.parse_with()]
             if word == "async":
                 self.error("async is not supported yet in Pyroboros")
-        stmt = self.parse_simple_statement()
+        stmts = self.parse_simple_list()
         if self.at_kind("NEWLINE"):
             self.advance()
         elif not self.at_kind("EOF", "DEDENT"):
             self.error("expected end of line, got %r" % self.peek().value)
-        return [stmt]
+        return stmts
+
+    def parse_simple_list(self):
+        stmts = [self.parse_simple_statement()]
+        while self.at_kind("SEMI"):
+            self.advance()
+            if self.at_kind("NEWLINE", "EOF", "DEDENT"):
+                break
+            stmts.append(self.parse_simple_statement())
+        return stmts
 
     def parse_suite(self):
         """The body after a colon: inline statement(s) or indented block."""
@@ -487,8 +495,9 @@ class Parser:
                 body.extend(self.parse_statement())
             self.advance()  # DEDENT
             return body
-        body = [self.parse_simple_statement()]
-        # Inline compound statements are not allowed, like real Python.
+        # Inline compound statements are not allowed, like real Python,
+        # but several simple statements may share the line via ';'.
+        body = self.parse_simple_list()
         if self.at_kind("NEWLINE"):
             self.advance()
         return body
@@ -499,7 +508,7 @@ class Parser:
             word = tok.value
             if word == "return":
                 self.advance()
-                if self.at_kind("NEWLINE", "EOF", "DEDENT"):
+                if self.at_kind("NEWLINE", "SEMI", "EOF", "DEDENT"):
                     return Node("return", tok.line, value=None)
                 return Node("return", tok.line,
                             value=self.parse_expression_list())
@@ -514,12 +523,13 @@ class Parser:
                 return Node("pass", tok.line)
             if word == "raise":
                 self.advance()
-                if self.at_kind("NEWLINE", "EOF", "DEDENT"):
+                if self.at_kind("NEWLINE", "SEMI", "EOF", "DEDENT"):
                     return Node("raise", tok.line, value=None)
                 value = self.parse_expression()
+                cause = None
                 if self.accept_name("from"):
-                    self.parse_expression()  # cause: parsed, not chained yet
-                return Node("raise", tok.line, value=value)
+                    cause = self.parse_expression()
+                return Node("raise", tok.line, value=value, cause=cause)
             if word == "assert":
                 self.advance()
                 test = self.parse_expression()
@@ -560,7 +570,7 @@ class Parser:
         while self.at_op(","):
             # Could be a tuple display or a tuple target.
             self.advance()
-            if self.at_kind("NEWLINE", "EOF", "DEDENT") or self.at_op("="):
+            if self.at_kind("NEWLINE", "SEMI", "EOF", "DEDENT") or self.at_op("="):
                 break
             targets.append(self.parse_expression())
         if len(targets) > 1:
@@ -589,7 +599,7 @@ class Parser:
             return first
         elts = [first]
         while self.accept_op(","):
-            if self.at_kind("NEWLINE", "EOF", "DEDENT") or self.at_op("=", ")",
+            if self.at_kind("NEWLINE", "SEMI", "EOF", "DEDENT") or self.at_op("=", ")",
                                                                       "]", "}"):
                 break
             elts.append(self.parse_expression())
@@ -811,7 +821,7 @@ class Parser:
             if self.accept_name("from"):
                 return Node("yieldfrom", tok.line,
                             value=self.parse_expression())
-            if self.at_kind("NEWLINE", "EOF", "DEDENT") or \
+            if self.at_kind("NEWLINE", "SEMI", "EOF", "DEDENT") or \
                     self.at_op(")", "]", "}", ":", ","):
                 return Node("yield", tok.line, value=None)
             return Node("yield", tok.line,
@@ -1659,6 +1669,16 @@ class Interpreter:
             value = self.evaluate(node.value, env)
             if isinstance(value, PyClass):
                 value = self.call_value(value, [], {}, node)
+            cause = getattr(node, "cause", None)
+            if cause is not None:
+                cause_value = self.evaluate(cause, env)
+                if isinstance(value, PyInstance):
+                    value.dict["__cause__"] = cause_value
+                else:
+                    try:
+                        value.__cause__ = cause_value
+                    except Exception:
+                        pass
             raise _Raise(value)
         if kind == "assert":
             if not self.truthy(self.evaluate(node.test, env)):
@@ -1907,6 +1927,8 @@ class Interpreter:
         for base in cls.bases:
             if isinstance(base, type) and issubclass(base, BaseException):
                 instance.dict["args"] = tuple(args)
+                instance.dict["__cause__"] = None
+                instance.dict["__context__"] = None
         init = cls.lookup("__init__")
         if init is not None:
             result = self.call_value(self.bind_maybe(init, instance), args,

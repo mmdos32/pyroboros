@@ -41,7 +41,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.2.0
+## What works in v0.2.1
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -70,7 +70,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-70 differential tests: every snippet must print exactly what CPython
+74 differential tests: every snippet must print exactly what CPython
 prints, plus a self-hosting test (Pyroboros running Pyroboros).
 
 ```bash

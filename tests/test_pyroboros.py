@@ -148,6 +148,13 @@ SNIPPETS = [
     "print(list(Countdown(3)))",
     "print(isinstance([], list), isinstance(1, int), isinstance('a', str),"
     " type([]) is list, type({}) is dict)",
+    # audit fixes (v0.2.1)
+    "def f(): print('a'); return 7\nprint(f())",
+    "print(f'{42}', f'{42:05d}')",
+    "try:\n    try:\n        raise ValueError('inner')\n"
+    "    except ValueError as e:\n        raise RuntimeError('outer') from e\n"
+    "except RuntimeError as e:\n    print(e, type(e.__cause__).__name__)",
+    "print(isinstance(True, int), isinstance(True, bool))",
 ]
 
 
