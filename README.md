@@ -41,7 +41,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.3.0
+## What works in v0.4.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -53,6 +53,10 @@ python3 pyroboros.py examples/demo.py
   `__len__`, `__iter__`, `__contains__`, `__getitem__`, ...)
 - Generators: `yield`, `yield from`, `send()`, `close()`, lazy
   generator expressions
+- `async`/`await`: coroutines the real `asyncio` can drive
+  (`asyncio.run`, `create_task`, `gather`, cancellation, locks,
+  queues), `async for`, `async with`, async generators,
+  async comprehensions, custom `__await__`
 - Comprehensions (list/set/dict/generator), slicing, unpacking,
   starred assignment, chained comparisons, ternary expressions,
   walrus operator (`:=`)
@@ -70,13 +74,13 @@ python3 pyroboros.py examples/demo.py
 
 - **Speed**: tree-walking interpreters are slow. `fib(20)` takes
   ~0.39s vs CPython's ~0.04s (roughly 10x slower).
-- No `async`/`await` yet.
+- Async generators have no `asend()`/`athrow()` yet.
 - Some CPython corner cases (exact scoping rules, descriptors,
   metaclasses) are simplified.
 
 ## Tests
 
-86 differential tests: every snippet must print exactly what CPython
+98 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

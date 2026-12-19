@@ -189,6 +189,117 @@ SNIPPETS = [
     "match 99:\n    case 1:\n        print('one')\nprint('no case ok')\n"
     "match 5:\n    case (only,):\n        print('bad')\n"
     "    case other:\n        print('capture', other)",
+    # async / await (v0.4)
+    "import asyncio\n"
+    "async def add(a, b):\n    await asyncio.sleep(0)\n    return a + b\n"
+    "async def main():\n    print(await add(2, 3))\n"
+    "    print(await asyncio.gather(add(1, 1), add(2, 2)))\n"
+    "    task = asyncio.create_task(add(10, 20))\n    print(await task)\n"
+    "    return 42\nprint(asyncio.run(main()))",
+    "import asyncio\n"
+    "async def worker(name, log):\n    for i in range(3):\n"
+    "        log.append((name, i))\n        await asyncio.sleep(0)\n"
+    "async def main():\n    log = []\n"
+    "    await asyncio.gather(worker('a', log), worker('b', log))\n"
+    "    print(log)\nasyncio.run(main())",
+    "import asyncio\n"
+    "async def agen(n):\n    for i in range(n):\n"
+    "        await asyncio.sleep(0)\n        yield i * i\n"
+    "class Session:\n"
+    "    async def __aenter__(self):\n        print('enter')\n"
+    "        return self\n"
+    "    async def __aexit__(self, *args):\n        print('exit')\n"
+    "        return False\n"
+    "async def main():\n    async with Session():\n        print('inside')\n"
+    "    total = 0\n    async for value in agen(4):\n"
+    "        total += value\n    print('agen', total)\nasyncio.run(main())",
+    "import asyncio\n"
+    "async def double(x):\n    await asyncio.sleep(0)\n    return x * 2\n"
+    "async def agen(n):\n    for i in range(n):\n        yield i\n"
+    "async def main():\n"
+    "    print([x async for x in agen(3)])\n"
+    "    print([await double(x) for x in range(3)])\n"
+    "    print([x async for x in (await double(i) async for i in agen(3))])\n"
+    "asyncio.run(main())",
+    "import asyncio\n"
+    "class Counter:\n"
+    "    def __init__(self, n):\n        self.n = n\n        self.i = 0\n"
+    "    def __aiter__(self):\n        return self\n"
+    "    async def __anext__(self):\n"
+    "        if self.i >= self.n:\n            raise StopAsyncIteration\n"
+    "        self.i += 1\n        return self.i\n"
+    "class Later:\n"
+    "    def __await__(self):\n"
+    "        yield from asyncio.sleep(0).__await__()\n"
+    "        return 'later'\n"
+    "async def main():\n    seen = []\n"
+    "    async for value in Counter(3):\n        seen.append(value)\n"
+    "    print(seen, await Later())\nasyncio.run(main())",
+    "import asyncio\n"
+    "async def cancellable():\n    try:\n"
+    "        await asyncio.sleep(10)\n"
+    "    except asyncio.CancelledError:\n"
+    "        print('worker cancelled')\n        raise\n"
+    "    finally:\n        print('worker cleanup')\n"
+    "async def main():\n"
+    "    task = asyncio.create_task(cancellable())\n"
+    "    await asyncio.sleep(0)\n    task.cancel()\n"
+    "    try:\n        await task\n"
+    "    except asyncio.CancelledError:\n"
+    "        print('main saw cancel')\nasyncio.run(main())",
+    "import asyncio\n"
+    "class MyError(Exception):\n    pass\n"
+    "async def boom():\n    await asyncio.sleep(0)\n"
+    "    raise MyError('kaboom')\n"
+    "async def main():\n    try:\n        await boom()\n"
+    "    except MyError as e:\n        print('caught', e)\n"
+    "asyncio.run(main())\n"
+    "try:\n    asyncio.run(boom())\nexcept MyError as e:\n"
+    "    print('outer caught', e)",
+    "import asyncio\n"
+    "def deco(fn):\n"
+    "    async def wrapper(*args, **kwargs):\n"
+    "        print('before')\n"
+    "        result = await fn(*args, **kwargs)\n"
+    "        print('after')\n        return result\n"
+    "    return wrapper\n"
+    "@deco\nasync def greet(name):\n    return 'hi ' + name\n"
+    "class Service:\n"
+    "    async def fetch(self, x):\n"
+    "        await asyncio.sleep(0)\n        return x + 1\n"
+    "async def main():\n    print(await greet('mohamad'))\n"
+    "    print(await Service().fetch(41))\nasyncio.run(main())",
+    "class Park:\n"
+    "    def __await__(self):\n"
+    "        result = yield 'parked'\n        return result\n"
+    "async def parker():\n    try:\n"
+    "        return await Park()\n"
+    "    except ValueError:\n        return 'recovered'\n"
+    "coro = parker()\nprint('yielded', coro.send(None))\n"
+    "try:\n    coro.throw(ValueError)\n"
+    "except StopIteration as e:\n    print('throw result', e.value)\n"
+    "coro = parker()\nprint('yielded', coro.send(None))\n"
+    "try:\n    coro.send('sent-value')\n"
+    "except StopIteration as e:\n    print('send result', e.value)",
+    "import asyncio\n"
+    "async def main():\n    lock = asyncio.Lock()\n"
+    "    async with lock:\n        print('locked', lock.locked())\n"
+    "    print('unlocked', lock.locked())\n"
+    "    queue = asyncio.Queue()\n"
+    "    await queue.put(1)\n    await queue.put(2)\n"
+    "    print(await queue.get(), await queue.get())\n"
+    "    try:\n"
+    "        await asyncio.wait_for(asyncio.sleep(10), timeout=0.01)\n"
+    "    except TimeoutError:\n        print('timed out')\n"
+    "asyncio.run(main())",
+    "import asyncio\n"
+    "async def agen():\n    try:\n        yield 1\n        yield 2\n"
+    "    finally:\n        print('agen cleanup')\n"
+    "async def main():\n    gen = agen()\n"
+    "    print(await gen.__anext__())\n    await gen.aclose()\n"
+    "asyncio.run(main())",
+    "try:\n    raise ValueError\nexcept ValueError:\n"
+    "    print('raised class')",
 ]
 
 
@@ -256,6 +367,33 @@ class ErrorTests(unittest.TestCase):
         self.assertIn('File "prog.py", line 4, in <module>', text)
         self.assertIn('File "prog.py", line 3, in gen', text)
         self.assertTrue(text.endswith("RuntimeError: gen boom"))
+
+    def test_await_outside_async(self):
+        with self.assertRaises(pyroboros.PyroborosError):
+            pyroboros.run_source("x = await thing\n")
+        with self.assertRaises(pyroboros.PyroborosError):
+            pyroboros.run_source(
+                "async def f():\n    return 1\n"
+                "def g():\n    return await f()\n"
+                "import asyncio\nasyncio.run(g())\n")
+
+    def test_traceback_through_async(self):
+        source = ("import asyncio\n"
+                  "async def boom():\n"
+                  "    raise ValueError('kaboom')\n"
+                  "async def main():\n"
+                  "    await boom()\n"
+                  "asyncio.run(main())\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        module_at = text.index('File "prog.py", line 6, in <module>')
+        main_at = text.index('File "prog.py", line 5, in main')
+        boom_at = text.index('File "prog.py", line 3, in boom')
+        self.assertLess(module_at, main_at)
+        self.assertLess(main_at, boom_at)
+        self.assertTrue(text.endswith("ValueError: kaboom"))
 
     def test_no_cheating(self):
         # The interpreter itself must not lean on CPython's parser/evaluator.

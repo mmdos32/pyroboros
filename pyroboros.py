@@ -8,14 +8,16 @@ primitive values (int, str, list, ...) and the standard library.
 The long-term goal is self-hosting: Pyroboros running Pyroboros.
 """
 
+import asyncio
 import builtins as _host_builtins
+import collections.abc
 import importlib
 import os
 import queue
 import sys
 import threading
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 class PyroborosError(Exception):
@@ -467,7 +469,17 @@ class Parser:
             if word == "match" and self._looks_like_match():
                 return [self.parse_match()]
             if word == "async":
-                self.error("async is not supported yet in Pyroboros")
+                nxt = self.peek(1)
+                if nxt.kind == "NAME" and nxt.value == "def":
+                    self.advance()
+                    return [self.parse_def(is_async=True)]
+                if nxt.kind == "NAME" and nxt.value == "for":
+                    self.advance()
+                    return [self.parse_for(is_async=True)]
+                if nxt.kind == "NAME" and nxt.value == "with":
+                    self.advance()
+                    return [self.parse_with(is_async=True)]
+                self.error("expected def, for or with after async")
         stmts = self.parse_simple_list()
         if self.at_kind("NEWLINE"):
             self.advance()
@@ -696,7 +708,7 @@ class Parser:
         self.expect_op(")")
         return params
 
-    def parse_def(self):
+    def parse_def(self, is_async=False):
         tok = self.advance()  # def
         name = self.expect_name().value
         params = self.parse_params()
@@ -705,7 +717,7 @@ class Parser:
         self.expect_op(":")
         body = self.parse_suite()
         return Node("def", tok.line, name=name, params=params, body=body,
-                    decorators=[])
+                    decorators=[], is_async=is_async)
 
     def parse_class(self):
         tok = self.advance()  # class
@@ -761,7 +773,7 @@ class Parser:
             return targets[0]
         return Node("tuple", targets[0].line, elts=targets)
 
-    def parse_for(self):
+    def parse_for(self, is_async=False):
         tok = self.advance()
         target = self.parse_target_list()
         self.expect_name("in")
@@ -772,7 +784,8 @@ class Parser:
         if self.accept_name("else"):
             self.expect_op(":")
             orelse = self.parse_suite()
-        return Node("for", tok.line, target=target, iter=iterable, body=body,
+        kind = "asyncfor" if is_async else "for"
+        return Node(kind, tok.line, target=target, iter=iterable, body=body,
                     orelse=orelse)
 
     def parse_try(self):
@@ -804,7 +817,7 @@ class Parser:
         return Node("try", tok.line, body=body, handlers=handlers,
                     orelse=orelse, finalbody=finalbody)
 
-    def parse_with(self):
+    def parse_with(self, is_async=False):
         tok = self.advance()
         items = []
         while True:
@@ -816,7 +829,8 @@ class Parser:
             if not self.accept_op(","):
                 break
         self.expect_op(":")
-        return Node("with", tok.line, items=items, body=self.parse_suite())
+        return Node("with", tok.line, items=items, body=self.parse_suite(),
+                    is_async=is_async)
 
     def _looks_like_match(self):
         # "match" is a soft keyword: match = 5, match(x) and match.group()
@@ -1182,12 +1196,16 @@ class Parser:
             tok = self.advance()
             return Node("unary", tok.line, op=tok.value,
                         operand=self.parse_factor())
-        if self.at_name("await"):
-            self.error("await is not supported yet in Pyroboros")
         return self.parse_power()
 
     def parse_power(self):
-        expr = self.parse_postfix()
+        if self.at_name("await"):
+            # await binds to the primary after it, tighter than **:
+            # await f() ** 2 means (await f()) ** 2, like CPython.
+            tok = self.advance()
+            expr = Node("await", tok.line, value=self.parse_postfix())
+        else:
+            expr = self.parse_postfix()
         if self.at_op("**"):
             tok = self.advance()
             expr = Node("binop", tok.line, op="**", left=expr,
@@ -1233,7 +1251,7 @@ class Parser:
                 kwargs.append((name, self.parse_expression()))
             else:
                 arg = self.parse_expression()
-                if self.at_name("for"):
+                if self._at_comp_for():
                     arg = self.parse_comprehension(arg, "genexp")
                 args.append(arg)
             if not self.accept_op(","):
@@ -1268,10 +1286,17 @@ class Parser:
             return parts[0]
         return Node("tuple", parts[0].line, elts=parts)
 
+    def _at_comp_for(self):
+        if self.at_name("for"):
+            return True
+        return self.at_name("async") and self.peek(1).kind == "NAME" \
+            and self.peek(1).value == "for"
+
     def parse_comprehension(self, elt, kind):
         generators = []
-        while self.at_name("for"):
-            tok = self.advance()
+        while self._at_comp_for():
+            is_async = bool(self.accept_name("async"))
+            tok = self.advance()  # for
             target = self.parse_target_list()
             self.expect_name("in")
             # The iterable binds looser than 'if' of the comprehension:
@@ -1282,7 +1307,8 @@ class Parser:
                 self.advance()
                 ifs.append(self.parse_or())
             generators.append(Node("generator", tok.line, target=target,
-                                   iter=iterable, ifs=ifs))
+                                   iter=iterable, ifs=ifs,
+                                   is_async=is_async))
         return Node(kind, elt.line, elt=elt, generators=generators)
 
     def parse_atom(self):
@@ -1323,7 +1349,7 @@ class Parser:
                                  value=self.parse_expression())
                 else:
                     first = self.parse_expression()
-                if self.at_name("for"):
+                if self._at_comp_for():
                     node = self.parse_comprehension(first, "genexp")
                     self.expect_op(")")
                     return node
@@ -1351,7 +1377,7 @@ class Parser:
                                  value=self.parse_expression())
                 else:
                     first = self.parse_expression()
-                if self.at_name("for"):
+                if self._at_comp_for():
                     node = self.parse_comprehension(first, "listcomp")
                     self.expect_op("]")
                     return node
@@ -1392,7 +1418,7 @@ class Parser:
                 first_key = first
                 first_value = None
                 is_dict = False
-        if self.at_name("for"):
+        if self._at_comp_for():
             if is_dict:
                 elt = Node("dictelt", tok.line, key=first_key,
                            value=first_value)
@@ -1545,12 +1571,12 @@ class Env:
         return None
 
 
-def _contains_yield(body):
-    """True if a function body yields (not counting nested def/class)."""
+def _contains_kind(body, kinds):
+    """True if body uses one of kinds (not counting nested def/class)."""
 
     def walk(value):
         if isinstance(value, Node):
-            if value.kind in ("yield", "yieldfrom"):
+            if value.kind in kinds:
                 return True
             if value.kind in ("def", "class", "lambda"):
                 return False
@@ -1565,6 +1591,10 @@ def _contains_yield(body):
         return False
 
     return walk(body)
+
+
+def _contains_yield(body):
+    return _contains_kind(body, ("yield", "yieldfrom"))
 
 
 class _ThreadGenerator:
@@ -1582,6 +1612,23 @@ class _ThreadGenerator:
         self._finished = False
         self._return_value = None
         self.interp = None
+        self._loop = None
+
+    def _capture_loop(self):
+        # The body runs on its own thread, but asyncio calls made
+        # from inside it (create_task, gather, get_running_loop, a
+        # yield-from over asyncio.sleep) must see the loop driving
+        # it.  Body thread and caller thread never run at the same
+        # time -- they hand control back and forth -- so lending the
+        # body thread the caller's running loop is safe here.
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+
+    def _lend_loop(self):
+        if self._loop is not None:
+            asyncio._set_running_loop(self._loop)
 
     def __iter__(self):
         return self
@@ -1603,11 +1650,13 @@ class _ThreadGenerator:
     def _yield(self, value):
         self._to_caller.put(("yield", value))
         kind, payload = self._to_generator.get()
+        self._lend_loop()
         if kind == "throw":
             raise _Raise(payload)
         return payload
 
     def _run(self):
+        self._lend_loop()
         try:
             result = self._executor(self._yield)
         except _Raise as exc:
@@ -1619,6 +1668,7 @@ class _ThreadGenerator:
             self._to_caller.put(("return", result))
 
     def send(self, value):
+        self._capture_loop()
         if self._finished:
             raise StopIteration(self._return_value)
         if not self._started:
@@ -1640,6 +1690,7 @@ class _ThreadGenerator:
         self._reraise(payload)
 
     def throw(self, exc):
+        self._capture_loop()
         if self._finished or not self._started:
             raise _Raise(exc)
         self._to_generator.put(("throw", exc))
@@ -1666,6 +1717,366 @@ class _ThreadGenerator:
         return "<generator>"
 
 
+class _AwaitRequest:
+    """Marker a coroutine thread yields when it hits an await.
+
+    The thread parks; whoever called send() on the coroutine (usually
+    the asyncio event loop) drives the awaited object in its own
+    thread -- that is what lets `await asyncio.sleep(...)` work, since
+    the sleep future must be created on the loop thread -- and sends
+    the result back in.
+    """
+
+    __slots__ = ("awaitable",)
+
+    def __init__(self, awaitable):
+        self.awaitable = awaitable
+
+
+class _PyroRaised(Exception):
+    """Carries an interpreted exception instance across host code.
+
+    A custom exception is a PyInstance, which host code (asyncio
+    Tasks) cannot raise or store, so it travels wrapped in this and
+    call_value unwraps it back into a _Raise on re-entry.
+    """
+
+    def __init__(self, value):
+        super().__init__(value)
+        self.value = value
+        self.pyro_frames = None
+
+
+def _normalize_throw(interp, args):
+    """Accept throw(exc), throw(type) and throw(type, exc, tb)."""
+    if len(args) >= 2 and args[1] is not None:
+        return args[1]
+    exc = args[0]
+    if isinstance(exc, PyClass):
+        return interp.call_value(exc, [], {}, None)
+    if isinstance(exc, type) and issubclass(exc, BaseException):
+        return exc()
+    return exc
+
+
+def _raise_value(exc):
+    if isinstance(exc, PyInstance) or not isinstance(exc, BaseException):
+        raise _PyroRaised(exc)
+    raise exc
+
+
+class _AsyncDriver:
+    """Drives one suspended async body (coroutine or async generator).
+
+    The body runs on a _ThreadGenerator thread and parks at each
+    await.  resume() runs in the caller's thread: it forwards the
+    awaited object to that thread's driving loop and returns either
+    ("future", yielded) when the awaited object suspends (the yielded
+    future goes back to asyncio), ("item", value) for an async
+    generator's yield, or ("return", value) when the body finishes.
+    Errors raise the real exception (custom interpreted exceptions
+    travel as _PyroRaised).
+    """
+
+    def __init__(self, interp, executor):
+        self.interp = interp
+        self._gen = _ThreadGenerator(executor)
+        self._gen.interp = interp
+        self._pending = None
+        self.finished = False
+
+    def resume(self, value=None, throw_exc=None, yield_is_item=False):
+        inner_value = None
+        inner_frames = None
+        while True:
+            if self._pending is not None:
+                pending = self._pending
+                try:
+                    if throw_exc is not None:
+                        yielded = self._throw_into(pending, throw_exc)
+                    else:
+                        yielded = pending.send(value)
+                except StopIteration as stop:
+                    self._pending = None
+                    value = stop.value
+                    throw_exc = None
+                    continue
+                except _Raise as exc:
+                    self._pending = None
+                    value = None
+                    throw_exc = exc.value
+                    inner_value = exc.value
+                    inner_frames = exc.pyro_frames
+                    continue
+                except _PyroRaised as exc:
+                    self._pending = None
+                    value = None
+                    throw_exc = exc.value
+                    inner_value = exc.value
+                    inner_frames = exc.pyro_frames
+                    continue
+                except BaseException as exc:
+                    self._pending = None
+                    value = None
+                    throw_exc = exc
+                    inner_value = exc
+                    inner_frames = getattr(exc, "pyro_frames", None)
+                    continue
+                return ("future", yielded)
+            try:
+                if throw_exc is not None:
+                    item = self._gen.throw(throw_exc)
+                else:
+                    item = self._gen.send(value)
+            except StopIteration as stop:
+                self.finished = True
+                return ("return", stop.value)
+            except _Raise as exc:
+                self.finished = True
+                if inner_frames and exc.value is inner_value:
+                    # The exception came from the awaited coroutine on
+                    # its own thread; stitch its frames after this
+                    # body's so the traceback shows the whole chain.
+                    merged = list(exc.pyro_frames or [])
+                    for frame in inner_frames:
+                        if frame not in merged:
+                            merged.append(frame)
+                    exc.pyro_frames = merged
+                raise self._convert(exc)
+            except BaseException:
+                self.finished = True
+                raise
+            value = None
+            throw_exc = None
+            if isinstance(item, _AwaitRequest):
+                try:
+                    self._pending = _await_iterator(self.interp,
+                                                    item.awaitable)
+                except _Raise as exc:
+                    throw_exc = exc.value
+                except _PyroRaised as exc:
+                    throw_exc = exc.value
+                except BaseException as exc:
+                    throw_exc = exc
+                continue
+            if yield_is_item:
+                return ("item", item)
+            throw_exc = RuntimeError("yield inside a coroutine")
+
+    def _throw_into(self, pending, exc):
+        throw = getattr(pending, "throw", None)
+        if throw is None:
+            _raise_value(exc)
+        if isinstance(exc, PyInstance) and not isinstance(
+                pending, (PyroCoroutine, _AsyncGenStep, _ThreadGenerator)):
+            exc = _PyroRaised(exc)
+        return throw(exc)
+
+    def _convert(self, exc):
+        value = exc.value
+        if isinstance(value, PyInstance) or \
+                not isinstance(value, BaseException):
+            wrapped = _PyroRaised(value)
+            wrapped.pyro_frames = exc.pyro_frames
+            return wrapped
+        try:
+            value.pyro_frames = exc.pyro_frames
+        except Exception:
+            pass
+        return value
+
+    def close(self):
+        if self.finished:
+            return
+        if self._pending is not None:
+            pending = self._pending
+            self._pending = None
+            close = getattr(pending, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+        try:
+            kind, _result = self.resume(throw_exc=GeneratorExit())
+        except GeneratorExit:
+            return
+        except _PyroRaised as exc:
+            if isinstance(exc.value, GeneratorExit):
+                return
+            raise
+        if kind == "return":
+            return
+        self.finished = True
+        raise RuntimeError("coroutine ignored GeneratorExit")
+
+
+def _await_iterator(interp, awaitable):
+    """Return a send/throw iterator driving an awaited object."""
+    if isinstance(awaitable, (PyroCoroutine, _AsyncGenStep)):
+        return awaitable
+    if isinstance(awaitable, PyInstance):
+        method = awaitable.cls.lookup("__await__")
+        if method is None:
+            raise TypeError("object %r can't be used in 'await' "
+                            "expression" % awaitable.cls.name)
+        result = interp.call_value(interp.bind_maybe(method, awaitable),
+                                   [], {}, None)
+        if isinstance(result, (PyroCoroutine, _AsyncGenStep,
+                               _ThreadGenerator)):
+            return result
+        if isinstance(result, PyInstance):
+            return _PyIterator(interp, result, None)
+        if hasattr(result, "__next__"):
+            return result
+        raise TypeError("__await__() returned non-iterator of type %r"
+                        % type(result).__name__)
+    await_method = getattr(awaitable, "__await__", None)
+    if await_method is None:
+        raise TypeError("object %r can't be used in 'await' expression"
+                        % type(awaitable).__name__)
+    return iter(await_method())
+
+
+class PyroCoroutine(collections.abc.Coroutine):
+    """What calling an async def returns.
+
+    Subclassing collections.abc.Coroutine is what lets the real
+    asyncio recognise and drive it (asyncio.run, create_task, gather).
+    """
+
+    def __init__(self, interp, name, executor):
+        self._driver = _AsyncDriver(interp, executor)
+        self.__name__ = name
+        self.__qualname__ = name
+
+    def send(self, value):
+        if self._driver.finished:
+            raise StopIteration()
+        kind, result = self._driver.resume(value)
+        if kind == "return":
+            raise StopIteration(result)
+        return result
+
+    def throw(self, *args):
+        exc = _normalize_throw(self._driver.interp, args)
+        if self._driver.finished:
+            _raise_value(exc)
+        kind, result = self._driver.resume(throw_exc=exc)
+        if kind == "return":
+            raise StopIteration(result)
+        return result
+
+    def close(self):
+        self._driver.close()
+
+    def __await__(self):
+        value = None
+        while True:
+            try:
+                yielded = self.send(value)
+            except StopIteration as stop:
+                return stop.value
+            value = yield yielded
+
+    def __repr__(self):
+        return "<coroutine %s>" % self.__name__
+
+
+class _AsyncGenStep:
+    """The awaitable __anext__() returns: one step of an async gen."""
+
+    def __init__(self, agen, action="next"):
+        self._agen = agen
+        self._action = action
+        self._started = False
+
+    def _map(self, kind, result):
+        if kind == "future":
+            return result
+        if self._action == "close":
+            if kind == "return":
+                raise StopIteration(None)
+            raise RuntimeError("async generator ignored GeneratorExit")
+        if kind == "item":
+            raise StopIteration(result)
+        raise StopAsyncIteration()
+
+    def send(self, value):
+        driver = self._agen._driver
+        if driver.finished:
+            if self._action == "close":
+                raise StopIteration(None)
+            raise StopAsyncIteration()
+        try:
+            if not self._started:
+                self._started = True
+                if self._action == "close":
+                    kind, result = driver.resume(
+                        throw_exc=GeneratorExit(), yield_is_item=True)
+                else:
+                    kind, result = driver.resume(value, yield_is_item=True)
+            else:
+                kind, result = driver.resume(value, yield_is_item=True)
+        except GeneratorExit:
+            if self._action == "close":
+                raise StopIteration(None)
+            raise
+        return self._map(kind, result)
+
+    def throw(self, *args):
+        driver = self._agen._driver
+        exc = _normalize_throw(driver.interp, args)
+        if driver.finished:
+            _raise_value(exc)
+        self._started = True
+        kind, result = driver.resume(throw_exc=exc, yield_is_item=True)
+        return self._map(kind, result)
+
+    def close(self):
+        try:
+            self._agen._driver.close()
+        except Exception:
+            pass
+
+    def __await__(self):
+        value = None
+        while True:
+            try:
+                yielded = self.send(value)
+            except StopIteration as stop:
+                return stop.value
+            value = yield yielded
+
+
+class PyroAsyncGenerator(collections.abc.AsyncGenerator):
+    """What calling an async def with yield returns."""
+
+    def __init__(self, interp, name, executor):
+        self._driver = _AsyncDriver(interp, executor)
+        self.__name__ = name
+
+    def __aiter__(self):
+        return self
+
+    def __anext__(self):
+        return _AsyncGenStep(self)
+
+    def aclose(self):
+        return _AsyncGenStep(self, action="close")
+
+    def asend(self, value):
+        raise NotImplementedError(
+            "asend is not supported yet in Pyroboros")
+
+    def athrow(self, *args):
+        raise NotImplementedError(
+            "athrow is not supported yet in Pyroboros")
+
+    def __repr__(self):
+        return "<async_generator %s>" % self.__name__
+
+
 class PyFunction:
     def __init__(self, interp, name, params, body, closure, defaults,
                  kwdefaults):
@@ -1679,6 +2090,7 @@ class PyFunction:
         self.owner_class = None
         self.bound_self = None
         self.is_generator = _contains_yield(body)
+        self.is_async = False
         self.filename = "<pyroboros>"
         self.line = 0
 
@@ -1687,6 +2099,7 @@ class PyFunction:
                            self.closure, self.defaults, self.kwdefaults)
         bound.owner_class = self.owner_class
         bound.bound_self = instance
+        bound.is_async = self.is_async
         bound.filename = self.filename
         bound.line = self.line
         return bound
@@ -1978,10 +2391,13 @@ class Interpreter:
                     continue
                 return self.exec_body(case.body, env)
             return None
+        if kind == "asyncfor":
+            return self.exec_async_for(node, env)
         if kind == "try":
             return self.exec_try(node, env)
         if kind == "with":
-            return self.exec_with(node, env, 0)
+            return self.exec_with(node, env, 0,
+                                  getattr(node, "is_async", False))
         if kind == "raise":
             if node.value is None:
                 if not self.exception_stack:
@@ -1991,6 +2407,9 @@ class Interpreter:
             value = self.evaluate(node.value, env)
             if isinstance(value, PyClass):
                 value = self.call_value(value, [], {}, node)
+            elif isinstance(value, type) and \
+                    issubclass(value, BaseException):
+                value = value()
             cause = getattr(node, "cause", None)
             if cause is not None:
                 cause_value = self.evaluate(cause, env)
@@ -2223,7 +2642,14 @@ class Interpreter:
             except (_Return, _Break, _Continue):
                 raise
             except _Raise as exc:
-                self.handle_exception(node, env, exc.value)
+                try:
+                    self.handle_exception(node, env, exc.value)
+                except _Raise as reraised:
+                    # An unmatched handler re-raises the same exception;
+                    # keep the traceback captured where it was raised.
+                    if reraised.pyro_frames is None:
+                        reraised.pyro_frames = exc.pyro_frames
+                    raise
             except PyroborosError:
                 raise
             except Exception as exc:  # host exception from primitives
@@ -2273,35 +2699,85 @@ class Interpreter:
             return isinstance(value, exc_type)
         return False
 
-    def exec_with(self, node, env, index):
+    def exec_with(self, node, env, index, is_async=False):
         if index >= len(node.items):
             return self.exec_body(node.body, env)
         context_node, target = node.items[index]
         manager = self.evaluate(context_node, env)
-        enter = self.get_attr(manager, "__enter__", node)
+        enter_name = "__aenter__" if is_async else "__enter__"
+        exit_name = "__aexit__" if is_async else "__exit__"
+        enter = self.get_attr(manager, enter_name, node)
         value = self.call_value(enter, [], {}, node)
+        if is_async:
+            value = self.await_value(value, node)
         if target is not None:
             self.assign(target, value, env)
-        exit_method = self.get_attr(manager, "__exit__", node)
+        exit_method = self.get_attr(manager, exit_name, node)
+
+        def run_exit(exc_type, exc_value):
+            suppressed = self.call_value(
+                exit_method, [exc_type, exc_value, None], {}, node)
+            if is_async:
+                suppressed = self.await_value(suppressed, node)
+            return suppressed
+
         try:
-            result = self.exec_with(node, env, index + 1)
+            result = self.exec_with(node, env, index + 1, is_async)
         except (_Return, _Break, _Continue):
-            self.call_value(exit_method, [None, None, None], {}, node)
+            run_exit(None, None)
             raise
         except _Raise as exc:
-            suppressed = self.call_value(
-                exit_method, [type(exc.value), exc.value, None], {}, node)
-            if not self.truthy(suppressed):
+            if not self.truthy(run_exit(type(exc.value), exc.value)):
                 raise
             return None
         except Exception as exc:
-            suppressed = self.call_value(
-                exit_method, [type(exc), exc, None], {}, node)
-            if not self.truthy(suppressed):
+            if not self.truthy(run_exit(type(exc), exc)):
                 raise
             return None
-        self.call_value(exit_method, [None, None, None], {}, node)
+        run_exit(None, None)
         return result
+
+    def await_value(self, awaitable, node):
+        """Suspend the current async body until awaitable completes.
+
+        Parks this thread on an _AwaitRequest marker; the send()
+        caller drives the awaited object and sends the result back,
+        or throws its exception in here.
+        """
+        yield_fn = getattr(self._tls, "yield_fn", None)
+        if yield_fn is None or not getattr(self._tls, "in_async", False):
+            self.error("SyntaxError: 'await' outside async function",
+                       node)
+        return yield_fn(_AwaitRequest(awaitable))
+
+    def exec_async_for(self, node, env):
+        iterable = self.evaluate(node.iter, env)
+        aiter = self.get_attr(iterable, "__aiter__", node)
+        iterator = self.call_value(aiter, [], {}, node)
+        broke = False
+        while True:
+            frames = self._frames()
+            if frames:
+                frames[-1][1] = node.line
+            anext_method = self.get_attr(iterator, "__anext__", node)
+            awaitable = self.call_value(anext_method, [], {}, node)
+            try:
+                item = self.await_value(awaitable, node)
+            except _Raise as exc:
+                if self.exception_matches(exc.value, StopAsyncIteration):
+                    break
+                raise
+            self.assign(node.target, item, env)
+            try:
+                self.exec_body(node.body, env)
+            except _Break:
+                broke = True
+                break
+            except _Continue:
+                continue
+        if not broke:
+            self.exec_body(node.orelse, env)
+        return None
 
     # -- functions --------------------------------------------------------------
     def make_function(self, node, env, name):
@@ -2313,6 +2789,7 @@ class Interpreter:
             kwdefaults[param] = self.evaluate(default_node, env)
         func = PyFunction(self, name, node.params, node.body, env,
                           defaults, kwdefaults)
+        func.is_async = bool(getattr(node, "is_async", False))
         func.filename = getattr(self, "filename", None) or "<pyroboros>"
         func.line = node.line
         return func
@@ -2371,9 +2848,10 @@ class Interpreter:
                 return PySuper(a[0], a[1])
 
             local.vars.setdefault("super", _super)
-        if func.is_generator:
+        if func.is_generator or func.is_async:
             def executor(yield_fn, _func=func, _local=local):
                 self._tls.yield_fn = yield_fn
+                self._tls.in_async = _func.is_async
                 self._push_frame(_func.filename, _func.line, _func.name)
                 try:
                     self.exec_body(_func.body, _local)
@@ -2383,9 +2861,17 @@ class Interpreter:
                     self._pop_frame()
                 return None
 
+            if func.is_async and func.is_generator:
+                return PyroAsyncGenerator(self, func.name, executor)
+            if func.is_async:
+                return PyroCoroutine(self, func.name, executor)
             gen = _ThreadGenerator(executor)
             gen.interp = self
             return gen
+        # A plain function called from inside an async body is not
+        # itself async: await in it is an error, like CPython.
+        outer_async = getattr(self._tls, "in_async", False)
+        self._tls.in_async = False
         self._push_frame(func.filename, func.line, func.name)
         try:
             self.exec_body(func.body, local)
@@ -2393,6 +2879,7 @@ class Interpreter:
             return ret.value
         finally:
             self._pop_frame()
+            self._tls.in_async = outer_async
         return None
 
     def call_value(self, func, args, kwargs, node):
@@ -2416,10 +2903,18 @@ class Interpreter:
                 return func(*args, **kwargs)
             except _Raise:
                 raise
+            except _PyroRaised as exc:
+                # An interpreted exception that travelled through host
+                # code (e.g. an asyncio Task) comes back as a _Raise.
+                wrapped = _Raise(exc.value)
+                wrapped.pyro_frames = exc.pyro_frames
+                raise wrapped
             except PyroborosError:
                 raise
             except Exception as exc:
-                raise _Raise(exc)
+                wrapped = _Raise(exc)
+                wrapped.pyro_frames = getattr(exc, "pyro_frames", None)
+                raise wrapped
         self.error("TypeError: %r object is not callable"
                    % type(func).__name__, node)
 
@@ -2638,6 +3133,8 @@ class Interpreter:
             upper = self.evaluate(node.upper, env) if node.upper else None
             step = self.evaluate(node.step, env) if node.step else None
             return slice(lower, upper, step)
+        if kind == "await":
+            return self.await_value(self.evaluate(node.value, env), node)
         if kind == "lambda":
             return self.make_function(node, env, "<lambda>")
         if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
@@ -2695,6 +3192,26 @@ class Interpreter:
                 iterable = self.evaluate(gen.iter, env)
             else:
                 iterable = self.evaluate(gen.iter, comp_env)
+            if getattr(gen, "is_async", False):
+                aiter = self.get_attr(iterable, "__aiter__", node)
+                iterator = self.call_value(aiter, [], {}, node)
+                while True:
+                    anext_method = self.get_attr(iterator, "__anext__",
+                                                 node)
+                    awaitable = self.call_value(anext_method, [], {},
+                                                node)
+                    try:
+                        item = self.await_value(awaitable, node)
+                    except _Raise as exc:
+                        if self.exception_matches(exc.value,
+                                                  StopAsyncIteration):
+                            break
+                        raise
+                    self.assign(gen.target, item, comp_env)
+                    if all(self.truthy(self.evaluate(cond, comp_env))
+                           for cond in gen.ifs):
+                        walk(index + 1, emit)
+                return
             for item in self.iterate(iterable, node):
                 self.assign(gen.target, item, comp_env)
                 if all(self.truthy(self.evaluate(cond, comp_env))
@@ -2703,9 +3220,17 @@ class Interpreter:
 
         if node.kind == "genexp":
             # Lazy, like CPython: nothing runs until the first next().
+            # An async clause (or await in the element) makes it an
+            # async generator instead, also like CPython.
+            is_async_gen = _contains_kind(node.elt, ("await",)) or \
+                any(getattr(gen, "is_async", False)
+                    for gen in node.generators)
             filename = getattr(self, "filename", None) or "<pyroboros>"
 
-            def executor(yield_fn, _filename=filename, _line=node.line):
+            def executor(yield_fn, _filename=filename, _line=node.line,
+                         _is_async=is_async_gen):
+                self._tls.yield_fn = yield_fn
+                self._tls.in_async = _is_async
                 self._push_frame(_filename, _line, "<genexpr>")
                 try:
                     walk(0, yield_fn)
@@ -2717,6 +3242,8 @@ class Interpreter:
                     self._pop_frame()
                 return None
 
+            if is_async_gen:
+                return PyroAsyncGenerator(self, "<genexpr>", executor)
             gen = _ThreadGenerator(executor)
             gen.interp = self
             return gen
@@ -3139,6 +3666,33 @@ class _PyIterator:
                 raise
         return next(self.iterator)
 
+    def send(self, value):
+        # Lets a hand-written __await__ iterator be driven like a
+        # generator: send(None) is next(), send(v) goes to its send().
+        if isinstance(self.iterator, PyInstance):
+            method = self.iterator.cls.lookup("send")
+            if method is not None:
+                try:
+                    return self.interp.call_value(
+                        self.interp.bind_maybe(method, self.iterator),
+                        [value], {}, self.node)
+                except _Raise as exc:
+                    if isinstance(exc.value, StopIteration):
+                        raise StopIteration(exc.value.value)
+                    raise
+        if value is not None:
+            raise TypeError("can't send non-None value to this iterator")
+        return next(self)
+
+    def throw(self, exc):
+        if isinstance(self.iterator, PyInstance):
+            method = self.iterator.cls.lookup("throw")
+            if method is not None:
+                return self.interp.call_value(
+                    self.interp.bind_maybe(method, self.iterator),
+                    [exc], {}, self.node)
+        _raise_value(exc)
+
 
 # --------------------------------------------------------------------------
 # Builtins
@@ -3444,7 +3998,7 @@ def make_builtins(interp):
             "RecursionError", "RuntimeError", "StopIteration", "SyntaxError",
             "SystemExit", "TypeError", "ValueError", "ZeroDivisionError",
             "FileNotFoundError", "PermissionError", "TimeoutError",
-            "GeneratorExit",
+            "GeneratorExit", "StopAsyncIteration",
             "ConnectionError", "ModuleNotFoundError", "IndentationError"):
         builtins[exc_name] = getattr(_host_builtins, exc_name)
     return builtins
