@@ -155,6 +155,40 @@ SNIPPETS = [
     "    except ValueError as e:\n        raise RuntimeError('outer') from e\n"
     "except RuntimeError as e:\n    print(e, type(e.__cause__).__name__)",
     "print(isinstance(True, int), isinstance(True, bool))",
+    # walrus (v0.3)
+    "data = [1, 2, 3, 4]\nif (n := len(data)) > 2:\n    print('len', n)\n"
+    "total = 0\nwhile (x := total + 1) < 4:\n    total = x\nprint(total, x)",
+    "print([y for v in [1, 2, 3, 4] if (y := v * 2) > 4], y)",
+    "print(f'{(z := 9)} {z}', {(b := 2): b * 10})",
+    # match (v0.3)
+    "for value in [1, 2, 9]:\n    match value:\n"
+    "        case 1 | 2:\n            print('small', value)\n"
+    "        case _:\n            print('big', value)",
+    "match [1, 2, 3, 4]:\n    case [first, *middle, last]:\n"
+    "        print(first, middle, last)",
+    "match {'a': 1, 'b': 2, 'c': 3}:\n"
+    "    case {'a': a, **rest}:\n        print(a, rest)",
+    "class Point:\n    __match_args__ = ('x', 'y')\n"
+    "    def __init__(self, x, y):\n        self.x = x\n        self.y = y\n"
+    "match Point(0, 5):\n    case Point(0, y):\n        print('on y', y)\n"
+    "    case Point(x=x, y=y):\n        print(x, y)",
+    "def describe(value):\n    match value:\n"
+    "        case int() as n if n > 10:\n            return 'big int'\n"
+    "        case str() as s:\n            return 'str ' + s\n"
+    "        case None:\n            return 'none'\n"
+    "        case _:\n            return 'other'\n"
+    "print(describe(42), describe('hi'), describe(None), describe(3.5))",
+    "class Color:\n    RED = 1\n    BLUE = 2\n"
+    "match 2:\n    case Color.RED:\n        print('red')\n"
+    "    case Color.BLUE:\n        print('blue')\n"
+    "match -3:\n    case -3:\n        print('minus three')\n"
+    "    case _:\n        print('other')",
+    "match [[1, 2], [3]]:\n    case [[a, b], [c]]:\n        print(a, b, c)\n"
+    "match (1, 2):\n    case 1, 2:\n        print('bare pair')",
+    "match = 5\ncase = 6\nprint(match, case)",
+    "match 99:\n    case 1:\n        print('one')\nprint('no case ok')\n"
+    "match 5:\n    case (only,):\n        print('bad')\n"
+    "    case other:\n        print('capture', other)",
 ]
 
 
@@ -178,6 +212,50 @@ class ErrorTests(unittest.TestCase):
     def test_uncaught_exception(self):
         with self.assertRaises(pyroboros._Raise):
             pyroboros.run_source("raise ValueError('boom')")
+
+    def test_traceback_through_calls(self):
+        source = ("def inner():\n"
+                  "    raise ValueError('boom')\n"
+                  "def outer():\n"
+                  "    inner()\n"
+                  "outer()\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn("Traceback (most recent call last):", text)
+        module_at = text.index('File "prog.py", line 5, in <module>')
+        outer_at = text.index('File "prog.py", line 4, in outer')
+        inner_at = text.index('File "prog.py", line 2, in inner')
+        self.assertLess(module_at, outer_at)
+        self.assertLess(outer_at, inner_at)
+        self.assertTrue(text.endswith("ValueError: boom"))
+
+    def test_traceback_name_error(self):
+        with self.assertRaises(pyroboros.PyroborosError) as caught:
+            pyroboros.run_source("x = 1\nprint(undefined_name)\n",
+                                 "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn('File "prog.py", line 2, in <module>', text)
+        self.assertIn("NameError", text)
+
+    def test_traceback_through_generator(self):
+        source = ("def gen():\n"
+                  "    yield 1\n"
+                  "    raise RuntimeError('gen boom')\n"
+                  "for value in gen():\n"
+                  "    print(value)\n")
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            with self.assertRaises(pyroboros._Raise) as caught:
+                pyroboros.run_source(source, "prog.py")
+        self.assertEqual(buffer.getvalue(), "1\n")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn('File "prog.py", line 4, in <module>', text)
+        self.assertIn('File "prog.py", line 3, in gen', text)
+        self.assertTrue(text.endswith("RuntimeError: gen boom"))
 
     def test_no_cheating(self):
         # The interpreter itself must not lean on CPython's parser/evaluator.

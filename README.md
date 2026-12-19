@@ -41,7 +41,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.2.1
+## What works in v0.3.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -54,7 +54,13 @@ python3 pyroboros.py examples/demo.py
 - Generators: `yield`, `yield from`, `send()`, `close()`, lazy
   generator expressions
 - Comprehensions (list/set/dict/generator), slicing, unpacking,
-  starred assignment, chained comparisons, ternary expressions
+  starred assignment, chained comparisons, ternary expressions,
+  walrus operator (`:=`)
+- `match`/`case`: literal, capture, wildcard, or, sequence (with
+  `*rest`), mapping (with `**rest`), class patterns
+  (`__match_args__` and keyword), `as` patterns, and guards
+- Tracebacks with file, line and function for every frame, including
+  through generators
 - `try`/`except`/`else`/`finally`, custom exceptions, `with`,
   `assert`, `del`
 - Imports: standard library modules, plus local `.py` files are
@@ -64,14 +70,15 @@ python3 pyroboros.py examples/demo.py
 
 - **Speed**: tree-walking interpreters are slow. `fib(20)` takes
   ~0.39s vs CPython's ~0.04s (roughly 10x slower).
-- No `async`/`await`, no `match` yet.
+- No `async`/`await` yet.
 - Some CPython corner cases (exact scoping rules, descriptors,
   metaclasses) are simplified.
 
 ## Tests
 
-74 differential tests: every snippet must print exactly what CPython
-prints, plus a self-hosting test (Pyroboros running Pyroboros).
+86 differential tests: every snippet must print exactly what CPython
+prints, plus traceback tests and a self-hosting test (Pyroboros
+running Pyroboros).
 
 ```bash
 python3 -m unittest discover -s tests

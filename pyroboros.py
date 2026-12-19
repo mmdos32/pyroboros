@@ -15,7 +15,7 @@ import queue
 import sys
 import threading
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 
 class PyroborosError(Exception):
@@ -26,6 +26,7 @@ class PyroborosError(Exception):
         self.message = message
         self.line = line
         self.filename = filename
+        self.pyro_frames = None
 
 
 class _Return(Exception):
@@ -46,6 +47,7 @@ class _Raise(Exception):
 
     def __init__(self, value):
         self.value = value
+        self.pyro_frames = None
 
 
 # --------------------------------------------------------------------------
@@ -462,6 +464,8 @@ class Parser:
                 return [self.parse_try()]
             if word == "with":
                 return [self.parse_with()]
+            if word == "match" and self._looks_like_match():
+                return [self.parse_match()]
             if word == "async":
                 self.error("async is not supported yet in Pyroboros")
         stmts = self.parse_simple_list()
@@ -814,8 +818,233 @@ class Parser:
         self.expect_op(":")
         return Node("with", tok.line, items=items, body=self.parse_suite())
 
+    def _looks_like_match(self):
+        # "match" is a soft keyword: match = 5, match(x) and match.group()
+        # are ordinary expressions, not a match statement.  But
+        # match (x, y): and match [1, 2]: are match statements, so for a
+        # bracketed subject check whether a colon follows the bracket.
+        nxt = self.peek(1)
+        if nxt.kind in ("NEWLINE", "SEMI", "EOF", "DEDENT"):
+            return False
+        if nxt.kind == "OP" and nxt.value in ("(", "[", "{"):
+            depth = 0
+            idx = 1
+            while True:
+                tok = self.peek(idx)
+                if tok.kind in ("EOF", "NEWLINE"):
+                    return False
+                if tok.kind == "OP" and tok.value in ("(", "[", "{"):
+                    depth += 1
+                elif tok.kind == "OP" and tok.value in (")", "]", "}"):
+                    depth -= 1
+                    if depth == 0:
+                        after = self.peek(idx + 1)
+                        return after.kind == "OP" and after.value == ":"
+                idx += 1
+        if nxt.kind == "OP" and nxt.value in (
+                "=", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=",
+                "|=", "^=", "<<=", ">>=", ".", ",", ":", ";"):
+            return False
+        return True
+
+    def parse_match(self):
+        tok = self.advance()  # match
+        subject = self.parse_expression_list()
+        self.expect_op(":")
+        if not self.at_kind("NEWLINE"):
+            self.error("expected newline after match subject")
+        self.advance()
+        if not self.at_kind("INDENT"):
+            self.error("expected an indented block after match")
+        self.advance()
+        cases = []
+        while not self.at_kind("DEDENT", "EOF"):
+            if self.at_kind("NEWLINE"):
+                self.advance()
+                continue
+            if not self.at_name("case"):
+                self.error("expected 'case' inside match block")
+            ctok = self.advance()
+            pattern = self.parse_pattern()
+            guard = None
+            if self.accept_name("if"):
+                guard = self.parse_expression()
+            self.expect_op(":")
+            body = self.parse_suite()
+            cases.append(Node("case", ctok.line, pattern=pattern,
+                              guard=guard, body=body))
+        self.advance()  # DEDENT
+        if not cases:
+            self.error("match needs at least one case")
+        return Node("match", tok.line, subject=subject, cases=cases)
+
+    # -- patterns (for match) -------------------------------------------------
+    def parse_pattern(self):
+        # Top level of a case: a bare sequence a, b is allowed too.
+        first = self.parse_or_pattern()
+        if self.at_op(","):
+            elts = [first]
+            while self.accept_op(","):
+                if self.at_op(":", "]", ")") or self.at_name("if"):
+                    break
+                elts.append(self.parse_or_pattern())
+            return Node("pat_seq", first.line, elts=elts)
+        return first
+
+    def parse_or_pattern(self):
+        first = self.parse_pattern_atom()
+        if self.at_op("|"):
+            alts = [first]
+            while self.accept_op("|"):
+                alts.append(self.parse_pattern_atom())
+            first = Node("pat_or", first.line, alts=alts)
+        if self.at_name("as"):
+            self.advance()
+            name = self.expect_name().value
+            return Node("pat_as", first.line, pattern=first, name=name)
+        return first
+
+    def parse_pattern_atom(self):
+        tok = self.peek()
+        if tok.kind == "NUMBER":
+            self.advance()
+            return Node("pat_literal", tok.line,
+                        value=Node("const", tok.line, value=tok.value))
+        if tok.kind == "STRING":
+            node = self.parse_atom()
+            return Node("pat_literal", tok.line, value=node)
+        if tok.kind == "OP" and tok.value in ("-", "+"):
+            self.advance()
+            num = self.peek()
+            if num.kind != "NUMBER":
+                self.error("expected a number after %r in pattern"
+                           % tok.value)
+            self.advance()
+            value = -num.value if tok.value == "-" else num.value
+            return Node("pat_literal", tok.line,
+                        value=Node("const", tok.line, value=value))
+        if tok.kind == "OP" and tok.value == "*":
+            self.advance()
+            name = self.expect_name().value
+            return Node("pat_star", tok.line,
+                        name=None if name == "_" else name)
+        if tok.kind == "OP" and tok.value in ("[", "("):
+            opening = tok.value
+            closing = "]" if opening == "[" else ")"
+            self.advance()
+            elts = []
+            saw_comma = False
+            while not self.at_op(closing):
+                elts.append(self.parse_or_pattern())
+                if not self.accept_op(","):
+                    break
+                saw_comma = True
+            self.expect_op(closing)
+            if opening == "(" and len(elts) == 1 and not saw_comma:
+                # (pattern) is grouping; (pattern,) is a 1-sequence.
+                return elts[0]
+            return Node("pat_seq", tok.line, elts=elts)
+        if tok.kind == "OP" and tok.value == "{":
+            return self.parse_mapping_pattern()
+        if tok.kind == "NAME":
+            if tok.value in ("True", "False", "None"):
+                self.advance()
+                value = {"True": True, "False": False,
+                         "None": None}[tok.value]
+                return Node("pat_literal", tok.line,
+                            value=Node("const", tok.line, value=value))
+            if tok.value in KEYWORDS:
+                self.error("unexpected keyword %r in pattern" % tok.value)
+            self.advance()
+            expr = Node("name", tok.line, id=tok.value)
+            dotted = False
+            while self.accept_op("."):
+                dotted = True
+                expr = Node("attr", tok.line, value=expr,
+                            attr=self.expect_name().value)
+            if self.at_op("("):
+                return self.parse_class_pattern(expr, tok.line)
+            if dotted:
+                return Node("pat_value", tok.line, value=expr)
+            if tok.value == "_":
+                return Node("pat_wildcard", tok.line)
+            return Node("pat_capture", tok.line, name=tok.value)
+        self.error("unexpected %r in pattern" % (tok.value,))
+
+    def parse_mapping_pattern(self):
+        tok = self.advance()  # {
+        items = []
+        rest = None
+        while not self.at_op("}"):
+            if self.accept_op("**"):
+                rest = self.expect_name().value
+            else:
+                key = self.parse_pattern_key()
+                self.expect_op(":")
+                items.append((key, self.parse_or_pattern()))
+            if not self.accept_op(","):
+                break
+        self.expect_op("}")
+        return Node("pat_map", tok.line, items=items,
+                    rest=None if rest == "_" else rest)
+
+    def parse_pattern_key(self):
+        tok = self.peek()
+        if tok.kind == "STRING":
+            return self.parse_atom()
+        if tok.kind == "NUMBER":
+            self.advance()
+            return Node("const", tok.line, value=tok.value)
+        if tok.kind == "OP" and tok.value in ("-", "+"):
+            self.advance()
+            num = self.peek()
+            if num.kind != "NUMBER":
+                self.error("expected a number in mapping pattern key")
+            self.advance()
+            value = -num.value if tok.value == "-" else num.value
+            return Node("const", tok.line, value=value)
+        if tok.kind == "NAME":
+            self.advance()
+            expr = Node("name", tok.line, id=tok.value)
+            while self.accept_op("."):
+                expr = Node("attr", tok.line, value=expr,
+                            attr=self.expect_name().value)
+            return expr
+        self.error("unexpected %r in mapping pattern key" % (tok.value,))
+
+    def parse_class_pattern(self, cls_expr, line):
+        self.expect_op("(")
+        pos = []
+        kw = []
+        while not self.at_op(")"):
+            if (self.peek().kind == "NAME"
+                    and self.peek().value not in KEYWORDS
+                    and self.peek(1).kind == "OP"
+                    and self.peek(1).value == "="):
+                name = self.advance().value
+                self.advance()
+                kw.append((name, self.parse_or_pattern()))
+            else:
+                if kw:
+                    self.error("positional pattern after keyword pattern")
+                pos.append(self.parse_or_pattern())
+            if not self.accept_op(","):
+                break
+        self.expect_op(")")
+        return Node("pat_class", line, cls=cls_expr, pos=pos, kw=kw)
+
     # -- expressions ---------------------------------------------------------
     def parse_expression(self):
+        tok = self.peek()
+        if (tok.kind == "NAME" and tok.value not in KEYWORDS
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == ":="):
+            # Walrus: name := value (usually parenthesised, like CPython
+            # requires in most positions; we are a little more permissive).
+            self.advance()
+            self.advance()
+            return Node("namedexpr", tok.line, target=tok.value,
+                        value=self.parse_expression())
         if self.at_name("yield"):
             tok = self.advance()
             if self.accept_name("from"):
@@ -1254,7 +1483,8 @@ class Parser:
                 depth += 1
             elif ch in ")]}":
                 depth -= 1
-            elif depth == 0 and ch == ":":
+            elif depth == 0 and ch == ":" and \
+                    inner[idx + 1:idx + 2] != "=":
                 split = idx
                 break
             elif depth == 0 and ch == "!" and idx + 1 < len(inner) \
@@ -1290,13 +1520,15 @@ def parse(source, filename="<pyroboros>"):
 # --------------------------------------------------------------------------
 
 class Env:
-    __slots__ = ("vars", "parent", "global_names", "nonlocal_names")
+    __slots__ = ("vars", "parent", "global_names", "nonlocal_names",
+                 "is_comprehension")
 
     def __init__(self, parent=None):
         self.vars = {}
         self.parent = parent
         self.global_names = set()
         self.nonlocal_names = set()
+        self.is_comprehension = False
 
     def root(self):
         env = self
@@ -1349,12 +1581,24 @@ class _ThreadGenerator:
         self._started = False
         self._finished = False
         self._return_value = None
+        self.interp = None
 
     def __iter__(self):
         return self
 
     def __next__(self):
         return self.send(None)
+
+    def _reraise(self, payload):
+        if isinstance(payload, _Raise):
+            # Prepend the consuming thread's frames: the generator ran
+            # on its own thread, so its snapshot lacks the caller.
+            if self.interp is not None and payload.pyro_frames:
+                caller = self.interp._snapshot_frames()
+                if caller and payload.pyro_frames[:len(caller)] != caller:
+                    payload.pyro_frames = caller + payload.pyro_frames
+            raise payload
+        raise _Raise(payload)
 
     def _yield(self, value):
         self._to_caller.put(("yield", value))
@@ -1367,7 +1611,8 @@ class _ThreadGenerator:
         try:
             result = self._executor(self._yield)
         except _Raise as exc:
-            self._to_caller.put(("raise", exc.value))
+            # Pass the wrapper itself so its traceback frames survive.
+            self._to_caller.put(("raise", exc))
         except BaseException as exc:  # host errors travel back too
             self._to_caller.put(("raise", exc))
         else:
@@ -1392,7 +1637,7 @@ class _ThreadGenerator:
         if kind == "return":
             self._return_value = payload
             raise StopIteration(payload)
-        raise _Raise(payload)
+        self._reraise(payload)
 
     def throw(self, exc):
         if self._finished or not self._started:
@@ -1405,7 +1650,7 @@ class _ThreadGenerator:
         if kind == "return":
             self._return_value = payload
             raise StopIteration(payload)
-        raise _Raise(payload)
+        self._reraise(payload)
 
     def close(self):
         if self._finished or not self._started:
@@ -1434,12 +1679,16 @@ class PyFunction:
         self.owner_class = None
         self.bound_self = None
         self.is_generator = _contains_yield(body)
+        self.filename = "<pyroboros>"
+        self.line = 0
 
     def bind(self, instance):
         bound = PyFunction(self.interp, self.name, self.params, self.body,
                            self.closure, self.defaults, self.kwdefaults)
         bound.owner_class = self.owner_class
         bound.bound_self = instance
+        bound.filename = self.filename
+        bound.line = self.line
         return bound
 
     def __call__(self, *args, **kwargs):
@@ -1564,9 +1813,35 @@ class Interpreter:
             env.vars["__name__"] = "__main__"
             env.vars["__file__"] = filename
         tree = parse(source, filename)
+        old_filename = getattr(self, "filename", None)
         self.filename = filename
-        self.exec_body(tree.body, env)
+        self._push_frame(filename, 1, "<module>")
+        try:
+            self.exec_body(tree.body, env)
+        finally:
+            self._pop_frame()
+            self.filename = old_filename
         return env
+
+    # -- traceback frames -----------------------------------------------------
+    def _frames(self):
+        frames = getattr(self._tls, "frames", None)
+        if frames is None:
+            frames = []
+            self._tls.frames = frames
+        return frames
+
+    def _push_frame(self, filename, line, name):
+        self._frames().append([filename, line, name])
+
+    def _pop_frame(self):
+        frames = self._frames()
+        if frames:
+            frames.pop()
+
+    def _snapshot_frames(self):
+        return [(frame[0], frame[1], frame[2])
+                for frame in self._frames()]
 
     def error(self, message, node=None):
         line = node.line if node is not None else None
@@ -1580,6 +1855,19 @@ class Interpreter:
         return result
 
     def exec_stmt(self, node, env):
+        frames = self._frames()
+        if frames:
+            frames[-1][1] = node.line
+        try:
+            return self._exec_stmt(node, env)
+        except (_Raise, PyroborosError) as exc:
+            # Capture the call stack at the deepest statement, before
+            # the frames unwind, so format_error can show a traceback.
+            if getattr(exc, "pyro_frames", None) is None:
+                exc.pyro_frames = self._snapshot_frames()
+            raise
+
+    def _exec_stmt(self, node, env):
         kind = node.kind
         if kind == "expr":
             return self.evaluate(node.value, env)
@@ -1609,7 +1897,14 @@ class Interpreter:
             return self.exec_body(node.orelse, env)
         if kind == "while":
             broke = False
-            while self.truthy(self.evaluate(node.test, env)):
+            while True:
+                # Reset the frame line so an error in the test (or in a
+                # call it makes) points at the while line, not the body.
+                frames = self._frames()
+                if frames:
+                    frames[-1][1] = node.line
+                if not self.truthy(self.evaluate(node.test, env)):
+                    break
                 try:
                     self.exec_body(node.body, env)
                 except _Break:
@@ -1622,7 +1917,15 @@ class Interpreter:
             return None
         if kind == "for":
             broke = False
-            for item in self.iterate(self.evaluate(node.iter, env), node):
+            iterator = self.iterate(self.evaluate(node.iter, env), node)
+            while True:
+                frames = self._frames()
+                if frames:
+                    frames[-1][1] = node.line
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
                 self.assign(node.target, item, env)
                 try:
                     self.exec_body(node.body, env)
@@ -1649,12 +1952,31 @@ class Interpreter:
             if not bases:
                 bases = [OBJECT_CLASS]
             class_env = Env(env)
-            self.exec_body(node.body, class_env)
+            self._push_frame(getattr(self, "filename", "<pyroboros>"),
+                             node.line, node.name)
+            try:
+                self.exec_body(node.body, class_env)
+            finally:
+                self._pop_frame()
             cls = PyClass(node.name, bases, dict(class_env.vars))
             for decorator in reversed(node.decorators):
                 cls = self.call_value(self.evaluate(decorator, env), [cls], {},
                                       node)
             env.vars[node.name] = cls
+            return None
+        if kind == "match":
+            subject = self.evaluate(node.subject, env)
+            for case in node.cases:
+                bindings = self.match_pattern(case.pattern, subject, env)
+                if bindings is None:
+                    continue
+                for name, value in bindings.items():
+                    self.assign(Node("name", case.line, id=name), value,
+                                env)
+                if case.guard is not None and not self.truthy(
+                        self.evaluate(case.guard, env)):
+                    continue
+                return self.exec_body(case.body, env)
             return None
         if kind == "try":
             return self.exec_try(node, env)
@@ -1724,6 +2046,175 @@ class Interpreter:
                 env.vars[alias or name] = value
             return None
         self.error("unsupported statement %r" % kind, node)
+
+    # -- pattern matching -------------------------------------------------------
+    def match_pattern(self, pattern, value, env):
+        """Return a dict of captured names, or None if it does not match.
+
+        Bindings are only applied by the caller once the whole pattern
+        has matched, so a failed alternative leaves nothing behind.
+        """
+        kind = pattern.kind
+        if kind == "pat_wildcard":
+            return {}
+        if kind == "pat_capture":
+            return {pattern.name: value}
+        if kind == "pat_literal":
+            literal = self.evaluate(pattern.value, env)
+            if literal is None or isinstance(literal, bool):
+                return {} if value is literal else None
+            return {} if self.compare("==", value, literal,
+                                      pattern) else None
+        if kind == "pat_value":
+            expected = self.evaluate(pattern.value, env)
+            return {} if self.compare("==", value, expected,
+                                      pattern) else None
+        if kind == "pat_or":
+            for alt in pattern.alts:
+                bindings = self.match_pattern(alt, value, env)
+                if bindings is not None:
+                    return bindings
+            return None
+        if kind == "pat_as":
+            bindings = self.match_pattern(pattern.pattern, value, env)
+            if bindings is None:
+                return None
+            if pattern.name != "_":
+                bindings[pattern.name] = value
+            return bindings
+        if kind == "pat_seq":
+            return self._match_sequence(pattern, value, env)
+        if kind == "pat_map":
+            return self._match_mapping(pattern, value, env)
+        if kind == "pat_class":
+            return self._match_class(pattern, value, env)
+        self.error("unsupported pattern %r" % kind, pattern)
+
+    def _match_sequence(self, pattern, value, env):
+        if isinstance(value, (str, bytes, bytearray, dict, set,
+                              frozenset)):
+            return None
+        if isinstance(value, PyInstance):
+            # Objects with __len__/__getitem__ count as sequences too.
+            if value.cls.lookup("__len__") is None or \
+                    value.cls.lookup("__getitem__") is None:
+                return None
+            items = list(self.iterate(value, pattern))
+        elif isinstance(value, (list, tuple)):
+            items = list(value)
+        else:
+            return None
+        elts = pattern.elts
+        starred = [i for i, elt in enumerate(elts)
+                   if elt.kind == "pat_star"]
+        bindings = {}
+        if starred:
+            idx = starred[0]
+            before = elts[:idx]
+            after = elts[idx + 1:]
+            if len(items) < len(before) + len(after):
+                return None
+            pairs = list(zip(before, items[:len(before)]))
+            pairs += list(zip(after,
+                              items[len(items) - len(after):]))
+            if elts[idx].name is not None:
+                bindings[elts[idx].name] = \
+                    items[len(before):len(items) - len(after)]
+        else:
+            if len(items) != len(elts):
+                return None
+            pairs = list(zip(elts, items))
+        for sub, item in pairs:
+            sub_bindings = self.match_pattern(sub, item, env)
+            if sub_bindings is None:
+                return None
+            bindings.update(sub_bindings)
+        return bindings
+
+    def _match_mapping(self, pattern, value, env):
+        if not isinstance(value, dict):
+            return None
+        bindings = {}
+        seen_keys = []
+        for key_node, sub in pattern.items:
+            key = self.evaluate(key_node, env)
+            if key not in value:
+                return None
+            seen_keys.append(key)
+            sub_bindings = self.match_pattern(sub, value[key], env)
+            if sub_bindings is None:
+                return None
+            bindings.update(sub_bindings)
+        if pattern.rest is not None:
+            bindings[pattern.rest] = {
+                key: item for key, item in value.items()
+                if key not in seen_keys}
+        return bindings
+
+    def _is_instance(self, value, cls):
+        cls = _resolve_type(cls)
+        if isinstance(cls, tuple):
+            return any(self._is_instance(value, item) for item in cls)
+        if isinstance(value, PyInstance) and isinstance(cls, PyClass):
+            return value.cls.is_subclass_of(cls)
+        pyro_class = getattr(value, "_pyroboros_class", None)
+        if pyro_class is not None and isinstance(cls, PyClass):
+            return pyro_class.is_subclass_of(cls)
+        if isinstance(value, PyInstance) and isinstance(cls, type):
+            for klass in value.cls.mro():
+                for base in klass.bases:
+                    if isinstance(base, type) and issubclass(base, cls):
+                        return True
+            return False
+        if isinstance(cls, type):
+            return isinstance(value, cls)
+        return False
+
+    def _match_class(self, pattern, value, env):
+        cls = self.evaluate(pattern.cls, env)
+        if not self._is_instance(value, cls):
+            return None
+        bindings = {}
+        if pattern.pos:
+            match_args = None
+            if isinstance(cls, PyClass):
+                match_args = cls.lookup("__match_args__")
+            else:
+                match_args = getattr(cls, "__match_args__", None)
+            if match_args is None:
+                # Builtins like int(x) / str(s) match the value itself.
+                resolved = _resolve_type(cls)
+                if resolved in (int, float, complex, str, bool, bytes,
+                                bytearray, list, tuple, dict, set,
+                                frozenset) and len(pattern.pos) == 1:
+                    return self.match_pattern(pattern.pos[0], value, env)
+                self.error("TypeError: %s() accepts 0 positional "
+                           "sub-patterns" % getattr(cls, "name",
+                                                    type(cls).__name__),
+                           pattern)
+            if len(pattern.pos) > len(match_args):
+                self.error("TypeError: %s() accepts %d positional "
+                           "sub-patterns" % (getattr(cls, "name", cls),
+                                             len(match_args)), pattern)
+            for attr, sub in zip(match_args, pattern.pos):
+                try:
+                    item = self.get_attr(value, attr, pattern)
+                except PyroborosError:
+                    return None
+                sub_bindings = self.match_pattern(sub, item, env)
+                if sub_bindings is None:
+                    return None
+                bindings.update(sub_bindings)
+        for attr, sub in pattern.kw:
+            try:
+                item = self.get_attr(value, attr, pattern)
+            except PyroborosError:
+                return None
+            sub_bindings = self.match_pattern(sub, item, env)
+            if sub_bindings is None:
+                return None
+            bindings.update(sub_bindings)
+        return bindings
 
     def exec_try(self, node, env):
         try:
@@ -1820,8 +2311,11 @@ class Interpreter:
         kwdefaults = {}
         for param, default_node in node.params["kwdefaults"].items():
             kwdefaults[param] = self.evaluate(default_node, env)
-        return PyFunction(self, name, node.params, node.body, env,
+        func = PyFunction(self, name, node.params, node.body, env,
                           defaults, kwdefaults)
+        func.filename = getattr(self, "filename", None) or "<pyroboros>"
+        func.line = node.line
+        return func
 
     def call_function(self, func, args, kwargs, node):
         params = func.params
@@ -1880,17 +2374,25 @@ class Interpreter:
         if func.is_generator:
             def executor(yield_fn, _func=func, _local=local):
                 self._tls.yield_fn = yield_fn
+                self._push_frame(_func.filename, _func.line, _func.name)
                 try:
                     self.exec_body(_func.body, _local)
                 except _Return as ret:
                     return ret.value
+                finally:
+                    self._pop_frame()
                 return None
 
-            return _ThreadGenerator(executor)
+            gen = _ThreadGenerator(executor)
+            gen.interp = self
+            return gen
+        self._push_frame(func.filename, func.line, func.name)
         try:
             self.exec_body(func.body, local)
         except _Return as ret:
             return ret.value
+        finally:
+            self._pop_frame()
         return None
 
     def call_value(self, func, args, kwargs, node):
@@ -2039,6 +2541,17 @@ class Interpreter:
             if node.id in self.builtins:
                 return self.builtins[node.id]
             self.error("NameError: name %r is not defined" % node.id, node)
+        if kind == "namedexpr":
+            value = self.evaluate(node.value, env)
+            # A walrus in a comprehension binds in the containing scope,
+            # not the comprehension's own scope (like CPython).
+            target_env = env
+            while getattr(target_env, "is_comprehension", False) and \
+                    target_env.parent is not None:
+                target_env = target_env.parent
+            self.assign(Node("name", node.line, id=node.target), value,
+                        target_env)
+            return value
         if kind == "list":
             return self.eval_display(node.elts, env)
         if kind == "tuple":
@@ -2051,8 +2564,8 @@ class Interpreter:
                 if key_node is None:
                     result.update(self.evaluate(value_node, env))
                 else:
-                    result[self.evaluate(key_node, env)] = \
-                        self.evaluate(value_node, env)
+                    key = self.evaluate(key_node, env)
+                    result[key] = self.evaluate(value_node, env)
             return result
         if kind == "joinstr":
             return "".join(self.to_str(self.evaluate(part, env))
@@ -2166,6 +2679,7 @@ class Interpreter:
 
     def eval_comprehension(self, node, env):
         comp_env = Env(env)
+        comp_env.is_comprehension = True
         results = []
 
         def walk(index, emit):
@@ -2189,11 +2703,23 @@ class Interpreter:
 
         if node.kind == "genexp":
             # Lazy, like CPython: nothing runs until the first next().
-            def executor(yield_fn):
-                walk(0, yield_fn)
+            filename = getattr(self, "filename", None) or "<pyroboros>"
+
+            def executor(yield_fn, _filename=filename, _line=node.line):
+                self._push_frame(_filename, _line, "<genexpr>")
+                try:
+                    walk(0, yield_fn)
+                except (_Raise, PyroborosError) as exc:
+                    if getattr(exc, "pyro_frames", None) is None:
+                        exc.pyro_frames = self._snapshot_frames()
+                    raise
+                finally:
+                    self._pop_frame()
                 return None
 
-            return _ThreadGenerator(executor)
+            gen = _ThreadGenerator(executor)
+            gen.interp = self
+            return gen
         walk(0, results.append)
         if node.kind == "listcomp":
             return results
@@ -2929,21 +3455,34 @@ def make_builtins(interp):
 # --------------------------------------------------------------------------
 
 def format_error(exc, interp):
+    frames = getattr(exc, "pyro_frames", None)
     if isinstance(exc, PyroborosError):
-        location = ""
-        if exc.filename:
-            location = '  File "%s"' % exc.filename
-            if exc.line:
-                location += ", line %d" % exc.line
-            location += "\n"
-        return "Traceback (most recent call last):\n%s%s" % (
-            location, exc.message)
-    if isinstance(exc, _Raise):
+        message = exc.message
+        if not frames and exc.filename:
+            frames = [(exc.filename, exc.line, "<module>")]
+    elif isinstance(exc, _Raise):
         value = exc.value
         if isinstance(value, PyInstance):
-            return "%s: %s" % (value.cls.name, interp.to_str(value))
-        return "%s: %s" % (type(value).__name__, value)
-    return "%s: %s" % (type(exc).__name__, exc)
+            text = interp.to_str(value)
+            message = "%s: %s" % (value.cls.name, text) if text \
+                else value.cls.name
+        else:
+            text = str(value)
+            message = "%s: %s" % (type(value).__name__, text) if text \
+                else type(value).__name__
+    else:
+        message = "%s: %s" % (type(exc).__name__, exc)
+    if not frames:
+        return message
+    lines = ["Traceback (most recent call last):"]
+    for filename, line, name in frames:
+        location = '  File "%s"' % filename
+        if line:
+            location += ", line %d" % line
+        location += ", in %s" % name
+        lines.append(location)
+    lines.append(message)
+    return "\n".join(lines)
 
 
 def run_source(source, filename="<pyroboros>", base_dir=None):
