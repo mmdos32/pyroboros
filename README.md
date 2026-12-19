@@ -1,0 +1,83 @@
+# Pyroboros 🐍
+
+**A Python interpreter written in Python, from scratch.**
+
+Named after the ouroboros — the snake that eats its own tail — because
+Pyroboros can already run itself:
+
+```bash
+python3 pyroboros.py pyroboros.py -c 'print("nested:", 6 * 7)'
+# nested: 42
+```
+
+It even survives a third level (give it ~40 seconds):
+
+```bash
+python3 pyroboros.py pyroboros.py pyroboros.py -c 'print("triple:", 1 + 1)'
+# triple: 2
+```
+
+## How it works
+
+Everything is hand-written in a single file, `pyroboros.py`:
+
+1. **Lexer** — turns source text into tokens (including Python's
+   indentation rules: `INDENT`/`DEDENT`).
+2. **Parser** — recursive descent with precedence climbing; builds an AST.
+3. **Evaluator** — tree-walking interpreter with lexical scoping,
+   closures, classes, and its own object model.
+
+No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
+Python — a test enforces this. The host only provides primitive values
+(`int`, `str`, `list`, ...) and the standard library. Even the builtin
+`eval()` inside interpreted programs is implemented by Pyroboros itself.
+
+## Usage
+
+```bash
+python3 pyroboros.py program.py     # run a file
+python3 pyroboros.py -c 'print(1)'  # run a snippet
+python3 pyroboros.py                # REPL
+python3 pyroboros.py examples/demo.py
+```
+
+## What works in v0.1.0
+
+- Numbers (int/float/complex, hex/oct/bin, underscores), strings,
+  f-strings, bytes, lists, tuples, dicts, sets
+- `if`/`elif`/`else`, `while`, `for` (with `else`), `break`/`continue`
+- Functions: defaults, `*args`, `**kwargs`, keyword-only, lambda,
+  closures, `global`/`nonlocal`, decorators, recursion
+- Classes: inheritance, `super()`, `property`, `classmethod`,
+  `staticmethod`, dunder methods (`__add__`, `__eq__`, `__lt__`,
+  `__len__`, `__iter__`, `__contains__`, `__getitem__`, ...)
+- Comprehensions (list/set/dict/generator), slicing, unpacking,
+  starred assignment, chained comparisons, ternary expressions
+- `try`/`except`/`else`/`finally`, custom exceptions, `with`,
+  `assert`, `del`
+- Imports: standard library modules, plus local `.py` files are
+  interpreted by Pyroboros itself
+
+## Honest limitations
+
+- **Speed**: tree-walking interpreters are slow. `fib(20)` takes
+  ~0.39s vs CPython's ~0.04s (roughly 10x slower).
+- No generators/`yield`, no `async`/`await`, no `match` yet.
+- Generator expressions are evaluated eagerly.
+- Some CPython corner cases (exact scoping rules, descriptors,
+  metaclasses) are simplified.
+
+## Tests
+
+62 differential tests: every snippet must print exactly what CPython
+prints, plus a self-hosting test (Pyroboros running Pyroboros).
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## Roadmap
+
+- v0.2: generators (`yield`) and a bytecode compiler + VM for speed
+- v0.3: `match`, walrus operator, better tracebacks
+- Later: translate a subset to C (the PyPy/RPython trick) for real speed
