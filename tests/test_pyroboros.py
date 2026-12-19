@@ -128,6 +128,26 @@ SNIPPETS = [
     "data = {'users': [{'name': 'a', 'tags': ['x', 'y']}]}\n"
     "print(data['users'][0]['tags'][1])",
     "print([1, 2, 3][::-1], 'abcdef'[::2], (1, 2, 3)[1:])",
+    # generators (v0.2)
+    "def counter(n):\n    i = 0\n    while i < n:\n        yield i\n        i += 1\n"
+    "print(list(counter(4)), sum(counter(5)))",
+    "def echo():\n    received = yield 'ready'\n    yield 'got ' + received\n"
+    "gen = echo()\nprint(next(gen))\nprint(gen.send('hello'))",
+    "def inner():\n    yield 1\n    yield 2\n    return 99\n"
+    "def outer():\n    result = yield from inner()\n    yield result\n"
+    "print(list(outer()))",
+    "def naturals():\n    n = 0\n    while True:\n        yield n\n        n += 1\n"
+    "gen = naturals()\nprint([next(gen) for _ in range(5)])",
+    "log = []\ndef track(x):\n    log.append(x)\n    return x\n"
+    "gen = (track(x) for x in range(3))\nprint('before', log)\n"
+    "print(next(gen), log)\nprint(list(gen), log)",
+    "def gen():\n    try:\n        yield 1\n        yield 2\n    finally:\n        print('cleanup')\n"
+    "g = gen()\nprint(next(g))\ng.close()\nprint('closed')",
+    "class Countdown:\n    def __init__(self, n):\n        self.n = n\n"
+    "    def __iter__(self):\n        i = self.n\n        while i > 0:\n            yield i\n            i -= 1\n"
+    "print(list(Countdown(3)))",
+    "print(isinstance([], list), isinstance(1, int), isinstance('a', str),"
+    " type([]) is list, type({}) is dict)",
 ]
 
 

@@ -41,7 +41,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.1.0
+## What works in v0.2.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -51,6 +51,8 @@ python3 pyroboros.py examples/demo.py
 - Classes: inheritance, `super()`, `property`, `classmethod`,
   `staticmethod`, dunder methods (`__add__`, `__eq__`, `__lt__`,
   `__len__`, `__iter__`, `__contains__`, `__getitem__`, ...)
+- Generators: `yield`, `yield from`, `send()`, `close()`, lazy
+  generator expressions
 - Comprehensions (list/set/dict/generator), slicing, unpacking,
   starred assignment, chained comparisons, ternary expressions
 - `try`/`except`/`else`/`finally`, custom exceptions, `with`,
@@ -62,22 +64,15 @@ python3 pyroboros.py examples/demo.py
 
 - **Speed**: tree-walking interpreters are slow. `fib(20)` takes
   ~0.39s vs CPython's ~0.04s (roughly 10x slower).
-- No generators/`yield`, no `async`/`await`, no `match` yet.
-- Generator expressions are evaluated eagerly.
+- No `async`/`await`, no `match` yet.
 - Some CPython corner cases (exact scoping rules, descriptors,
   metaclasses) are simplified.
 
 ## Tests
 
-62 differential tests: every snippet must print exactly what CPython
+70 differential tests: every snippet must print exactly what CPython
 prints, plus a self-hosting test (Pyroboros running Pyroboros).
 
 ```bash
 python3 -m unittest discover -s tests
 ```
-
-## Roadmap
-
-- v0.2: generators (`yield`) and a bytecode compiler + VM for speed
-- v0.3: `match`, walrus operator, better tracebacks
-- Later: translate a subset to C (the PyPy/RPython trick) for real speed

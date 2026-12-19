@@ -11,9 +11,11 @@ The long-term goal is self-hosting: Pyroboros running Pyroboros.
 import builtins as _host_builtins
 import importlib
 import os
+import queue
 import sys
+import threading
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 class PyroborosError(Exception):
@@ -541,8 +543,6 @@ class Parser:
                 return self.parse_import()
             if word == "from":
                 return self.parse_from_import()
-            if word == "yield":
-                self.error("yield/generators are not supported yet")
         # Annotated assignment:  x: int = 1
         if (tok.kind == "NAME" and tok.value not in KEYWORDS
                 and self.peek(1).kind == "OP" and self.peek(1).value == ":"):
@@ -806,6 +806,16 @@ class Parser:
 
     # -- expressions ---------------------------------------------------------
     def parse_expression(self):
+        if self.at_name("yield"):
+            tok = self.advance()
+            if self.accept_name("from"):
+                return Node("yieldfrom", tok.line,
+                            value=self.parse_expression())
+            if self.at_kind("NEWLINE", "EOF", "DEDENT") or \
+                    self.at_op(")", "]", "}", ":", ","):
+                return Node("yield", tok.line, value=None)
+            return Node("yield", tok.line,
+                        value=self.parse_expression_list())
         if self.at_name("lambda"):
             tok = self.advance()
             params = {"posonly": [], "args": [], "defaults": {},
@@ -1293,6 +1303,114 @@ class Env:
         return None
 
 
+def _contains_yield(body):
+    """True if a function body yields (not counting nested def/class)."""
+
+    def walk(value):
+        if isinstance(value, Node):
+            if value.kind in ("yield", "yieldfrom"):
+                return True
+            if value.kind in ("def", "class", "lambda"):
+                return False
+            return walk(list(value.fields.values()))
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if walk(item):
+                    return True
+            return False
+        if isinstance(value, dict):
+            return walk(list(value.values()))
+        return False
+
+    return walk(body)
+
+
+class _ThreadGenerator:
+    """A generator backed by a thread that parks at each yield.
+
+    The caller and the generator thread hand control back and forth
+    through queues, so only one of them runs at a time.
+    """
+
+    def __init__(self, executor):
+        self._executor = executor
+        self._to_generator = queue.Queue()
+        self._to_caller = queue.Queue()
+        self._started = False
+        self._finished = False
+        self._return_value = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return self.send(None)
+
+    def _yield(self, value):
+        self._to_caller.put(("yield", value))
+        kind, payload = self._to_generator.get()
+        if kind == "throw":
+            raise _Raise(payload)
+        return payload
+
+    def _run(self):
+        try:
+            result = self._executor(self._yield)
+        except _Raise as exc:
+            self._to_caller.put(("raise", exc.value))
+        except BaseException as exc:  # host errors travel back too
+            self._to_caller.put(("raise", exc))
+        else:
+            self._to_caller.put(("return", result))
+
+    def send(self, value):
+        if self._finished:
+            raise StopIteration(self._return_value)
+        if not self._started:
+            if value is not None:
+                raise TypeError("can't send non-None value to a "
+                                "just-started generator")
+            self._started = True
+            thread = threading.Thread(target=self._run, daemon=True)
+            thread.start()
+        else:
+            self._to_generator.put(("send", value))
+        kind, payload = self._to_caller.get()
+        if kind == "yield":
+            return payload
+        self._finished = True
+        if kind == "return":
+            self._return_value = payload
+            raise StopIteration(payload)
+        raise _Raise(payload)
+
+    def throw(self, exc):
+        if self._finished or not self._started:
+            raise _Raise(exc)
+        self._to_generator.put(("throw", exc))
+        kind, payload = self._to_caller.get()
+        if kind == "yield":
+            return payload
+        self._finished = True
+        if kind == "return":
+            self._return_value = payload
+            raise StopIteration(payload)
+        raise _Raise(payload)
+
+    def close(self):
+        if self._finished or not self._started:
+            self._finished = True
+            return
+        try:
+            self.throw(GeneratorExit())
+        except (_Raise, StopIteration):
+            pass
+        self._finished = True
+
+    def __repr__(self):
+        return "<generator>"
+
+
 class PyFunction:
     def __init__(self, interp, name, params, body, closure, defaults,
                  kwdefaults):
@@ -1305,6 +1423,7 @@ class PyFunction:
         self.kwdefaults = kwdefaults
         self.owner_class = None
         self.bound_self = None
+        self.is_generator = _contains_yield(body)
 
     def bind(self, instance):
         bound = PyFunction(self.interp, self.name, self.params, self.body,
@@ -1425,6 +1544,7 @@ class Interpreter:
         self.base_dir = base_dir or os.getcwd()
         self.modules = {}
         self.exception_stack = []
+        self._tls = threading.local()
         self.builtins = make_builtins(self)
 
     # -- entry points ---------------------------------------------------------
@@ -1737,6 +1857,16 @@ class Interpreter:
                 return PySuper(a[0], a[1])
 
             local.vars.setdefault("super", _super)
+        if func.is_generator:
+            def executor(yield_fn, _func=func, _local=local):
+                self._tls.yield_fn = yield_fn
+                try:
+                    self.exec_body(_func.body, _local)
+                except _Return as ret:
+                    return ret.value
+                return None
+
+            return _ThreadGenerator(executor)
         try:
             self.exec_body(func.body, local)
         except _Return as ret:
@@ -1977,6 +2107,28 @@ class Interpreter:
             return self.make_function(node, env, "<lambda>")
         if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
             return self.eval_comprehension(node, env)
+        if kind == "yield":
+            yield_fn = getattr(self._tls, "yield_fn", None)
+            if yield_fn is None:
+                self.error("SyntaxError: 'yield' outside function", node)
+            value = self.evaluate(node.value, env) if node.value else None
+            return yield_fn(value)
+        if kind == "yieldfrom":
+            yield_fn = getattr(self._tls, "yield_fn", None)
+            if yield_fn is None:
+                self.error("SyntaxError: 'yield' outside function", node)
+            delegate = self.evaluate(node.value, env)
+            iterator = self.iterate(delegate, node)
+            send_value = None
+            while True:
+                try:
+                    if send_value is not None and hasattr(iterator, "send"):
+                        item = iterator.send(send_value)
+                    else:
+                        item = next(iterator)
+                except StopIteration as stop:
+                    return stop.value
+                send_value = yield_fn(item)
         if kind == "starred":
             return self.evaluate(node.value, env)
         self.error("unsupported expression %r" % kind, node)
@@ -1994,13 +2146,13 @@ class Interpreter:
         comp_env = Env(env)
         results = []
 
-        def walk(index):
+        def walk(index, emit):
             if index >= len(node.generators):
                 if node.kind == "dictcomp":
-                    results.append((self.evaluate(node.elt.key, comp_env),
-                                    self.evaluate(node.elt.value, comp_env)))
+                    emit((self.evaluate(node.elt.key, comp_env),
+                          self.evaluate(node.elt.value, comp_env)))
                 else:
-                    results.append(self.evaluate(node.elt, comp_env))
+                    emit(self.evaluate(node.elt, comp_env))
                 return
             gen = node.generators[index]
             if index == 0:
@@ -2011,16 +2163,21 @@ class Interpreter:
                 self.assign(gen.target, item, comp_env)
                 if all(self.truthy(self.evaluate(cond, comp_env))
                        for cond in gen.ifs):
-                    walk(index + 1)
+                    walk(index + 1, emit)
 
-        walk(0)
+        if node.kind == "genexp":
+            # Lazy, like CPython: nothing runs until the first next().
+            def executor(yield_fn):
+                walk(0, yield_fn)
+                return None
+
+            return _ThreadGenerator(executor)
+        walk(0, results.append)
         if node.kind == "listcomp":
             return results
         if node.kind == "setcomp":
             return set(results)
-        if node.kind == "dictcomp":
-            return dict(results)
-        return iter(results)  # genexp: eager for now, still iterable
+        return dict(results)
 
     # -- operators ----------------------------------------------------------------
     def truthy(self, value):
@@ -2117,6 +2274,10 @@ class Interpreter:
         return self.binary(op, current, value, node)
 
     def compare(self, op, left, right, node):
+        if op in ("is", "is not", "==", "!="):
+            # type([]) is list, even though list is a wrapper function.
+            left = _resolve_type(left)
+            right = _resolve_type(right)
         if op == "is":
             return left is right
         if op == "is not":
@@ -2435,6 +2596,19 @@ class _PyIterator:
 # Builtins
 # --------------------------------------------------------------------------
 
+# list/dict/... are wrapper functions (so they accept interpreted
+# iterables); this maps each wrapper back to the real host type so
+# isinstance(x, list) and type(x) is list behave like CPython.
+_TYPE_WRAPPERS = {}
+
+
+def _resolve_type(value):
+    try:
+        return _TYPE_WRAPPERS.get(value, value)
+    except TypeError:
+        return value
+
+
 def make_builtins(interp):
     def _print(*args, sep=" ", end="\n", file=None, flush=False):
         text = sep.join(interp.to_str(arg) for arg in args) + end
@@ -2466,6 +2640,7 @@ def make_builtins(interp):
         return type(value)
 
     def _isinstance(value, cls):
+        cls = _resolve_type(cls)
         if isinstance(cls, tuple):
             return any(_isinstance(value, c) for c in cls)
         if isinstance(value, PyInstance) and isinstance(cls, PyClass):
@@ -2484,6 +2659,8 @@ def make_builtins(interp):
         return False
 
     def _issubclass(cls, base):
+        cls = _resolve_type(cls)
+        base = _resolve_type(base)
         if isinstance(base, tuple):
             return any(_issubclass(cls, b) for b in base)
         if isinstance(cls, PyClass) and isinstance(base, PyClass):
@@ -2672,6 +2849,12 @@ def make_builtins(interp):
             globals_dict.update(env.vars)
         return None
 
+    _TYPE_WRAPPERS.update({
+        _list: type([]), _tuple: type(()), _dict: type({}),
+        _set: type(set()), _int: type(1), _float: type(1.0),
+        _str: type(""), _bool: type(True),
+    })
+
     builtins = {
         "print": _print, "len": _len, "str": _str, "repr": _repr,
         "type": _type, "isinstance": _isinstance, "issubclass": _issubclass,
@@ -2713,6 +2896,7 @@ def make_builtins(interp):
             "RecursionError", "RuntimeError", "StopIteration", "SyntaxError",
             "SystemExit", "TypeError", "ValueError", "ZeroDivisionError",
             "FileNotFoundError", "PermissionError", "TimeoutError",
+            "GeneratorExit",
             "ConnectionError", "ModuleNotFoundError", "IndentationError"):
         builtins[exc_name] = getattr(_host_builtins, exc_name)
     return builtins
