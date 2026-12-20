@@ -5,6 +5,10 @@ No ast, no tokenize, no eval/exec/compile: the lexer, parser and
 evaluator below are all hand-written.  The host Python only provides
 primitive values (int, str, list, ...) and the standard library.
 
+Plain functions in a supported subset are translated to bytecode
+and run on a stack VM; everything else falls back to the
+tree-walking evaluator.
+
 The long-term goal is self-hosting: Pyroboros running Pyroboros.
 """
 
@@ -18,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 class PyroborosError(Exception):
@@ -1778,6 +1782,457 @@ def _analyze_scope(body, params):
     return local_names, global_names, nonlocal_names
 
 
+# --------------------------------------------------------------------------
+# Bytecode compiler + stack VM (v0.6.0)
+#
+# Plain functions whose bodies fit the subset below are translated to
+# bytecode once (cached on the PyFunction) and run on a stack VM with
+# locals in numbered slots.  Anything outside the subset -- nested
+# def/class/lambda, comprehensions, try/with/match, imports, del,
+# global/nonlocal, starred calls, generators, async -- falls back to
+# the tree-walking evaluator unchanged, so semantics never depend on
+# the VM being complete.  The VM reuses the evaluator's helpers
+# (binary/compare/get_attr/call_value/...) for everything that is not
+# a plain int operation, which keeps dunder behaviour identical.
+# --------------------------------------------------------------------------
+
+_OP_LOAD_CONST = 0
+_OP_LOAD_FAST = 1
+_OP_STORE_FAST = 2
+_OP_LOAD_NAME = 3
+_OP_POP = 4
+_OP_DUP = 5
+_OP_ROT_TWO = 6
+_OP_ROT_THREE = 7
+_OP_BINARY = 8
+_OP_AUGMENTED = 9
+_OP_UNARY = 10
+_OP_COMPARE = 11
+_OP_JUMP = 12
+_OP_POP_JUMP_IF_FALSE = 13
+_OP_POP_JUMP_IF_TRUE = 14
+_OP_JUMP_IF_FALSE_OR_POP = 15
+_OP_JUMP_IF_TRUE_OR_POP = 16
+_OP_CHAIN_JUMP_IF_FALSE = 17
+_OP_CALL = 18
+_OP_RETURN = 19
+_OP_BUILD_LIST = 20
+_OP_BUILD_TUPLE = 21
+_OP_BUILD_SET = 22
+_OP_BUILD_DICT = 23
+_OP_BUILD_SLICE = 24
+_OP_LOAD_ATTR = 25
+_OP_STORE_ATTR = 26
+_OP_BINARY_SUBSCR = 27
+_OP_STORE_SUBSCR = 28
+_OP_GET_ITER = 29
+_OP_FOR_ITER = 30
+_OP_UNPACK = 31
+_OP_BUILD_STRING = 32
+_OP_FORMAT_VALUE = 33
+_OP_RAISE_VALUE = 34
+_OP_RAISE_RERAISE = 35
+_OP_RAISE_ASSERT = 36
+
+_UNBOUND = object()
+_ITER_DONE = object()
+_CODE_UNSET = object()
+
+
+class _VMUnsupported(Exception):
+    """The function body is outside the bytecode subset; use the
+    tree-walking evaluator for it instead."""
+
+
+class _Code:
+    __slots__ = ("instrs", "slot_of", "slot_names", "nlocals",
+                 "param_slots", "simple_params")
+
+    def __init__(self, instrs, slot_of, param_slots, simple_params):
+        self.instrs = instrs
+        self.slot_of = slot_of
+        self.slot_names = [None] * len(slot_of)
+        for name, slot in slot_of.items():
+            self.slot_names[slot] = name
+        self.nlocals = len(slot_of)
+        self.param_slots = param_slots
+        self.simple_params = simple_params
+
+
+class _BytecodeCompiler:
+    def __init__(self, params, local_names):
+        self.instrs = []
+        self.loops = []
+        self.slot_of = {}
+        ordered = list(params["posonly"]) + list(params["args"]) + \
+            list(params["kwonly"])
+        if params["vararg"]:
+            ordered.append(params["vararg"])
+        if params["kwarg"]:
+            ordered.append(params["kwarg"])
+        for name in ordered:
+            if name not in self.slot_of:
+                self.slot_of[name] = len(self.slot_of)
+        self.param_slots = [self.slot_of[name]
+                            for name in params["posonly"] + params["args"]]
+        for name in sorted(local_names):
+            if name not in self.slot_of:
+                self.slot_of[name] = len(self.slot_of)
+        self.local_names = local_names
+        self.simple_params = not params["kwonly"] and \
+            not params["vararg"] and not params["kwarg"]
+
+    def emit(self, op, arg, line):
+        self.instrs.append((op, arg, line))
+        return len(self.instrs) - 1
+
+    def patch(self, index, target):
+        op, _arg, line = self.instrs[index]
+        self.instrs[index] = (op, target, line)
+
+    def here(self):
+        return len(self.instrs)
+
+    def build(self, body):
+        for stmt in body:
+            self.stmt(stmt)
+        line = body[-1].line if body else 0
+        self.emit(_OP_LOAD_CONST, None, line)
+        self.emit(_OP_RETURN, None, line)
+        return _Code(self.instrs, self.slot_of, self.param_slots,
+                     self.simple_params)
+
+    # -- statements ---------------------------------------------------------
+    def stmt(self, node):
+        kind = node.kind
+        line = node.line
+        if kind == "expr":
+            self.expr(node.value)
+            self.emit(_OP_POP, None, line)
+            return
+        if kind == "pass":
+            return
+        if kind == "assign":
+            self.expr(node.value)
+            for index, target in enumerate(node.targets):
+                if index < len(node.targets) - 1:
+                    self.emit(_OP_DUP, None, line)
+                self.store(target)
+            return
+        if kind == "annassign":
+            # Function-local annotations are not evaluated (CPython).
+            if node.value is not None:
+                self.expr(node.value)
+                if node.target not in self.slot_of:
+                    raise _VMUnsupported()
+                self.emit(_OP_STORE_FAST, self.slot_of[node.target], line)
+            return
+        if kind == "augassign":
+            self.augassign(node)
+            return
+        if kind == "return":
+            if node.value is not None:
+                self.expr(node.value)
+            else:
+                self.emit(_OP_LOAD_CONST, None, line)
+            self.emit(_OP_RETURN, None, line)
+            return
+        if kind == "break":
+            if not self.loops:
+                raise _VMUnsupported()
+            loop = self.loops[-1]
+            if loop["is_for"]:
+                self.emit(_OP_POP, None, line)  # drop the iterator
+            loop["breaks"].append(self.emit(_OP_JUMP, 0, line))
+            return
+        if kind == "continue":
+            if not self.loops:
+                raise _VMUnsupported()
+            loop = self.loops[-1]
+            if loop["continue_target"] is not None:
+                self.emit(_OP_JUMP, loop["continue_target"], line)
+            else:
+                loop["continues"].append(self.emit(_OP_JUMP, 0, line))
+            return
+        if kind == "if":
+            self.expr(node.test)
+            jump_else = self.emit(_OP_POP_JUMP_IF_FALSE, 0, line)
+            for stmt in node.body:
+                self.stmt(stmt)
+            if node.orelse:
+                jump_end = self.emit(_OP_JUMP, 0, line)
+                self.patch(jump_else, self.here())
+                for stmt in node.orelse:
+                    self.stmt(stmt)
+                self.patch(jump_end, self.here())
+            else:
+                self.patch(jump_else, self.here())
+            return
+        if kind == "while":
+            start = self.here()
+            self.expr(node.test)
+            jump_else = self.emit(_OP_POP_JUMP_IF_FALSE, 0, line)
+            loop = {"breaks": [], "continues": [], "is_for": False,
+                    "continue_target": start}
+            self.loops.append(loop)
+            for stmt in node.body:
+                self.stmt(stmt)
+            self.loops.pop()
+            self.emit(_OP_JUMP, start, line)
+            self.patch(jump_else, self.here())
+            for stmt in node.orelse:
+                self.stmt(stmt)
+            for index in loop["breaks"]:
+                self.patch(index, self.here())
+            return
+        if kind == "for":
+            self.expr(node.iter)
+            self.emit(_OP_GET_ITER, None, line)
+            start = self.here()
+            for_iter = self.emit(_OP_FOR_ITER, 0, line)
+            self.store(node.target)
+            loop = {"breaks": [], "continues": [], "is_for": True,
+                    "continue_target": start}
+            self.loops.append(loop)
+            for stmt in node.body:
+                self.stmt(stmt)
+            self.loops.pop()
+            self.emit(_OP_JUMP, start, line)
+            self.patch(for_iter, self.here())
+            for stmt in node.orelse:
+                self.stmt(stmt)
+            for index in loop["breaks"]:
+                self.patch(index, self.here())
+            return
+        if kind == "assert":
+            self.expr(node.test)
+            jump_end = self.emit(_OP_POP_JUMP_IF_TRUE, 0, line)
+            if node.msg is not None:
+                self.expr(node.msg)
+            else:
+                self.emit(_OP_LOAD_CONST, "", line)
+            self.emit(_OP_RAISE_ASSERT, None, line)
+            self.patch(jump_end, self.here())
+            return
+        if kind == "raise":
+            if getattr(node, "cause", None) is not None:
+                raise _VMUnsupported()
+            if node.value is None:
+                self.emit(_OP_RAISE_RERAISE, None, line)
+            else:
+                self.expr(node.value)
+                self.emit(_OP_RAISE_VALUE, None, line)
+            return
+        raise _VMUnsupported()
+
+    def store(self, target):
+        """Store the value on top of the stack into target."""
+        kind = target.kind
+        line = target.line
+        if kind == "name":
+            if target.id not in self.slot_of:
+                raise _VMUnsupported()
+            self.emit(_OP_STORE_FAST, self.slot_of[target.id], line)
+            return
+        if kind in ("tuple", "list"):
+            starred = [i for i, elt in enumerate(target.elts)
+                       if elt.kind == "starred"]
+            if len(starred) > 1:
+                raise _VMUnsupported()
+            self.emit(_OP_UNPACK,
+                      (len(target.elts), starred[0] if starred else -1),
+                      line)
+            for elt in target.elts:
+                self.store(elt.value if elt.kind == "starred" else elt)
+            return
+        if kind == "attr":
+            # Stack: [value]; evaluate the object, then swap so
+            # STORE_ATTR pops value first, object second.
+            self.expr(target.value)
+            self.emit(_OP_ROT_TWO, None, line)
+            self.emit(_OP_STORE_ATTR, target.attr, line)
+            return
+        if kind == "subscript":
+            self.expr(target.value)
+            self.expr(target.slice)
+            self.emit(_OP_ROT_THREE, None, line)
+            self.emit(_OP_STORE_SUBSCR, None, line)
+            return
+        raise _VMUnsupported()
+
+    def augassign(self, node):
+        target = node.target
+        line = node.line
+        if target.kind == "name":
+            if target.id not in self.slot_of:
+                raise _VMUnsupported()
+            self.emit(_OP_LOAD_FAST, self.slot_of[target.id], line)
+            self.expr(node.value)
+            self.emit(_OP_AUGMENTED, node.op, line)
+            self.emit(_OP_STORE_FAST, self.slot_of[target.id], line)
+            return
+        if target.kind == "attr":
+            self.expr(target.value)
+            self.emit(_OP_DUP, None, line)
+            self.emit(_OP_LOAD_ATTR, target.attr, line)
+            self.expr(node.value)
+            self.emit(_OP_AUGMENTED, node.op, line)
+            self.emit(_OP_STORE_ATTR, target.attr, line)
+            return
+        # Subscript augassign (obj[key] += value) stays on the
+        # tree-walker for now; the rest of the function still runs
+        # there too, unchanged.
+        raise _VMUnsupported()
+        raise _VMUnsupported()
+
+    # -- expressions ----------------------------------------------------------
+    def expr(self, node):
+        kind = node.kind
+        line = node.line
+        if kind == "const":
+            self.emit(_OP_LOAD_CONST, node.value, line)
+            return
+        if kind == "name":
+            if node.id in self.local_names:
+                self.emit(_OP_LOAD_FAST, self.slot_of[node.id], line)
+            else:
+                self.emit(_OP_LOAD_NAME, node.id, line)
+            return
+        if kind == "namedexpr":
+            if node.target not in self.slot_of:
+                raise _VMUnsupported()
+            self.expr(node.value)
+            self.emit(_OP_DUP, None, line)
+            self.emit(_OP_STORE_FAST, self.slot_of[node.target], line)
+            return
+        if kind in ("list", "tuple", "set"):
+            for elt in node.elts:
+                if elt.kind == "starred":
+                    raise _VMUnsupported()
+                self.expr(elt)
+            op = {"list": _OP_BUILD_LIST, "tuple": _OP_BUILD_TUPLE,
+                  "set": _OP_BUILD_SET}[kind]
+            self.emit(op, len(node.elts), line)
+            return
+        if kind == "dict":
+            for key_node, value_node in zip(node.keys, node.values):
+                if key_node is None:
+                    raise _VMUnsupported()
+                self.expr(key_node)
+                self.expr(value_node)
+            self.emit(_OP_BUILD_DICT, len(node.keys), line)
+            return
+        if kind == "joinstr":
+            for part in node.parts:
+                self.expr(part)
+            self.emit(_OP_BUILD_STRING, len(node.parts), line)
+            return
+        if kind == "formatted":
+            self.expr(node.value)
+            if node.spec is not None:
+                self.expr(node.spec)
+            else:
+                self.emit(_OP_LOAD_CONST, "", line)
+            self.emit(_OP_FORMAT_VALUE, node.conversion, line)
+            return
+        if kind == "boolop":
+            self.expr(node.left)
+            if node.op == "or":
+                jump = self.emit(_OP_JUMP_IF_TRUE_OR_POP, 0, line)
+            else:
+                jump = self.emit(_OP_JUMP_IF_FALSE_OR_POP, 0, line)
+            self.expr(node.right)
+            self.patch(jump, self.here())
+            return
+        if kind == "unary":
+            self.expr(node.operand)
+            self.emit(_OP_UNARY, node.op, line)
+            return
+        if kind == "binop":
+            self.expr(node.left)
+            self.expr(node.right)
+            self.emit(_OP_BINARY, node.op, line)
+            return
+        if kind == "compare":
+            self.expr(node.left)
+            end_jumps = []
+            for index, (op, comparator) in enumerate(
+                    zip(node.ops, node.comparators)):
+                self.expr(comparator)
+                if index < len(node.ops) - 1:
+                    # Keep the comparator for the next comparison:
+                    # [left, right] -> DUP -> [left, right, right]
+                    # -> ROT_THREE -> [right, left, right], compare
+                    # pops right/left leaving [right, result].
+                    self.emit(_OP_DUP, None, line)
+                    self.emit(_OP_ROT_THREE, None, line)
+                    self.emit(_OP_COMPARE, op, line)
+                    end_jumps.append(
+                        self.emit(_OP_CHAIN_JUMP_IF_FALSE, 0, line))
+                else:
+                    self.emit(_OP_COMPARE, op, line)
+            for index in end_jumps:
+                self.patch(index, self.here())
+            return
+        if kind == "ifexp":
+            self.expr(node.test)
+            jump_else = self.emit(_OP_POP_JUMP_IF_FALSE, 0, line)
+            self.expr(node.body)
+            jump_end = self.emit(_OP_JUMP, 0, line)
+            self.patch(jump_else, self.here())
+            self.expr(node.orelse)
+            self.patch(jump_end, self.here())
+            return
+        if kind == "call":
+            self.expr(node.func)
+            for arg_node in node.args:
+                if arg_node.kind == "starred":
+                    raise _VMUnsupported()
+                self.expr(arg_node)
+            kw_names = []
+            for name, value_node in node.kwargs:
+                if name is None:
+                    raise _VMUnsupported()
+                kw_names.append(name)
+                self.expr(value_node)
+            self.emit(_OP_CALL, (len(node.args), tuple(kw_names)), line)
+            return
+        if kind == "attr":
+            self.expr(node.value)
+            self.emit(_OP_LOAD_ATTR, node.attr, line)
+            return
+        if kind == "subscript":
+            self.expr(node.value)
+            self.expr(node.slice)
+            self.emit(_OP_BINARY_SUBSCR, None, line)
+            return
+        if kind == "slice":
+            for part in (node.lower, node.upper, node.step):
+                if part is not None:
+                    self.expr(part)
+                else:
+                    self.emit(_OP_LOAD_CONST, None, line)
+            self.emit(_OP_BUILD_SLICE, None, line)
+            return
+        raise _VMUnsupported()
+
+
+def _build_bytecode(func):
+    """Bytecode for a plain function, or None to stay on the
+    tree-walking evaluator."""
+    if func.is_generator or func.is_async:
+        return None
+    if func.local_names is None or func.global_names or \
+            func.nonlocal_names:
+        return None
+    compiler = _BytecodeCompiler(func.params, func.local_names)
+    try:
+        return compiler.build(func.body)
+    except _VMUnsupported:
+        return None
+
+
+
 class _ThreadGenerator:
     """A generator backed by a thread that parks at each yield.
 
@@ -2308,6 +2763,8 @@ class PyFunction:
         self.local_names = None
         self.global_names = set()
         self.nonlocal_names = set()
+        self._code = _CODE_UNSET
+        self._vm_env = None
 
     def bind(self, instance):
         bound = PyFunction(self.interp, self.name, self.params, self.body,
@@ -2320,6 +2777,8 @@ class PyFunction:
         bound.local_names = self.local_names
         bound.global_names = self.global_names
         bound.nonlocal_names = self.nonlocal_names
+        bound._code = self._code
+        bound._vm_env = self._vm_env
         return bound
 
     def __call__(self, *args, **kwargs):
@@ -3360,15 +3819,384 @@ class Interpreter:
         func.nonlocal_names = nonlocal_names
         return func
 
+    # -- bytecode VM ----------------------------------------------------------
+    def _next_or_done(self, iterator):
+        try:
+            return next(iterator)
+        except StopIteration:
+            return _ITER_DONE
+
+    def _unpack_values(self, value, count, starred_index):
+        items = list(self.iterate(value, None))
+        if starred_index < 0:
+            if len(items) != count:
+                self.error("ValueError: %s values to unpack (expected "
+                           "%d, got %d)"
+                           % ("too many" if len(items) > count
+                              else "not enough", count, len(items)),
+                           None)
+            return items
+        before = starred_index
+        after = count - starred_index - 1
+        if len(items) < before + after:
+            self.error("ValueError: not enough values to unpack", None)
+        return items[:before] + [items[before:len(items) - after]] + \
+            items[len(items) - after:]
+
+    def _vm_env_for(self, func):
+        # The VM keeps locals in slots, so this Env is read-only
+        # during a call (LOAD_NAME walks it to the closure chain)
+        # and can be shared across recursive calls.  A zero-argument
+        # super is passed separately instead of stored here.
+        env = func._vm_env
+        if env is None:
+            env = Env(func.closure)
+            env.local_names = func.local_names
+            func._vm_env = env
+        return env
+
+    def _execute_vm(self, func, code, slots, super_func):
+        outer_async = getattr(self._tls, "in_async", False)
+        self._tls.in_async = False
+        frames = self._frames()
+        frame = [func.filename, func.line, func.name]
+        frames.append(frame)
+        try:
+            return self._run_code(code, slots, self._vm_env_for(func),
+                                  super_func, frame)
+        except (_Raise, PyroborosError) as exc:
+            if getattr(exc, "pyro_frames", None) is None:
+                exc.pyro_frames = self._snapshot_frames()
+            raise
+        finally:
+            frames.pop()
+            self._tls.in_async = outer_async
+
+    def _run_code(self, code, slots, env, super_func, frame):
+        instrs = code.instrs
+        stack = []
+        push = stack.append
+        pop = stack.pop
+        pc = 0
+        last_line = -1
+        while True:
+            op, arg, line = instrs[pc]
+            pc += 1
+            if line != last_line:
+                last_line = line
+                frame[1] = line
+            if op == _OP_LOAD_FAST:
+                value = slots[arg]
+                if value is _UNBOUND:
+                    self.error("UnboundLocalError: cannot access local "
+                               "variable %r where it is not associated "
+                               "with a value" % code.slot_names[arg],
+                               None)
+                push(value)
+            elif op == _OP_LOAD_CONST:
+                push(arg)
+            elif op == _OP_BINARY:
+                right = pop()
+                left = pop()
+                if type(left) is int and type(right) is int and \
+                        arg in ("+", "-", "*", "//", "%", "&", "|", "^"):
+                    if arg == "+":
+                        push(left + right)
+                    elif arg == "-":
+                        push(left - right)
+                    elif arg == "*":
+                        push(left * right)
+                    elif arg == "//":
+                        if right == 0:
+                            raise _Raise(ZeroDivisionError(
+                                "integer division or modulo by zero"))
+                        push(left // right)
+                    elif arg == "%":
+                        if right == 0:
+                            raise _Raise(ZeroDivisionError(
+                                "integer modulo by zero"))
+                        push(left % right)
+                    elif arg == "&":
+                        push(left & right)
+                    elif arg == "|":
+                        push(left | right)
+                    else:
+                        push(left ^ right)
+                else:
+                    push(self.binary(arg, left, right, None))
+            elif op == _OP_COMPARE:
+                right = pop()
+                left = pop()
+                if type(left) is int and type(right) is int and \
+                        arg in ("==", "!=", "<", "<=", ">", ">="):
+                    if arg == "==":
+                        push(left == right)
+                    elif arg == "!=":
+                        push(left != right)
+                    elif arg == "<":
+                        push(left < right)
+                    elif arg == "<=":
+                        push(left <= right)
+                    elif arg == ">":
+                        push(left > right)
+                    else:
+                        push(left >= right)
+                else:
+                    push(self.compare(arg, left, right, None))
+            elif op == _OP_CALL:
+                argc, kw_names = arg
+                total = argc + len(kw_names)
+                if total:
+                    call_args = stack[len(stack) - total:]
+                    stack[len(stack) - total:] = []
+                else:
+                    call_args = []
+                func = pop()
+                if kw_names:
+                    kwargs = dict(zip(kw_names, call_args[argc:]))
+                    call_args = call_args[:argc]
+                else:
+                    kwargs = {}
+                if type(func) is PyFunction:
+                    push(self.call_function(func, call_args,
+                                                    kwargs, None))
+                else:
+                    push(self.call_value(func, call_args,
+                                                 kwargs, None))
+            elif op == _OP_POP_JUMP_IF_FALSE:
+                value = pop()
+                if type(value) is PyInstance:
+                    value = self.truthy(value)
+                if not value:
+                    pc = arg
+            elif op == _OP_JUMP:
+                pc = arg
+            elif op == _OP_STORE_FAST:
+                slots[arg] = pop()
+            elif op == _OP_LOAD_NAME:
+                if arg == "super" and super_func is not None:
+                    push(super_func)
+                else:
+                    push(self.lookup_name(arg, env, None))
+            elif op == _OP_RETURN:
+                return pop()
+            elif op == _OP_AUGMENTED:
+                right = pop()
+                left = pop()
+                if type(left) is int and type(right) is int and \
+                        arg in ("+", "-", "*"):
+                    if arg == "+":
+                        push(left + right)
+                    elif arg == "-":
+                        push(left - right)
+                    else:
+                        push(left * right)
+                else:
+                    push(self.augmented(arg, left, right, None))
+            elif op == _OP_FOR_ITER:
+                item = self._next_or_done(stack[-1])
+                if item is _ITER_DONE:
+                    pop()
+                    pc = arg
+                else:
+                    push(item)
+            elif op == _OP_POP:
+                pop()
+            elif op == _OP_POP_JUMP_IF_TRUE:
+                value = pop()
+                if type(value) is PyInstance:
+                    value = self.truthy(value)
+                if value:
+                    pc = arg
+            elif op == _OP_JUMP_IF_FALSE_OR_POP:
+                value = stack[-1]
+                if type(value) is PyInstance:
+                    value = self.truthy(value)
+                if not value:
+                    pc = arg
+                else:
+                    pop()
+            elif op == _OP_JUMP_IF_TRUE_OR_POP:
+                value = stack[-1]
+                if type(value) is PyInstance:
+                    value = self.truthy(value)
+                if value:
+                    pc = arg
+                else:
+                    pop()
+            elif op == _OP_CHAIN_JUMP_IF_FALSE:
+                value = stack[-1]
+                if type(value) is PyInstance:
+                    value = self.truthy(value)
+                if not value:
+                    result = pop()
+                    pop()  # the saved comparator
+                    push(result)
+                    pc = arg
+                else:
+                    pop()
+            elif op == _OP_UNARY:
+                value = pop()
+                if arg == "not":
+                    push(not self.truthy(value))
+                elif type(value) is int and arg == "-":
+                    push(-value)
+                elif type(value) is int and arg == "~":
+                    push(~value)
+                elif type(value) is int and arg == "+":
+                    push(value)
+                else:
+                    push(self.unary(arg, value, None))
+            elif op == _OP_DUP:
+                push(stack[-1])
+            elif op == _OP_ROT_TWO:
+                stack[-2], stack[-1] = stack[-1], stack[-2]
+            elif op == _OP_ROT_THREE:
+                # [a, b, c] -> [c, a, b]
+                stack[-3], stack[-2], stack[-1] = \
+                    stack[-1], stack[-3], stack[-2]
+            elif op == _OP_BUILD_LIST:
+                if arg:
+                    items = stack[len(stack) - arg:]
+                    stack[len(stack) - arg:] = []
+                    push(list(items))
+                else:
+                    push([])
+            elif op == _OP_BUILD_TUPLE:
+                if arg:
+                    items = stack[len(stack) - arg:]
+                    stack[len(stack) - arg:] = []
+                    push(tuple(items))
+                else:
+                    push(())
+            elif op == _OP_BUILD_SET:
+                if arg:
+                    items = stack[len(stack) - arg:]
+                    stack[len(stack) - arg:] = []
+                    push(set(items))
+                else:
+                    push(set())
+            elif op == _OP_BUILD_DICT:
+                result = {}
+                if arg:
+                    items = stack[len(stack) - 2 * arg:]
+                    stack[len(stack) - 2 * arg:] = []
+                    index = 0
+                    while index < len(items):
+                        result[items[index]] = items[index + 1]
+                        index += 2
+                push(result)
+            elif op == _OP_BUILD_SLICE:
+                step = pop()
+                upper = pop()
+                lower = pop()
+                push(slice(lower, upper, step))
+            elif op == _OP_LOAD_ATTR:
+                push(self.get_attr(pop(), arg, None))
+            elif op == _OP_STORE_ATTR:
+                value = pop()
+                obj = pop()
+                self.set_attr(obj, arg, value, None)
+            elif op == _OP_BINARY_SUBSCR:
+                key = pop()
+                obj = pop()
+                push(self.get_item(obj, key, None))
+            elif op == _OP_STORE_SUBSCR:
+                # Compiler emits value, obj, key then ROT_THREE, so
+                # the stack top is obj, then value, then key.
+                obj = pop()
+                value = pop()
+                key = pop()
+                self.set_item(obj, key, value, None)
+            elif op == _OP_GET_ITER:
+                stack[-1] = self.iterate(stack[-1], None)
+            elif op == _OP_UNPACK:
+                count, starred_index = arg
+                items = self._unpack_values(pop(), count,
+                                            starred_index)
+                index = len(items) - 1
+                while index >= 0:
+                    push(items[index])
+                    index -= 1
+            elif op == _OP_BUILD_STRING:
+                if arg:
+                    parts = stack[len(stack) - arg:]
+                    stack[len(stack) - arg:] = []
+                else:
+                    parts = []
+                pieces = []
+                for part in parts:
+                    pieces.append(self.to_str(part))
+                push("".join(pieces))
+            elif op == _OP_FORMAT_VALUE:
+                spec = pop()
+                value = pop()
+                if arg == "r":
+                    value = self.to_repr(value)
+                elif arg == "a":
+                    value = ascii(self.to_repr(value))
+                elif arg == "s":
+                    value = self.to_str(value)
+                if spec:
+                    push(format(value, spec))
+                else:
+                    push(self.to_str(value))
+            elif op == _OP_RAISE_VALUE:
+                value = pop()
+                if isinstance(value, PyClass):
+                    value = self.call_value(value, [], {}, None)
+                elif isinstance(value, type) and \
+                        issubclass(value, BaseException):
+                    value = value()
+                raise _Raise(value)
+            elif op == _OP_RAISE_RERAISE:
+                if not self.exception_stack:
+                    self.error("RuntimeError: No active exception to "
+                               "re-raise", None)
+                raise _Raise(self.exception_stack[-1])
+            elif op == _OP_RAISE_ASSERT:
+                raise _Raise(AssertionError(pop()))
+            else:
+                self.error("unsupported bytecode %r" % (op,), None)
+
+
     def call_function(self, func, args, kwargs, node):
         params = func.params
         if func.bound_self is not None:
             args = [func.bound_self] + list(args)
+        code = func._code
+        if code is _CODE_UNSET:
+            code = _build_bytecode(func)
+            func._code = code
+        if code is not None and code.simple_params and not kwargs and \
+                len(args) == len(code.param_slots):
+            # Fast path: simple signature, bytecode body.  Locals
+            # live in slots; LOAD_NAME walks the cached Env to the
+            # closure chain, and a zero-argument super is passed in.
+            slots = [_UNBOUND] * code.nlocals
+            for slot, value in zip(code.param_slots, args):
+                slots[slot] = value
+            super_func = None
+            if func.owner_class is not None and args:
+                owner = func.owner_class
+                first = args[0]
+
+                def _super(*a, _owner=owner, _first=first):
+                    if len(a) == 0:
+                        return PySuper(_owner, _first)
+                    return PySuper(a[0], a[1])
+
+                if "super" in code.slot_of:
+                    if slots[code.slot_of["super"]] is _UNBOUND:
+                        slots[code.slot_of["super"]] = _super
+                else:
+                    super_func = _super
+            return self._execute_vm(func, code, slots, super_func)
+        positional = params["posonly"] + params["args"]
         local = Env(func.closure)
         local.local_names = func.local_names
         local.global_names = set(func.global_names)
         local.nonlocal_names = set(func.nonlocal_names)
-        positional = params["posonly"] + params["args"]
         bound = {}
         if len(args) > len(positional) and params["vararg"] is None:
             self.error("TypeError: %s() takes %d positional arguments but "
@@ -3437,6 +4265,17 @@ class Interpreter:
             gen = _ThreadGenerator(executor)
             gen.interp = self
             return gen
+        if code is not None:
+            slots = [_UNBOUND] * code.nlocals
+            for name, value in bound.items():
+                slots[code.slot_of[name]] = value
+            super_func = None
+            if "super" in local.vars and "super" not in bound:
+                if "super" in code.slot_of:
+                    slots[code.slot_of["super"]] = local.vars["super"]
+                else:
+                    super_func = local.vars["super"]
+            return self._execute_vm(func, code, slots, super_func)
         # A plain function called from inside an async body is not
         # itself async: await in it is an error, like CPython.
         outer_async = getattr(self._tls, "in_async", False)

@@ -636,6 +636,194 @@ class C(metaclass=Meta, flavor='vanilla'):
     x = 1
 print(C.x)
 """,
+    # bytecode VM subset (v0.6.0): these function bodies run on the
+    # stack VM, so they must match CPython exactly there too
+    """
+def classify(n):
+    total = 0
+    i = 0
+    while i < n:
+        i += 1
+        if i % 3 == 0:
+            continue
+        total += i
+    else:
+        total += 1000
+    for j in range(n):
+        if j == 4:
+            break
+        total += j * j
+    else:
+        total += 10000
+    return total
+print(classify(10), classify(3))
+""",
+    """
+calls = []
+def probe(x):
+    calls.append(x)
+    return x
+def check():
+    return probe(1) < probe(2) < probe(2) < probe(9)
+print(check(), calls)
+def short():
+    return 0 or '' or 'fallback', 5 and 0, None and probe(99)
+print(short(), calls)
+""",
+    """
+def swap_ops(xs):
+    a, (b, *rest) = xs[0], xs[1:]
+    a, b = b, a
+    first = second = a + b
+    xs[0] += first
+    xs[-1] = second
+    return a, b, rest, xs
+print(swap_ops([1, 2, 3, 4]))
+""",
+    """
+class Counter:
+    def __init__(self, start):
+        self.value = start
+    def bump(self, step=1):
+        self.value += step
+        return self.value
+class Loud(Counter):
+    def bump(self, step=1):
+        return super().bump(step) * 10
+c = Loud(5)
+print(c.bump(), c.bump(2), c.value)
+""",
+    """
+def mix(a, b=2, *rest, scale=3, **kw):
+    total = (a + b) * scale
+    for item in rest:
+        total += item
+    for key in sorted(kw):
+        total += kw[key]
+    return total
+print(mix(1), mix(1, 5, 10, 20, scale=2, x=100, y=200))
+""",
+    """
+def outer(base):
+    factor = 10
+    def inner(x):
+        return (x + base) * factor
+    return inner(5)
+print(outer(1))
+""",
+    """
+def build(n):
+    xs = [n, n + 1, n + 2]
+    d = {'sum': xs[0] + xs[1], 'pair': (n, n * n)}
+    label = f"n={n} sum={d['sum']:03d} {xs[1:]}"
+    return label, sorted({n, n, n + 1}), d['pair'][::-1]
+print(build(4))
+""",
+    """
+def drain(xs):
+    seen = []
+    index = 0
+    while (item := xs[index]) != 0:
+        seen.append(item)
+        index += 1
+    assert index == 3, 'bad index'
+    return seen
+print(drain([7, 8, 9, 0, 10]))
+def boom():
+    raise ValueError('vm boom')
+try:
+    boom()
+except ValueError as e:
+    print('caught', e)
+""",
+    """
+def unbound():
+    print(x)
+    x = 1
+try:
+    unbound()
+except UnboundLocalError:
+    print('unbound local')
+def divide(a, b):
+    return a // b, a % b
+try:
+    divide(1, 0)
+except ZeroDivisionError as e:
+    print('zero', e)
+def missing():
+    return undefined_global_xyz
+try:
+    missing()
+except NameError:
+    print('name error')
+""",
+    """
+def is_even(n):
+    return True if n == 0 else is_odd(n - 1)
+def is_odd(n):
+    return False if n == 0 else is_even(n - 1)
+def shout(word, times):
+    return (word.upper() + '!') * times
+print(is_even(10), is_odd(7), shout('hi', 3), '%05d' % 42)
+""",
+    """
+def tally(pairs):
+    counts = {}
+    for key, value in pairs:
+        if key in counts:
+            counts[key] += value
+        else:
+            counts[key] = value
+    total = 0
+    for index, key in enumerate(sorted(counts)):
+        total += index * counts[key]
+    return counts, total
+print(tally([('a', 1), ('b', 2), ('a', 3)]))
+""",
+    """
+def fallback_mix(xs):
+    # try/comprehension/lambda/nested def stay on the tree-walker;
+    # results must be identical either way.
+    def helper(v):
+        return v + 1
+    try:
+        squares = [helper(x) * x for x in xs]
+        raise RuntimeError('x')
+    except RuntimeError:
+        squares.append(-1)
+    return squares, (lambda v: v * 2)(21)
+print(fallback_mix([1, 2, 3]))
+""",
+    """
+class Box:
+    def __init__(self, items):
+        self.items = items
+    def __bool__(self):
+        return len(self.items) > 1
+    def __len__(self):
+        return len(self.items)
+def describe(box):
+    if box and len(box) > 1:
+        return 'full'
+    return 'small' if not box else 'one'
+print(describe(Box([])), describe(Box([1])), describe(Box([1, 2])))
+""",
+    """
+def membership(x, xs):
+    return x in xs, x not in xs, xs is xs, x is None
+print(membership(2, [1, 2, 3]), membership(None, []))
+def nested_loops(n):
+    out = []
+    for i in range(n):
+        for j in range(n):
+            if j > i:
+                break
+            out.append(i * 10 + j)
+        else:
+            out.append(-i)
+    return out
+print(nested_loops(4))
+""",
 ]
 
 
@@ -741,6 +929,39 @@ class ErrorTests(unittest.TestCase):
         for forbidden in ("import ast", "import tokenize", "eval(",
                           "exec(", "compile("):
             self.assertNotIn(forbidden, source)
+
+
+class BytecodeTests(unittest.TestCase):
+    def test_simple_function_uses_bytecode_try_falls_back(self):
+        env = pyroboros.run_source(
+            "def fast(n):\n"
+            "    total = 0\n"
+            "    for i in range(n):\n"
+            "        total += i\n"
+            "    return total\n"
+            "def slow(n):\n"
+            "    try:\n"
+            "        return n + 1\n"
+            "    except TypeError:\n"
+            "        return 0\n"
+            "print(fast(5), slow(1))\n")
+        self.assertIsNotNone(env.vars["fast"]._code)
+        self.assertIsNone(env.vars["slow"]._code)
+
+    def test_traceback_line_through_bytecode(self):
+        source = ("def inner(n):\n"
+                  "    total = n + 1\n"
+                  "    raise ValueError('deep')\n"
+                  "def outer():\n"
+                  "    return inner(1) + 1\n"
+                  "outer()\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn('File "prog.py", line 5, in outer', text)
+        self.assertIn('File "prog.py", line 3, in inner', text)
+        self.assertTrue(text.endswith("ValueError: deep"))
 
 
 class SelfHostingTests(unittest.TestCase):

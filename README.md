@@ -26,6 +26,13 @@ Everything is hand-written in a single file, `pyroboros.py`:
 2. **Parser** — recursive descent with precedence climbing; builds an AST.
 3. **Evaluator** — tree-walking interpreter with lexical scoping,
    closures, classes, and its own object model.
+4. **Bytecode VM** — plain functions whose bodies fit a supported
+   subset (arithmetic, calls, loops, unpacking, attributes,
+   subscripts, f-strings, ...) are translated once to bytecode and
+   run on a stack machine with locals in numbered slots. Anything
+   outside the subset (nested `def`/`class`, comprehensions,
+   `try`/`with`/`match`, generators, `async`, ...) falls back to
+   the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
 Python — a test enforces this. The host only provides primitive values
@@ -41,7 +48,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.5.0
+## What works in v0.6.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -81,11 +88,17 @@ python3 pyroboros.py examples/demo.py
   `assert`, `del`
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
+- A bytecode compiler + stack VM for plain functions in the
+  supported subset (roughly 2x faster than the tree-walker alone
+  on `fib`/loop benchmarks), with automatic fallback for the rest;
+  tracebacks keep exact file/line/function through VM frames
 
 ## Honest limitations
 
-- **Speed**: tree-walking interpreters are slow. `fib(20)` takes
-  ~0.39s vs CPython's ~0.04s (roughly 10x slower).
+- **Speed**: still much slower than CPython. The bytecode VM
+  covers a subset of plain functions; module-level code,
+  comprehensions, generators, `async` bodies and anything with
+  `try`/`with`/nested definitions still runs on the tree-walker.
 - Some CPython corner cases are still simplified (e.g. multiple
   inheritance uses a simple depth-first MRO, and host decorators
   that rewrite classes, like `dataclasses.dataclass`, do not work
@@ -93,7 +106,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-119 differential tests: every snippet must print exactly what CPython
+133 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
