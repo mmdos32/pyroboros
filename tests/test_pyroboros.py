@@ -300,6 +300,342 @@ SNIPPETS = [
     "asyncio.run(main())",
     "try:\n    raise ValueError\nexcept ValueError:\n"
     "    print('raised class')",
+    # descriptors / metaclasses / slots / scoping (v0.5)
+    """
+class Desc:
+    def __set_name__(self, owner, name):
+        print('set_name', owner.__name__, name)
+        self.name = name
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return 'class access'
+        return obj.__dict__.get(self.name, 'unset')
+    def __set__(self, obj, value):
+        obj.__dict__[self.name] = value * 2
+    def __delete__(self, obj):
+        del obj.__dict__[self.name]
+class C:
+    x = Desc()
+c = C()
+print(C.x, c.x)
+c.x = 21
+print(c.x, c.__dict__)
+del c.x
+print(c.x)
+""",
+    """
+class NonData:
+    def __get__(self, obj, objtype=None):
+        return 'descriptor'
+class Data:
+    def __get__(self, obj, objtype=None):
+        return 'data descriptor'
+    def __set__(self, obj, value):
+        obj.__dict__['stored'] = value
+class C:
+    a = NonData()
+    b = Data()
+c = C()
+c.__dict__['a'] = 'instance'
+c.__dict__['b'] = 'instance'
+print(c.a, c.b)
+c.b = 5
+print(c.__dict__)
+""",
+    """
+class Missing:
+    def __get__(self, obj, objtype=None):
+        raise AttributeError('nope')
+class C:
+    x = Missing()
+    def __getattr__(self, name):
+        return 'fallback ' + name
+c = C()
+print(c.x, c.other)
+""",
+    """
+class Meta(type):
+    def __new__(mcls, name, bases, ns):
+        print('meta new', name)
+        ns['added'] = 99
+        return super().__new__(mcls, name, bases, ns)
+    def __init__(cls, name, bases, ns):
+        print('meta init', name)
+    def __call__(cls, *args, **kwargs):
+        print('meta call', cls.__name__)
+        return super().__call__(*args, **kwargs)
+    def greet(cls):
+        return 'hello from ' + cls.__name__
+class C(metaclass=Meta):
+    x = 1
+print(type(C).__name__, isinstance(C, Meta), issubclass(Meta, type))
+print(C.added, C.greet())
+c = C()
+print(type(c).__name__, c.x)
+""",
+    """
+class Parent:
+    def __init_subclass__(cls, **kwargs):
+        print('subclass', cls.__name__, kwargs)
+class Child(Parent, tag=3):
+    pass
+class GrandChild(Child):
+    pass
+""",
+    """
+Dynamic = type('Dynamic', (), {'x': 7, 'get': lambda self: self.x})
+d = Dynamic()
+print(d.get(), type(d).__name__, Dynamic.__name__)
+""",
+    """
+class Point:
+    __slots__ = ('x', 'y')
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+p = Point(1, 2)
+print(p.x, p.y, type(Point.x).__name__)
+try:
+    p.z = 3
+except AttributeError as e:
+    print('slots', e)
+try:
+    print(p.__dict__)
+except AttributeError as e:
+    print('no dict', e)
+class Point3(Point):
+    pass
+p3 = Point3(1, 2)
+p3.z = 3
+print(p3.x, p3.z, p3.__dict__)
+""",
+    """
+class S:
+    __slots__ = ('a', 'b')
+s = S()
+s.a = 1
+try:
+    print(s.b)
+except AttributeError as e:
+    print('unset', e)
+del s.a
+try:
+    print(s.a)
+except AttributeError as e:
+    print('deleted', e)
+try:
+    class Bad:
+        __slots__ = ('a',)
+        a = 1
+except ValueError as e:
+    print('conflict', e)
+""",
+    """
+x = 10
+def f():
+    print(x)
+    x = 1
+try:
+    f()
+except UnboundLocalError as e:
+    print('unbound', e)
+def g():
+    x += 1
+try:
+    g()
+except UnboundLocalError as e:
+    print('augassign', e)
+def outer():
+    def inner():
+        return y
+    print(inner())
+    y = 1
+try:
+    outer()
+except NameError as e:
+    print('free', e)
+""",
+    """
+class C:
+    v = 5
+    def m(self):
+        return v
+try:
+    print(C().m())
+except NameError as e:
+    print('class scope', e)
+print([i * 2 for i in range(3)])
+try:
+    print(i)
+except NameError as e:
+    print('comp leak', e)
+""",
+    """
+class Singleton:
+    _instance = None
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+print(Singleton() is Singleton())
+class Other:
+    pass
+class Weird:
+    def __new__(cls):
+        return Other()
+    def __init__(self):
+        print('init should not run')
+print(type(Weird()).__name__)
+""",
+    """
+class Logged:
+    def __setattr__(self, name, value):
+        print('set', name, value)
+        object.__setattr__(self, name, value)
+    def __getattribute__(self, name):
+        if name == 'secret':
+            return 'hidden'
+        return object.__getattribute__(self, name)
+    def __delattr__(self, name):
+        print('del', name)
+        object.__delattr__(self, name)
+obj = Logged()
+obj.x = 1
+print(obj.x, obj.secret)
+del obj.x
+print(hasattr(obj, 'x'))
+""",
+    """
+import asyncio
+async def agen():
+    try:
+        received = yield 1
+        print('got', received)
+        yield 2
+    except ValueError:
+        yield 99
+async def main():
+    ag = agen()
+    print(await ag.__anext__())
+    print(await ag.asend('hi'))
+    print(await ag.athrow(ValueError))
+    try:
+        await ag.__anext__()
+    except StopAsyncIteration:
+        print('done')
+    fresh = agen()
+    try:
+        await fresh.asend(5)
+    except TypeError as e:
+        print('asend err', e)
+asyncio.run(main())
+""",
+    """
+try:
+    print(undefined_name)
+except NameError as e:
+    print('name err', e)
+class C:
+    pass
+c = C()
+try:
+    print(c.missing)
+except AttributeError as e:
+    print('attr err', e)
+print(getattr(c, 'missing', 'default'), hasattr(c, 'missing'))
+c.x = 1
+del c.x
+print(hasattr(c, 'x'))
+try:
+    del c.x
+except AttributeError as e:
+    print('del err', e)
+""",
+    """
+class A:
+    pass
+class B(A):
+    x = 1
+b = B()
+b.y = 2
+print([c.__name__ for c in B.__mro__], B.__base__.__name__)
+print(b.__class__.__name__, b.__dict__, B.__dict__['x'])
+print(sorted(k for k in vars(B) if not k.startswith('__')),
+      'x' in dir(b), 'y' in dir(b))
+""",
+    """
+class Box:
+    def __init__(self):
+        self._v = 1
+    @property
+    def v(self):
+        return self._v
+    @v.deleter
+    def v(self):
+        print('deleter')
+        self._v = None
+box = Box()
+del box.v
+print(box.v)
+""",
+    """
+class Meta(type):
+    def __getattr__(cls, name):
+        return 'meta fallback ' + name
+class C(metaclass=Meta):
+    x = 1
+print(C.x, C.missing)
+""",
+    """
+from abc import ABC, abstractmethod
+class Shape(ABC):
+    @abstractmethod
+    def area(self):
+        pass
+class Square(Shape):
+    def __init__(self, side):
+        self.side = side
+    def area(self):
+        return self.side * self.side
+print(Square(3).area())
+try:
+    Shape()
+except TypeError as e:
+    print('abstract', e)
+""",
+    """
+from enum import Enum
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+print(Color.RED, Color.RED.value, list(Color), Color['BLUE'])
+""",
+    """
+x: int = 5
+y: str
+print(x, sorted(__annotations__))
+class C:
+    a: int
+    b: str = 'hi'
+print(sorted(C.__annotations__), C.b)
+def f():
+    z: UndefinedName = 3
+    return z
+print(f())
+""",
+    """
+class Meta(type):
+    @classmethod
+    def __prepare__(mcls, name, bases, **kw):
+        print('prepare', name, kw)
+        return {}
+    def __new__(mcls, name, bases, ns, **kw):
+        print('new kw', kw)
+        return super().__new__(mcls, name, bases, ns)
+class C(metaclass=Meta, flavor='vanilla'):
+    x = 1
+print(C.x)
+""",
 ]
 
 
@@ -313,8 +649,10 @@ class DifferentialTests(unittest.TestCase):
 
 class ErrorTests(unittest.TestCase):
     def test_name_error(self):
-        with self.assertRaises(pyroboros.PyroborosError):
+        # Runtime errors are real catchable exceptions now (v0.5).
+        with self.assertRaises(pyroboros._Raise) as caught:
             pyroboros.run_source("print(undefined_name)")
+        self.assertIsInstance(caught.exception.value, NameError)
 
     def test_syntax_error(self):
         with self.assertRaises(pyroboros.PyroborosError):
@@ -343,7 +681,7 @@ class ErrorTests(unittest.TestCase):
         self.assertTrue(text.endswith("ValueError: boom"))
 
     def test_traceback_name_error(self):
-        with self.assertRaises(pyroboros.PyroborosError) as caught:
+        with self.assertRaises(pyroboros._Raise) as caught:
             pyroboros.run_source("x = 1\nprint(undefined_name)\n",
                                  "prog.py")
         text = pyroboros.format_error(caught.exception,

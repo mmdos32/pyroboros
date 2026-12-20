@@ -41,7 +41,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.4.0
+## What works in v0.5.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -50,12 +50,19 @@ python3 pyroboros.py examples/demo.py
   closures, `global`/`nonlocal`, decorators, recursion
 - Classes: inheritance, `super()`, `property`, `classmethod`,
   `staticmethod`, dunder methods (`__add__`, `__eq__`, `__lt__`,
-  `__len__`, `__iter__`, `__contains__`, `__getitem__`, ...)
+  `__len__`, `__iter__`, `__contains__`, `__getitem__`, ...),
+  descriptors (`__get__`/`__set__`/`__delete__`/`__set_name__`),
+  metaclasses (`__prepare__`/`__new__`/`__init__`/`__call__`,
+  `__init_subclass__`), `__slots__`, `__new__`,
+  `__getattribute__`/`__setattr__`/`__delattr__`/`__getattr__`;
+  host metaclasses work too, so `abc.ABC` and `enum.Enum` behave
+  like CPython
 - Generators: `yield`, `yield from`, `send()`, `close()`, lazy
   generator expressions
 - `async`/`await`: coroutines the real `asyncio` can drive
   (`asyncio.run`, `create_task`, `gather`, cancellation, locks,
-  queues), `async for`, `async with`, async generators,
+  queues), `async for`, `async with`, async generators
+  (including `asend()`/`athrow()`/`aclose()`),
   async comprehensions, custom `__await__`
 - Comprehensions (list/set/dict/generator), slicing, unpacking,
   starred assignment, chained comparisons, ternary expressions,
@@ -64,7 +71,12 @@ python3 pyroboros.py examples/demo.py
   `*rest`), mapping (with `**rest`), class patterns
   (`__match_args__` and keyword), `as` patterns, and guards
 - Tracebacks with file, line and function for every frame, including
-  through generators
+  through generators; runtime errors are real catchable exceptions
+  (`NameError`, `AttributeError`, `TypeError`, ...)
+- Exact scoping like CPython: a name assigned anywhere in a function
+  is local everywhere in it (`UnboundLocalError`), class namespaces
+  are invisible to methods, comprehension targets do not leak;
+  annotations are stored in `__annotations__`
 - `try`/`except`/`else`/`finally`, custom exceptions, `with`,
   `assert`, `del`
 - Imports: standard library modules, plus local `.py` files are
@@ -74,13 +86,14 @@ python3 pyroboros.py examples/demo.py
 
 - **Speed**: tree-walking interpreters are slow. `fib(20)` takes
   ~0.39s vs CPython's ~0.04s (roughly 10x slower).
-- Async generators have no `asend()`/`athrow()` yet.
-- Some CPython corner cases (exact scoping rules, descriptors,
-  metaclasses) are simplified.
+- Some CPython corner cases are still simplified (e.g. multiple
+  inheritance uses a simple depth-first MRO, and host decorators
+  that rewrite classes, like `dataclasses.dataclass`, do not work
+  on interpreted classes yet).
 
 ## Tests
 
-98 differential tests: every snippet must print exactly what CPython
+119 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

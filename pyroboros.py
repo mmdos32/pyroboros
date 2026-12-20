@@ -16,8 +16,9 @@ import os
 import queue
 import sys
 import threading
+import types
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 class PyroborosError(Exception):
@@ -574,12 +575,12 @@ class Parser:
                 and self.peek(1).kind == "OP" and self.peek(1).value == ":"):
             self.advance()
             self.advance()
-            self.parse_expression()  # annotation, evaluated nowhere
+            annotation = self.parse_expression()
+            value = None
             if self.accept_op("="):
-                return Node("assign", tok.line,
-                            targets=[Node("name", tok.line, id=tok.value)],
-                            value=self.parse_expression_list())
-            return Node("pass", tok.line)
+                value = self.parse_expression_list()
+            return Node("annassign", tok.line, target=tok.value,
+                        annotation=annotation, value=value)
         # Expression / assignment.
         first = self.parse_expression()
         targets = [first]
@@ -723,12 +724,13 @@ class Parser:
         tok = self.advance()  # class
         name = self.expect_name().value
         bases = []
+        keywords = {}
         if self.accept_op("("):
             while not self.at_op(")"):
                 if self.peek().kind == "NAME" and self.peek(1).value == "=":
+                    keyword = self.advance().value
                     self.advance()
-                    self.advance()
-                    self.parse_expression()  # e.g. metaclass=... ignored
+                    keywords[keyword] = self.parse_expression()
                 else:
                     bases.append(self.parse_expression())
                 if not self.accept_op(","):
@@ -737,7 +739,7 @@ class Parser:
         self.expect_op(":")
         body = self.parse_suite()
         return Node("class", tok.line, name=name, bases=bases, body=body,
-                    decorators=[])
+                    decorators=[], keywords=keywords)
 
     def parse_if(self):
         tok = self.advance()  # if / elif handled by caller recursion
@@ -1547,7 +1549,7 @@ def parse(source, filename="<pyroboros>"):
 
 class Env:
     __slots__ = ("vars", "parent", "global_names", "nonlocal_names",
-                 "is_comprehension")
+                 "is_comprehension", "local_names", "is_class")
 
     def __init__(self, parent=None):
         self.vars = {}
@@ -1555,6 +1557,11 @@ class Env:
         self.global_names = set()
         self.nonlocal_names = set()
         self.is_comprehension = False
+        # For a function env: every name bound anywhere in the body.
+        # Reading one before it is bound is UnboundLocalError, even
+        # when an outer scope has the same name (like CPython).
+        self.local_names = None
+        self.is_class = False
 
     def root(self):
         env = self
@@ -1595,6 +1602,180 @@ def _contains_kind(body, kinds):
 
 def _contains_yield(body):
     return _contains_kind(body, ("yield", "yieldfrom"))
+
+
+def _analyze_scope(body, params):
+    """Names bound in one function body, plus global/nonlocal names.
+
+    Mirrors CPython's compile-time scoping: a name assigned anywhere
+    in the body is local everywhere in it.  Nested def/class/lambda
+    bodies are their own scope (only their decorators, defaults and
+    bases run here); comprehension targets belong to the
+    comprehension, but a walrus inside one binds here.
+    """
+    bound = set()
+    global_names = set()
+    nonlocal_names = set()
+    if params:
+        bound.update(params["posonly"])
+        bound.update(params["args"])
+        bound.update(params["kwonly"])
+        if params["vararg"]:
+            bound.add(params["vararg"])
+        if params["kwarg"]:
+            bound.add(params["kwarg"])
+
+    def bind_target(target):
+        if target.kind == "name":
+            bound.add(target.id)
+        elif target.kind in ("tuple", "list"):
+            for elt in target.elts:
+                bind_target(elt)
+        elif target.kind == "starred":
+            bind_target(target.value)
+
+    def bind_pattern(pattern):
+        kind = pattern.kind
+        if kind == "pat_capture":
+            bound.add(pattern.name)
+        elif kind == "pat_star":
+            if pattern.name:
+                bound.add(pattern.name)
+        elif kind == "pat_as":
+            bind_pattern(pattern.pattern)
+            if pattern.name and pattern.name != "_":
+                bound.add(pattern.name)
+        elif kind == "pat_seq":
+            for elt in pattern.elts:
+                bind_pattern(elt)
+        elif kind == "pat_or":
+            for alt in pattern.alts:
+                bind_pattern(alt)
+        elif kind == "pat_map":
+            for _key, sub in pattern.items:
+                bind_pattern(sub)
+            if pattern.rest:
+                bound.add(pattern.rest)
+        elif kind == "pat_class":
+            for sub in pattern.pos:
+                bind_pattern(sub)
+            for _attr, sub in pattern.kw:
+                bind_pattern(sub)
+
+    def walk(value, in_comp=False):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item, in_comp)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item, in_comp)
+            return
+        if not isinstance(value, Node):
+            return
+        kind = value.kind
+        if kind == "def":
+            bound.add(value.name)
+            walk(value.decorators, in_comp)
+            walk(list(value.params["defaults"].values()), in_comp)
+            walk(list(value.params["kwdefaults"].values()), in_comp)
+            return
+        if kind == "class":
+            bound.add(value.name)
+            walk(value.decorators, in_comp)
+            walk(value.bases, in_comp)
+            walk(list(getattr(value, "keywords", {}).values()), in_comp)
+            return
+        if kind == "lambda":
+            walk(list(value.params["defaults"].values()), in_comp)
+            walk(list(value.params["kwdefaults"].values()), in_comp)
+            return
+        if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
+            walk(value.elt, True)
+            walk(value.generators, True)
+            return
+        if kind == "generator":
+            walk(value.iter, in_comp)
+            walk(value.ifs, in_comp)
+            return
+        if kind == "assign":
+            for target in value.targets:
+                bind_target(target)
+            walk(value.targets, in_comp)
+            walk(value.value, in_comp)
+            return
+        if kind == "augassign":
+            bind_target(value.target)
+            walk(value.target, in_comp)
+            walk(value.value, in_comp)
+            return
+        if kind == "annassign":
+            bound.add(value.target)
+            walk(value.annotation, in_comp)
+            walk(value.value, in_comp)
+            return
+        if kind in ("for", "asyncfor"):
+            bind_target(value.target)
+            walk(value.target, in_comp)
+            walk(value.iter, in_comp)
+            walk(value.body, in_comp)
+            walk(value.orelse, in_comp)
+            return
+        if kind == "with":
+            for context, target in value.items:
+                walk(context, in_comp)
+                if target is not None:
+                    bind_target(target)
+                    walk(target, in_comp)
+            walk(value.body, in_comp)
+            return
+        if kind == "try":
+            walk(value.body, in_comp)
+            for handler in value.handlers:
+                walk(handler.type, in_comp)
+                if handler.name:
+                    bound.add(handler.name)
+                walk(handler.body, in_comp)
+            walk(value.orelse, in_comp)
+            walk(value.finalbody, in_comp)
+            return
+        if kind == "import":
+            for dotted, alias in value.names:
+                bound.add(alias or dotted.split(".")[0])
+            return
+        if kind == "fromimport":
+            if not value.star:
+                for name, alias in value.names:
+                    bound.add(alias or name)
+            return
+        if kind == "match":
+            walk(value.subject, in_comp)
+            for case in value.cases:
+                bind_pattern(case.pattern)
+                walk(case.pattern, in_comp)
+                walk(case.guard, in_comp)
+                walk(case.body, in_comp)
+            return
+        if kind == "del":
+            for target in value.targets:
+                bind_target(target)
+            walk(value.targets, in_comp)
+            return
+        if kind == "global":
+            global_names.update(value.names)
+            return
+        if kind == "nonlocal":
+            nonlocal_names.update(value.names)
+            return
+        if kind == "namedexpr":
+            bound.add(value.target)
+            walk(value.value, in_comp)
+            return
+        walk(list(value.fields.values()), in_comp)
+
+    walk(body)
+    local_names = bound - global_names - nonlocal_names
+    return local_names, global_names, nonlocal_names
 
 
 class _ThreadGenerator:
@@ -1784,6 +1965,10 @@ class _AsyncDriver:
         self._gen.interp = interp
         self._pending = None
         self.finished = False
+
+    @property
+    def started(self):
+        return self._gen._started
 
     def resume(self, value=None, throw_exc=None, yield_is_item=False):
         inner_value = None
@@ -1986,9 +2171,12 @@ class PyroCoroutine(collections.abc.Coroutine):
 class _AsyncGenStep:
     """The awaitable __anext__() returns: one step of an async gen."""
 
-    def __init__(self, agen, action="next"):
+    def __init__(self, agen, action="next", send_value=None,
+                 throw_args=None):
         self._agen = agen
         self._action = action
+        self._send_value = send_value
+        self._throw_args = throw_args
         self._started = False
 
     def _map(self, kind, result):
@@ -2007,6 +2195,9 @@ class _AsyncGenStep:
         if driver.finished:
             if self._action == "close":
                 raise StopIteration(None)
+            if self._action == "throw":
+                exc = _normalize_throw(driver.interp, self._throw_args)
+                _raise_value(exc)
             raise StopAsyncIteration()
         try:
             if not self._started:
@@ -2014,6 +2205,24 @@ class _AsyncGenStep:
                 if self._action == "close":
                     kind, result = driver.resume(
                         throw_exc=GeneratorExit(), yield_is_item=True)
+                elif self._action == "throw":
+                    exc = _normalize_throw(driver.interp,
+                                           self._throw_args)
+                    if not driver.started:
+                        # Throwing into a just-started async generator
+                        # raises at once and closes it, like CPython.
+                        driver.finished = True
+                        _raise_value(exc)
+                    kind, result = driver.resume(throw_exc=exc,
+                                                 yield_is_item=True)
+                elif self._action == "send":
+                    if not driver.started and \
+                            self._send_value is not None:
+                        raise TypeError(
+                            "can't send non-None value to a "
+                            "just-started async generator")
+                    kind, result = driver.resume(self._send_value,
+                                                 yield_is_item=True)
                 else:
                     kind, result = driver.resume(value, yield_is_item=True)
             else:
@@ -2022,6 +2231,11 @@ class _AsyncGenStep:
             if self._action == "close":
                 raise StopIteration(None)
             raise
+        except StopAsyncIteration:
+            # An async generator body may not raise StopAsyncIteration
+            # out of itself; CPython turns it into RuntimeError.
+            raise RuntimeError(
+                "async generator raised StopAsyncIteration")
         return self._map(kind, result)
 
     def throw(self, *args):
@@ -2066,12 +2280,10 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
         return _AsyncGenStep(self, action="close")
 
     def asend(self, value):
-        raise NotImplementedError(
-            "asend is not supported yet in Pyroboros")
+        return _AsyncGenStep(self, action="send", send_value=value)
 
     def athrow(self, *args):
-        raise NotImplementedError(
-            "athrow is not supported yet in Pyroboros")
+        return _AsyncGenStep(self, action="throw", throw_args=args)
 
     def __repr__(self):
         return "<async_generator %s>" % self.__name__
@@ -2093,6 +2305,9 @@ class PyFunction:
         self.is_async = False
         self.filename = "<pyroboros>"
         self.line = 0
+        self.local_names = None
+        self.global_names = set()
+        self.nonlocal_names = set()
 
     def bind(self, instance):
         bound = PyFunction(self.interp, self.name, self.params, self.body,
@@ -2102,24 +2317,98 @@ class PyFunction:
         bound.is_async = self.is_async
         bound.filename = self.filename
         bound.line = self.line
+        bound.local_names = self.local_names
+        bound.global_names = self.global_names
+        bound.nonlocal_names = self.nonlocal_names
         return bound
 
     def __call__(self, *args, **kwargs):
         # Lets host code (e.g. sorted(key=...)) call interpreted functions.
         return self.interp.call_value(self, list(args), kwargs, None)
 
+    def __get__(self, obj, objtype=None):
+        # Functions are non-data descriptors, like CPython.
+        if obj is None:
+            return self
+        return self.bind(obj)
+
     def __repr__(self):
         return "<function %s>" % self.name
 
 
+_MISSING = object()
+
+
+class member_descriptor:
+    """The descriptor __slots__ installs for each slot name."""
+
+    def __init__(self, name, owner_name):
+        self.name = name
+        self.owner_name = owner_name
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        if self.name in obj.slot_values:
+            return obj.slot_values[self.name]
+        raise AttributeError("%r object has no attribute %r"
+                             % (obj.cls.name, self.name))
+
+    def __set__(self, obj, value):
+        obj.slot_values[self.name] = value
+
+    def __delete__(self, obj):
+        if self.name in obj.slot_values:
+            del obj.slot_values[self.name]
+            return
+        raise AttributeError("%r object has no attribute %r"
+                             % (obj.cls.name, self.name))
+
+    def __repr__(self):
+        return "<member %r of %r objects>" % (self.name, self.owner_name)
+
+
 class PyClass:
-    def __init__(self, name, bases, namespace):
+    def __init__(self, name, bases, namespace, metaclass=None,
+                 is_metaclass=False):
         self.name = name
         self.bases = bases
         self.namespace = namespace
+        self.metaclass = metaclass
+        self.is_metaclass = is_metaclass
         for value in namespace.values():
             if isinstance(value, PyFunction):
                 value.owner_class = self
+        # __slots__: instances get no __dict__ unless a base (or an
+        # explicit '__dict__' slot) provides one, like CPython.
+        self.own_slots = []
+        self.has_dict = True
+        if "__slots__" in namespace:
+            declared = namespace["__slots__"]
+            if isinstance(declared, str):
+                declared = [declared]
+            slots = list(declared)
+            for slot in slots:
+                if slot in namespace:
+                    raise ValueError(
+                        "%r in __slots__ conflicts with class variable"
+                        % slot)
+                if slot not in ("__dict__", "__weakref__") and \
+                        slot not in self.own_slots:
+                    self.own_slots.append(slot)
+            self.has_dict = "__dict__" in slots
+            for base in bases:
+                if isinstance(base, PyClass):
+                    if base.has_dict:
+                        self.has_dict = True
+                elif isinstance(base, type):
+                    for klass in base.__mro__:
+                        if "__dict__" in klass.__dict__:
+                            self.has_dict = True
+                else:
+                    # e.g. the type builtin: metaclass instances are
+                    # classes and always have a namespace.
+                    self.has_dict = True
 
     def mro(self):
         result = []
@@ -2137,14 +2426,54 @@ class PyClass:
         visit(self)
         return result
 
-    def lookup(self, name):
+    def find(self, name):
         for cls in self.mro():
             if name in cls.namespace:
                 return cls.namespace[name]
-        return None
+            if name in cls.own_slots:
+                return member_descriptor(name, cls.name)
+        return _MISSING
+
+    def lookup(self, name):
+        value = self.find(name)
+        return None if value is _MISSING else value
+
+    def all_slots(self):
+        result = []
+        for cls in self.mro():
+            for slot in cls.own_slots:
+                if slot not in result:
+                    result.append(slot)
+        return result
 
     def is_subclass_of(self, other):
         return any(cls is other for cls in self.mro())
+
+    # Host-side views so standard-library code that receives an
+    # interpreted class (abc, enum, typing, ...) sees sane values.
+    @property
+    def __annotations__(self):
+        return self.namespace.get("__annotations__", {})
+
+    @__annotations__.setter
+    def __annotations__(self, value):
+        self.namespace["__annotations__"] = value
+
+    @property
+    def __bases__(self):
+        return tuple(object if base is OBJECT_CLASS else base
+                     for base in self.bases)
+
+    @property
+    def __mro__(self):
+        result = list(self.mro())
+        for cls in self.mro():
+            for base in cls.bases:
+                if isinstance(base, type):
+                    for klass in base.__mro__:
+                        if klass not in result:
+                            result.append(klass)
+        return tuple(result)
 
     def __repr__(self):
         return "<class '%s'>" % self.name
@@ -2154,6 +2483,7 @@ class PyInstance:
     def __init__(self, cls):
         self.cls = cls
         self.dict = {}
+        self.slot_values = {}
 
     def __repr__(self):
         return "<%s object>" % self.cls.name
@@ -2178,10 +2508,19 @@ class _StaticMethod:
     def __init__(self, func):
         self.func = func
 
+    def __get__(self, obj, objtype=None):
+        return self.func
+
 
 class _ClassMethod:
     def __init__(self, func):
         self.func = func
+
+    def __get__(self, obj, objtype=None):
+        cls = objtype if objtype is not None else type(obj)
+        if isinstance(self.func, PyFunction):
+            return self.func.bind(cls)
+        return lambda *a, **k: self.func(cls, *a, **k)
 
 
 class _Property:
@@ -2196,8 +2535,29 @@ class _Property:
     def getter(self, fget):
         return _Property(fget, self.fset, self.fdel)
 
+    def deleter(self, fdel):
+        return _Property(self.fget, self.fset, fdel)
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        if self.fget is None:
+            raise AttributeError("unreadable attribute")
+        return self.fget(obj)
+
+    def __set__(self, obj, value):
+        if self.fset is None:
+            raise AttributeError("can't set attribute")
+        self.fset(obj, value)
+
+    def __delete__(self, obj):
+        if self.fdel is None:
+            raise AttributeError("can't delete attribute")
+        self.fdel(obj)
+
 
 OBJECT_CLASS = PyClass("object", [], {})
+OBJECT_CLASS.has_dict = False
 
 _BINOP_DUNDERS = {
     "+": "__add__", "-": "__sub__", "*": "__mul__", "@": "__matmul__",
@@ -2257,8 +2617,147 @@ class Interpreter:
                 for frame in self._frames()]
 
     def error(self, message, node=None):
+        # "NameError: ..." and friends become real, catchable
+        # exceptions, like CPython.  Syntax errors and internal
+        # "unsupported ..." notes stay PyroborosError.
+        name, sep, rest = message.partition(": ")
+        if sep and name not in ("SyntaxError", "IndentationError"):
+            exc_type = getattr(_host_builtins, name, None)
+            if isinstance(exc_type, type) and \
+                    issubclass(exc_type, BaseException):
+                raise _Raise(exc_type(rest))
         line = node.line if node is not None else None
         raise PyroborosError(message, line, getattr(self, "filename", None))
+
+    def _is_attribute_error(self, exc):
+        if not isinstance(exc, _Raise):
+            return False
+        value = exc.value
+        if isinstance(value, AttributeError):
+            return True
+        if isinstance(value, PyInstance):
+            for klass in value.cls.mro():
+                for base in klass.bases:
+                    if isinstance(base, type) and \
+                            issubclass(base, AttributeError):
+                        return True
+        return False
+
+    # -- classes, metaclasses, descriptors ------------------------------------
+    def _bind_for_class(self, value, cls):
+        """Bind a class-level callable the way CPython would: plain
+        functions get the class as first argument (classmethod-style),
+        which is how __new__/__init_subclass__/__prepare__ work."""
+        if isinstance(value, PyFunction):
+            return value.bind(cls)
+        if isinstance(value, _StaticMethod):
+            return value.func
+        if isinstance(value, _ClassMethod):
+            return _BoundClassMethod(self, value.func, cls)
+        get = self._descriptor_method(value, "__get__")
+        if get is not None:
+            return self.call_value(get, [None, cls], {}, None)
+        return value
+
+    def _descriptor_method(self, value, name):
+        """The bound __get__/__set__/__delete__/__set_name__ of a
+        class attribute value, or None if it is not a descriptor."""
+        if isinstance(value, PyInstance):
+            method = value.cls.find(name)
+            if method is _MISSING:
+                return None
+            return self.bind_maybe(method, value)
+        if isinstance(value, (PyFunction, PyClass, _Property,
+                              _StaticMethod, _ClassMethod, type)):
+            return None
+        for klass in type(value).__mro__:
+            if name in klass.__dict__:
+                return getattr(value, name)
+        return None
+
+    def _is_data_descriptor(self, value):
+        if isinstance(value, _Property):
+            return True
+        return self._descriptor_method(value, "__set__") is not None or \
+            self._descriptor_method(value, "__delete__") is not None
+
+    def _call_set_name(self, owner, name, value, node):
+        method = self._descriptor_method(value, "__set_name__")
+        if method is not None:
+            self.call_value(method, [owner, name], {}, node)
+
+    def _metaclass_of(self, bases):
+        candidates = [base.metaclass for base in bases
+                      if isinstance(base, PyClass)
+                      and base.metaclass is not None]
+        for candidate in candidates:
+            if all(candidate.is_subclass_of(other)
+                   for other in candidates):
+                return candidate
+        if candidates:
+            return candidates[0]
+        # Inherit a host metaclass from a host base, so
+        # class Shape(ABC) and class Color(Enum) work.
+        for base in bases:
+            if isinstance(base, type) and type(base) is not type:
+                return type(base)
+        return None
+
+    def make_class(self, name, bases, namespace, metaclass=None,
+                   keywords=None, node=None):
+        keywords = keywords or {}
+        if metaclass is None:
+            metaclass = self._metaclass_of(bases)
+        if isinstance(metaclass, PyClass):
+            # Calling the metaclass runs its __new__/__init__.
+            return self.call_value(metaclass,
+                                   [name, tuple(bases), namespace],
+                                   keywords, node)
+        if metaclass is not None and \
+                metaclass is not self.builtins.get("type") and \
+                not any(isinstance(base, PyClass) for base in bases):
+            # A host metaclass (e.g. abc.ABCMeta, enum.EnumType): let
+            # it build the class; interpreted functions are real
+            # descriptors, so methods still bind.
+            host_bases = tuple(object if base is OBJECT_CLASS else base
+                               for base in bases)
+            cls = self.call_value(metaclass,
+                                  [name, host_bases, namespace],
+                                  keywords, node)
+            for value in namespace.values():
+                if isinstance(value, PyFunction):
+                    value.owner_class = cls
+            return cls
+        return self._make_class_raw(name, bases, namespace, metaclass,
+                                    keywords, node)
+
+    def _make_class_raw(self, name, bases, namespace, metaclass,
+                        keywords, node):
+        type_builtin = self.builtins.get("type")
+        is_metaclass = any(
+            base is type_builtin or
+            (isinstance(base, PyClass) and base.is_metaclass)
+            for base in bases)
+        try:
+            cls = PyClass(name, list(bases), dict(namespace),
+                          metaclass=metaclass
+                          if isinstance(metaclass, PyClass) else None,
+                          is_metaclass=is_metaclass)
+        except ValueError as exc:
+            raise _Raise(exc)
+        for attr_name, value in list(cls.namespace.items()):
+            self._call_set_name(cls, attr_name, value, node)
+        seen_hooks = set()
+        for base in bases:
+            if not isinstance(base, PyClass):
+                continue
+            hook = base.lookup("__init_subclass__")
+            if hook is None or id(hook) in seen_hooks:
+                continue
+            seen_hooks.add(id(hook))
+            self.call_value(self._bind_for_class(hook, cls), [],
+                            keywords or {}, node)
+        return cls
 
     # -- statements -----------------------------------------------------------
     def exec_body(self, body, env):
@@ -2290,6 +2789,18 @@ class Interpreter:
             value = self.evaluate(node.value, env)
             for target in node.targets:
                 self.assign(target, value, env)
+            return None
+        if kind == "annassign":
+            # Module/class annotations are evaluated and stored in
+            # __annotations__; function-local ones are not evaluated.
+            if env.is_class or env.local_names is None:
+                annotation = self.evaluate(node.annotation, env)
+                annotations = env.vars.setdefault("__annotations__", {})
+                annotations[node.target] = annotation
+            if node.value is not None:
+                value = self.evaluate(node.value, env)
+                self.assign(Node("name", node.line, id=node.target),
+                            value, env)
             return None
         if kind == "augassign":
             current = self.evaluate(node.target, env)
@@ -2364,14 +2875,50 @@ class Interpreter:
                 bases.append(base)
             if not bases:
                 bases = [OBJECT_CLASS]
+            keywords = {}
+            for keyword, value_node in \
+                    getattr(node, "keywords", {}).items():
+                keywords[keyword] = self.evaluate(value_node, env)
+            metaclass = keywords.pop("metaclass", None)
+            if metaclass is None:
+                metaclass = self._metaclass_of(bases)
+            # A custom metaclass may prepare the namespace first;
+            # the class body then writes into that very mapping
+            # (enum's _EnumDict tracks members that way).
+            namespace = {}
+            if isinstance(metaclass, PyClass):
+                prepare = metaclass.lookup("__prepare__")
+                if prepare is not None:
+                    namespace = self.call_value(
+                        self._bind_for_class(prepare, metaclass),
+                        [node.name, tuple(bases)], keywords, node)
+            elif isinstance(metaclass, type):
+                prepare = getattr(metaclass, "__prepare__", None)
+                if prepare is not None:
+                    namespace = prepare(node.name, tuple(bases),
+                                        **keywords)
+            if not isinstance(namespace, dict):
+                namespace = dict(namespace)
             class_env = Env(env)
+            class_env.is_class = True
+            class_env.vars = namespace
+            class_env.vars.setdefault("__module__",
+                                      env.root().vars.get("__name__",
+                                                          "__main__"))
+            class_env.vars.setdefault("__qualname__", node.name)
+            local_names, global_names, nonlocal_names = \
+                _analyze_scope(node.body, None)
+            class_env.local_names = local_names
+            class_env.global_names = set(global_names)
+            class_env.nonlocal_names = set(nonlocal_names)
             self._push_frame(getattr(self, "filename", "<pyroboros>"),
                              node.line, node.name)
             try:
                 self.exec_body(node.body, class_env)
             finally:
                 self._pop_frame()
-            cls = PyClass(node.name, bases, dict(class_env.vars))
+            cls = self.make_class(node.name, bases, class_env.vars,
+                                  metaclass, keywords, node)
             for decorator in reversed(node.decorators):
                 cls = self.call_value(self.evaluate(decorator, env), [cls], {},
                                       node)
@@ -2457,7 +3004,7 @@ class Interpreter:
             for name, alias in node.names:
                 try:
                     value = self.get_attr(module, name, node)
-                except PyroborosError:
+                except (PyroborosError, _Raise):
                     # Maybe a submodule: from package import submodule
                     value = self.import_module(
                         (node.module + "." + name) if node.module else name,
@@ -2571,15 +3118,25 @@ class Interpreter:
         return bindings
 
     def _is_instance(self, value, cls):
-        cls = _resolve_type(cls)
         if isinstance(cls, tuple):
             return any(self._is_instance(value, item) for item in cls)
+        if cls is self.builtins.get("type"):
+            return isinstance(value, (PyClass, type))
+        if cls is OBJECT_CLASS:
+            return True
+        cls = _resolve_type(cls)
+        if isinstance(value, PyClass) and isinstance(cls, PyClass):
+            metaclass = value.metaclass
+            return metaclass is not None and \
+                metaclass.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, PyClass):
             return value.cls.is_subclass_of(cls)
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None and isinstance(cls, PyClass):
             return pyro_class.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, type):
+            if cls is object:
+                return True
             for klass in value.cls.mro():
                 for base in klass.bases:
                     if isinstance(base, type) and issubclass(base, cls):
@@ -2618,7 +3175,9 @@ class Interpreter:
             for attr, sub in zip(match_args, pattern.pos):
                 try:
                     item = self.get_attr(value, attr, pattern)
-                except PyroborosError:
+                except _Raise as exc:
+                    if not self._is_attribute_error(exc):
+                        raise
                     return None
                 sub_bindings = self.match_pattern(sub, item, env)
                 if sub_bindings is None:
@@ -2627,7 +3186,9 @@ class Interpreter:
         for attr, sub in pattern.kw:
             try:
                 item = self.get_attr(value, attr, pattern)
-            except PyroborosError:
+            except _Raise as exc:
+                if not self._is_attribute_error(exc):
+                    raise
                 return None
             sub_bindings = self.match_pattern(sub, item, env)
             if sub_bindings is None:
@@ -2792,6 +3353,11 @@ class Interpreter:
         func.is_async = bool(getattr(node, "is_async", False))
         func.filename = getattr(self, "filename", None) or "<pyroboros>"
         func.line = node.line
+        local_names, global_names, nonlocal_names = _analyze_scope(
+            node.body, node.params)
+        func.local_names = local_names
+        func.global_names = global_names
+        func.nonlocal_names = nonlocal_names
         return func
 
     def call_function(self, func, args, kwargs, node):
@@ -2799,6 +3365,9 @@ class Interpreter:
         if func.bound_self is not None:
             args = [func.bound_self] + list(args)
         local = Env(func.closure)
+        local.local_names = func.local_names
+        local.global_names = set(func.global_names)
+        local.nonlocal_names = set(func.nonlocal_names)
         positional = params["posonly"] + params["args"]
         bound = {}
         if len(args) > len(positional) and params["vararg"] is None:
@@ -2919,20 +3488,70 @@ class Interpreter:
                    % type(func).__name__, node)
 
     def instantiate(self, cls, args, kwargs, node):
-        instance = PyInstance(cls)
+        # A metaclass may intercept instantiation of its classes.
+        if cls.metaclass is not None:
+            call = cls.metaclass.lookup("__call__")
+            if call is not None:
+                return self.call_value(self._bind_for_class(call, cls),
+                                       args, kwargs, node)
+        return self._instantiate_raw(cls, args, kwargs, node)
+
+    def _instantiate_raw(self, cls, args, kwargs, node):
+        if cls.is_metaclass:
+            # Calling a metaclass creates a class: __new__ builds it,
+            # __init__ (of the metaclass) then runs on it.
+            if len(args) != 3:
+                self.error("TypeError: %s() takes 3 arguments (%d given)"
+                           % (cls.name, len(args)), node)
+            name, bases, namespace = args
+            new = cls.lookup("__new__")
+            if new is not None:
+                result = self.call_value(self._bind_for_class(new, cls),
+                                         args, kwargs, node)
+            else:
+                result = self._make_class_raw(name, list(bases),
+                                              dict(namespace), cls,
+                                              kwargs, node)
+            if isinstance(result, PyClass):
+                init = cls.lookup("__init__")
+                if init is not None:
+                    self.call_value(self._bind_for_class(init, result),
+                                    args, kwargs, node)
+            return result
+        abstract = cls.lookup("__abstractmethods__")
+        if abstract:
+            names = sorted(abstract)
+            if len(names) == 1:
+                detail = "abstract method %r" % names[0]
+            else:
+                detail = "abstract methods %s" % ", ".join(
+                    repr(item) for item in names)
+            self.error("TypeError: Can't instantiate abstract class %s "
+                       "without an implementation for %s"
+                       % (cls.name, detail), node)
+        new = cls.lookup("__new__")
+        if new is not None:
+            instance = self.call_value(self._bind_for_class(new, cls),
+                                       args, kwargs, node)
+            if not (isinstance(instance, PyInstance) and
+                    instance.cls.is_subclass_of(cls)):
+                return instance
+        else:
+            instance = PyInstance(cls)
         # Exception subclasses keep their args like real exceptions.
         for base in cls.bases:
             if isinstance(base, type) and issubclass(base, BaseException):
-                instance.dict["args"] = tuple(args)
-                instance.dict["__cause__"] = None
-                instance.dict["__context__"] = None
-        init = cls.lookup("__init__")
+                instance.dict.setdefault("args", tuple(args))
+                instance.dict.setdefault("__cause__", None)
+                instance.dict.setdefault("__context__", None)
+        init = instance.cls.lookup("__init__")
         if init is not None:
             result = self.call_value(self.bind_maybe(init, instance), args,
                                      kwargs, node)
             if result is not None:
                 self.error("TypeError: __init__() should return None", node)
-        elif (args or kwargs) and "args" not in instance.dict:
+        elif new is None and (args or kwargs) and \
+                "args" not in instance.dict:
             self.error("TypeError: %s() takes no arguments" % cls.name, node)
         return instance
 
@@ -2947,6 +3566,20 @@ class Interpreter:
 
 
     # -- assignment -------------------------------------------------------------
+    def _nonlocal_env(self, env, name):
+        outer = env.parent
+        while outer is not None:
+            if outer.is_class or outer.is_comprehension:
+                outer = outer.parent
+                continue
+            if outer.local_names is not None and \
+                    name in outer.local_names:
+                return outer
+            if outer.local_names is None:
+                return None
+            outer = outer.parent
+        return None
+
     def assign(self, target, value, env):
         kind = target.kind
         if kind == "name":
@@ -2954,9 +3587,7 @@ class Interpreter:
             if name in env.global_names:
                 env.root().vars[name] = value
             elif name in env.nonlocal_names:
-                outer = env.parent
-                while outer is not None and name not in outer.vars:
-                    outer = outer.parent
+                outer = self._nonlocal_env(env, name)
                 if outer is None:
                     self.error("SyntaxError: no binding for nonlocal %r"
                                % name, target)
@@ -3007,22 +3638,104 @@ class Interpreter:
 
     def delete(self, target, env):
         if target.kind == "name":
-            found = env.find_env(target.id)
-            if found is None:
-                self.error("NameError: name %r is not defined" % target.id,
+            name = target.id
+            if name in env.global_names:
+                root = env.root()
+                if name not in root.vars:
+                    self.error("NameError: name %r is not defined" % name,
+                               target)
+                del root.vars[name]
+            elif name in env.nonlocal_names:
+                outer = self._nonlocal_env(env, name)
+                if outer is None or name not in outer.vars:
+                    self.error(
+                        "NameError: cannot access free variable %r where "
+                        "it is not associated with a value in enclosing "
+                        "scope" % name, target)
+                del outer.vars[name]
+            elif env.local_names is not None and name in env.local_names:
+                if name not in env.vars:
+                    self.error(
+                        "UnboundLocalError: cannot access local variable "
+                        "%r where it is not associated with a value"
+                        % name, target)
+                del env.vars[name]
+            elif name in env.vars:
+                del env.vars[name]
+            else:
+                self.error("NameError: name %r is not defined" % name,
                            target)
-            del found.vars[target.id]
         elif target.kind == "attr":
             obj = self.evaluate(target.value, env)
-            if isinstance(obj, PyInstance):
-                obj.dict.pop(target.attr, None)
-            else:
-                delattr(obj, target.attr)
+            self.del_attr(obj, target.attr, target)
+        elif target.kind in ("tuple", "list"):
+            for elt in target.elts:
+                self.delete(elt, env)
         elif target.kind == "subscript":
             obj = self.evaluate(target.value, env)
-            del obj[self.evaluate(target.slice, env)]
+            key = self.evaluate(target.slice, env)
+            if isinstance(obj, PyInstance):
+                method = obj.cls.lookup("__delitem__")
+                if method is None:
+                    self.error("TypeError: %r object does not support "
+                               "item deletion" % obj.cls.name, target)
+                self.call_value(self.bind_maybe(method, obj), [key], {},
+                                target)
+            else:
+                try:
+                    del obj[key]
+                except Exception as exc:
+                    raise _Raise(exc)
         else:
             self.error("SyntaxError: cannot delete", target)
+
+    def lookup_name(self, name, env, node):
+        # CPython scoping: locals are decided for the whole body, a
+        # class namespace is visible only to code directly in the
+        # class body (not to methods or nested classes), and
+        # comprehension targets live in their own scope.
+        if name in env.global_names:
+            root = env.root()
+            if name in root.vars:
+                return root.vars[name]
+            if name in self.builtins:
+                return self.builtins[name]
+            self.error("NameError: name %r is not defined" % name, node)
+        if name in env.nonlocal_names:
+            outer = self._nonlocal_env(env, name)
+            if outer is not None and name in outer.vars:
+                return outer.vars[name]
+            self.error(
+                "NameError: cannot access free variable %r where it is "
+                "not associated with a value in enclosing scope" % name,
+                node)
+        current = env
+        first = True
+        while current is not None:
+            if current.is_class and not first:
+                current = current.parent
+                continue
+            if name in current.vars:
+                return current.vars[name]
+            if current.local_names is not None and \
+                    name in current.local_names:
+                if first and current.is_class:
+                    self.error("NameError: name %r is not defined" % name,
+                               node)
+                if first and not current.is_comprehension:
+                    self.error(
+                        "UnboundLocalError: cannot access local variable "
+                        "%r where it is not associated with a value"
+                        % name, node)
+                self.error(
+                    "NameError: cannot access free variable %r where it "
+                    "is not associated with a value in enclosing scope"
+                    % name, node)
+            first = False
+            current = current.parent
+        if name in self.builtins:
+            return self.builtins[name]
+        self.error("NameError: name %r is not defined" % name, node)
 
     # -- evaluation ---------------------------------------------------------------
     def evaluate(self, node, env):
@@ -3030,12 +3743,7 @@ class Interpreter:
         if kind == "const":
             return node.value
         if kind == "name":
-            found = env.find_env(node.id)
-            if found is not None:
-                return found.vars[node.id]
-            if node.id in self.builtins:
-                return self.builtins[node.id]
-            self.error("NameError: name %r is not defined" % node.id, node)
+            return self.lookup_name(node.id, env, node)
         if kind == "namedexpr":
             value = self.evaluate(node.value, env)
             # A walrus in a comprehension binds in the containing scope,
@@ -3134,6 +3842,10 @@ class Interpreter:
             step = self.evaluate(node.step, env) if node.step else None
             return slice(lower, upper, step)
         if kind == "await":
+            if getattr(self._tls, "yield_fn", None) is None or \
+                    not getattr(self._tls, "in_async", False):
+                self.error("SyntaxError: 'await' outside async function",
+                           node)
             return self.await_value(self.evaluate(node.value, env), node)
         if kind == "lambda":
             return self.make_function(node, env, "<lambda>")
@@ -3393,65 +4105,107 @@ class Interpreter:
             raise _Raise(exc)
 
     # -- attributes / items ---------------------------------------------------------
+    def _object_special(self, name):
+        """object.__new__/__init__/__setattr__/... as plain callables."""
+        if name == "__new__":
+            def object_new(cls, *args, **kwargs):
+                if isinstance(cls, PyClass):
+                    return PyInstance(cls)
+                return object.__new__(cls)
+            return object_new
+        if name == "__init__":
+            return lambda self, *args, **kwargs: None
+        if name == "__init_subclass__":
+            return lambda *args, **kwargs: None
+        if name == "__setattr__":
+            return lambda obj, attr, value: self._set_attr_default(
+                obj, attr, value, None)
+        if name == "__getattribute__":
+            return lambda obj, attr: self._get_attr(obj, attr, None,
+                                                    use_hook=False)
+        if name == "__delattr__":
+            return lambda obj, attr: self.del_attr(obj, attr, None,
+                                                   use_hook=False)
+        if name == "__str__":
+            def object_str(obj):
+                if isinstance(obj, PyInstance):
+                    method = obj.cls.lookup("__repr__")
+                    if method is not None:
+                        return self.call_value(
+                            self.bind_maybe(method, obj), [], {}, None)
+                    return "<%s object>" % obj.cls.name
+                return str(obj)
+            return object_str
+        if name == "__repr__":
+            def object_repr(obj):
+                if isinstance(obj, PyInstance):
+                    return "<%s object>" % obj.cls.name
+                return repr(obj)
+            return object_repr
+        if name == "__eq__":
+            return lambda a, b: a is b
+        if name == "__ne__":
+            return lambda a, b: a is not b
+        if name == "__hash__":
+            return lambda obj: id(obj) // 16
+        return None
+
+    def _type_special(self, name):
+        """type.__new__/__init__/__call__/... as plain callables."""
+        if name == "__new__":
+            def type_new(mcls, class_name, bases, namespace, **kwargs):
+                return self._make_class_raw(class_name, list(bases),
+                                            dict(namespace), mcls,
+                                            kwargs, None)
+            return type_new
+        if name == "__init__":
+            return lambda *args, **kwargs: None
+        if name == "__prepare__":
+            return lambda *args, **kwargs: {}
+        return None
+
     def get_attr(self, obj, name, node):
+        return self._get_attr(obj, name, node, use_hook=True)
+
+    def _get_attr(self, obj, name, node, use_hook=True):
         if isinstance(obj, PyInstance):
-            class_value = obj.cls.lookup(name)
-            if isinstance(class_value, _Property):
-                if class_value.fget is None:
-                    self.error("AttributeError: unreadable attribute", node)
-                return self.call_value(class_value.fget, [obj], {}, node)
-            if name in obj.dict:
-                return obj.dict[name]
-            if class_value is not None:
-                return self.bind_maybe(class_value, obj)
-            getattr_method = obj.cls.lookup("__getattr__")
-            if getattr_method is not None:
+            if use_hook:
+                hook = obj.cls.find("__getattribute__")
+                if hook is not _MISSING:
+                    try:
+                        return self.call_value(
+                            self.bind_maybe(hook, obj), [name], {}, node)
+                    except _Raise as exc:
+                        if not self._is_attribute_error(exc):
+                            raise
+                        getattr_method = obj.cls.find("__getattr__")
+                        if getattr_method is _MISSING:
+                            raise
+                        return self.call_value(
+                            self.bind_maybe(getattr_method, obj), [name],
+                            {}, node)
+            try:
+                return self._get_attr_instance(obj, name, node)
+            except _Raise as exc:
+                if not use_hook or not self._is_attribute_error(exc):
+                    raise
+                getattr_method = obj.cls.find("__getattr__")
+                if getattr_method is _MISSING:
+                    raise
                 return self.call_value(
                     self.bind_maybe(getattr_method, obj), [name], {}, node)
-            self.error("AttributeError: %r object has no attribute %r"
-                       % (obj.cls.name, name), node)
         if isinstance(obj, PyClass):
-            if name == "__name__":
-                return obj.name
-            if name == "__bases__":
-                return tuple(obj.bases)
-            value = obj.lookup(name)
-            if value is None:
-                self.error("AttributeError: class %r has no attribute %r"
-                           % (obj.name, name), node)
-            if isinstance(value, _StaticMethod):
-                return value.func
-            if isinstance(value, _ClassMethod):
-                return _BoundClassMethod(self, value.func, obj)
-            return value
+            return self._get_attr_class(obj, name, node)
         if isinstance(obj, PySuper):
-            mro = obj.instance.cls.mro()
-            start = 0
-            for idx, cls in enumerate(mro):
-                if cls is obj.cls:
-                    start = idx + 1
-                    break
-            for cls in mro[start:]:
-                if name in cls.namespace:
-                    return self.bind_maybe(cls.namespace[name], obj.instance)
-            # Host base class (e.g. Exception.__init__ via super()).
-            for cls in mro:
-                for base in cls.bases:
-                    if isinstance(base, type) and hasattr(base, name):
-                        instance = obj.instance
-
-                        def host_method(*a, _name=name, **k):
-                            if _name == "__init__":
-                                instance.dict["args"] = tuple(a)
-                                return None
-                            return getattr(base, _name)(*a, **k)
-
-                        return host_method
-            self.error("AttributeError: super has no attribute %r" % name,
-                       node)
+            return self._get_attr_super(obj, name, node)
         if isinstance(obj, PyModule):
             if name in obj.env.vars:
                 return obj.env.vars[name]
+            if name == "__dict__":
+                return obj.env.vars
+            module_getattr = obj.env.vars.get("__getattr__")
+            if module_getattr is not None:
+                return self.call_value(module_getattr, [name], {}, node)
             self.error("AttributeError: module %r has no attribute %r"
                        % (obj.name, name), node)
         if isinstance(obj, _Property):
@@ -3459,24 +4213,278 @@ class Interpreter:
                 return obj.setter
             if name == "getter":
                 return obj.getter
+            if name == "deleter":
+                return obj.deleter
+            if name == "fget":
+                return obj.fget
+            if name == "fset":
+                return obj.fset
+            if name == "fdel":
+                return obj.fdel
+        if isinstance(obj, PyFunction):
+            if name in ("__name__", "__qualname__"):
+                return obj.name
+            if name == "__defaults__":
+                positional = obj.params["posonly"] + obj.params["args"]
+                defaults = [obj.defaults[param] for param in positional
+                            if param in obj.defaults]
+                return tuple(defaults) if defaults else None
+        if obj is self.builtins.get("type"):
+            special = self._type_special(name)
+            if special is not None:
+                return special
+            if name == "__name__":
+                return "type"
         try:
             return getattr(obj, name)
         except AttributeError:
             self.error("AttributeError: %r object has no attribute %r"
                        % (type(obj).__name__, name), node)
+        except Exception as exc:
+            raise _Raise(exc)
+
+    def _get_attr_instance(self, obj, name, node):
+        class_value = obj.cls.find(name)
+        if isinstance(class_value, _Property):
+            if class_value.fget is None:
+                self.error("AttributeError: unreadable attribute", node)
+            return self.call_value(class_value.fget, [obj], {}, node)
+        if class_value is not _MISSING and \
+                self._is_data_descriptor(class_value):
+            get = self._descriptor_method(class_value, "__get__")
+            if get is not None:
+                return self.call_value(get, [obj, obj.cls], {}, node)
+        if name == "__dict__" and class_value is _MISSING:
+            if obj.cls.has_dict:
+                return obj.dict
+            self.error("AttributeError: %r object has no attribute "
+                       "'__dict__'" % obj.cls.name, node)
+        if name == "__class__" and class_value is _MISSING:
+            return obj.cls
+        if name in obj.dict:
+            return obj.dict[name]
+        if class_value is not _MISSING:
+            get = self._descriptor_method(class_value, "__get__")
+            if get is not None:
+                return self.call_value(get, [obj, obj.cls], {}, node)
+            return self.bind_maybe(class_value, obj)
+        special = self._object_special(name)
+        if special is not None:
+            return lambda *a, **k: special(obj, *a, **k)
+        self.error("AttributeError: %r object has no attribute %r"
+                   % (obj.cls.name, name), node)
+
+    def _get_attr_class(self, obj, name, node):
+        if name == "__name__":
+            return obj.name
+        if name == "__qualname__":
+            return obj.namespace.get("__qualname__", obj.name)
+        if name == "__bases__":
+            return tuple(obj.bases)
+        if name == "__base__":
+            return obj.bases[0] if obj.bases else None
+        if name == "__mro__":
+            result = list(obj.mro())
+            for cls in obj.mro():
+                for base in cls.bases:
+                    if isinstance(base, type):
+                        for klass in base.__mro__:
+                            if klass not in result:
+                                result.append(klass)
+            return tuple(result)
+        if name == "__dict__":
+            return types.MappingProxyType(obj.namespace)
+        if name == "__class__":
+            return obj.metaclass if obj.metaclass is not None else type
+        meta_value = _MISSING
+        if obj.metaclass is not None:
+            meta_value = obj.metaclass.find(name)
+            if meta_value is not _MISSING and \
+                    self._is_data_descriptor(meta_value):
+                get = self._descriptor_method(meta_value, "__get__")
+                if get is not None:
+                    return self.call_value(get, [obj, obj.metaclass],
+                                           {}, node)
+                if isinstance(meta_value, _Property):
+                    if meta_value.fget is None:
+                        self.error("AttributeError: unreadable attribute",
+                                   node)
+                    return self.call_value(meta_value.fget, [obj], {},
+                                           node)
+        value = obj.find(name)
+        if value is not _MISSING:
+            if isinstance(value, _StaticMethod):
+                return value.func
+            if isinstance(value, _ClassMethod):
+                return _BoundClassMethod(self, value.func, obj)
+            if isinstance(value, _Property):
+                return value
+            get = self._descriptor_method(value, "__get__")
+            if get is not None:
+                return self.call_value(get, [None, obj], {}, node)
+            return value
+        if meta_value is not _MISSING:
+            if isinstance(meta_value, _Property):
+                if meta_value.fget is None:
+                    self.error("AttributeError: unreadable attribute",
+                               node)
+                return self.call_value(meta_value.fget, [obj], {}, node)
+            get = self._descriptor_method(meta_value, "__get__")
+            if get is not None:
+                return self.call_value(get, [obj, obj.metaclass], {},
+                                       node)
+            return self._bind_for_class(meta_value, obj)
+        if obj.metaclass is not None:
+            meta_getattr = obj.metaclass.find("__getattr__")
+            if meta_getattr is not _MISSING:
+                return self.call_value(
+                    self._bind_for_class(meta_getattr, obj), [name], {},
+                    node)
+        special = self._object_special(name)
+        if special is not None and obj is OBJECT_CLASS:
+            return special
+        if name == "__new__":
+            return self._object_special("__new__")
+        self.error("AttributeError: type object %r has no attribute %r"
+                   % (obj.name, name), node)
+
+    def _get_attr_super(self, obj, name, node):
+        instance = obj.instance
+        if not isinstance(instance, (PyInstance, PyClass)):
+            # super() inside a host-metaclass class (ABC, Enum, ...):
+            # walk the real MRO of the host instance.
+            mro = type(instance).__mro__
+            start = 0
+            for idx, klass in enumerate(mro):
+                if klass is obj.cls:
+                    start = idx + 1
+                    break
+            for klass in mro[start:]:
+                if name in klass.__dict__:
+                    value = klass.__dict__[name]
+                    if isinstance(value, PyFunction):
+                        return value.bind(instance)
+                    get = getattr(value, "__get__", None)
+                    if get is not None:
+                        return get(instance, type(instance))
+                    return value
+            special = self._object_special(name)
+            if special is not None:
+                return lambda *a, **k: special(instance, *a, **k)
+            self.error("AttributeError: 'super' object has no attribute "
+                       "%r" % name, node)
+        if isinstance(instance, PyInstance):
+            mro = instance.cls.mro()
+        elif isinstance(instance, PyClass) and \
+                instance.metaclass is not None and \
+                obj.cls in instance.metaclass.mro():
+            mro = instance.metaclass.mro()
+        elif isinstance(instance, PyClass):
+            mro = instance.mro()
+        else:
+            mro = []
+        start = 0
+        for idx, cls in enumerate(mro):
+            if cls is obj.cls:
+                start = idx + 1
+                break
+        for cls in mro[start:]:
+            if name in cls.namespace:
+                value = cls.namespace[name]
+                if isinstance(instance, PyInstance):
+                    if isinstance(value, _Property):
+                        if value.fget is None:
+                            self.error("AttributeError: unreadable "
+                                       "attribute", node)
+                        return self.call_value(value.fget, [instance],
+                                               {}, node)
+                    get = self._descriptor_method(value, "__get__")
+                    if get is not None:
+                        return self.call_value(get, [instance,
+                                                     instance.cls],
+                                               {}, node)
+                    return self.bind_maybe(value, instance)
+                return self._bind_for_class(value, instance)
+            if name in cls.own_slots:
+                descriptor = member_descriptor(name, cls.name)
+                if isinstance(instance, PyInstance):
+                    return descriptor.__get__(instance, instance.cls)
+                return descriptor
+        # type.__new__/__init__/__call__ via a metaclass super().
+        for cls in mro:
+            for base in cls.bases:
+                if base is self.builtins.get("type"):
+                    if name == "__call__":
+                        target = instance
+                        return lambda *a, **k: self._instantiate_raw(
+                            target, list(a), k, node)
+                    special = self._type_special(name)
+                    if special is not None:
+                        return special
+                    if name == "__setattr__":
+                        def type_setattr(cls_obj, attr, value):
+                            cls_obj.namespace[attr] = value
+                        return type_setattr
+        # Host base class (e.g. Exception.__init__ via super()).
+        for cls in mro:
+            for base in cls.bases:
+                if isinstance(base, type) and hasattr(base, name):
+                    if name == "__new__":
+                        return lambda cls_arg, *a, **k: PyInstance(cls_arg)
+                    host_value = getattr(base, name)
+
+                    def host_method(*a, _name=name, _value=host_value,
+                                    _instance=instance, **k):
+                        if _name == "__init__" and \
+                                isinstance(_instance, PyInstance):
+                            _instance.dict["args"] = tuple(a)
+                            return None
+                        return _value(*a, **k)
+
+                    return host_method
+        special = self._object_special(name)
+        if special is not None:
+            if isinstance(instance, PyInstance):
+                return lambda *a, **k: special(instance, *a, **k)
+            return special
+        self.error("AttributeError: 'super' object has no attribute %r"
+                   % name, node)
 
     def set_attr(self, obj, name, value, node):
         if isinstance(obj, PyInstance):
-            class_value = obj.cls.lookup(name)
-            if isinstance(class_value, _Property):
-                if class_value.fset is None:
-                    self.error("AttributeError: can't set attribute", node)
-                self.call_value(class_value.fset, [obj, value], {}, node)
+            hook = obj.cls.find("__setattr__")
+            if hook is not _MISSING:
+                self.call_value(self.bind_maybe(hook, obj), [name, value],
+                                {}, node)
                 return
-            obj.dict[name] = value
+            self._set_attr_default(obj, name, value, node)
             return
         if isinstance(obj, PyClass):
+            if obj.metaclass is not None:
+                hook = obj.metaclass.find("__setattr__")
+                if hook is not _MISSING:
+                    self.call_value(self._bind_for_class(hook, obj),
+                                    [name, value], {}, node)
+                    return
+                meta_value = obj.metaclass.find(name)
+                if meta_value is not _MISSING and \
+                        self._is_data_descriptor(meta_value):
+                    if isinstance(meta_value, _Property):
+                        if meta_value.fset is None:
+                            self.error("AttributeError: can't set "
+                                       "attribute", node)
+                        self.call_value(meta_value.fset, [obj, value],
+                                        {}, node)
+                        return
+                    set_method = self._descriptor_method(meta_value,
+                                                         "__set__")
+                    if set_method is not None:
+                        self.call_value(set_method, [obj, value], {},
+                                        node)
+                        return
             obj.namespace[name] = value
+            if name == "__name__" and isinstance(value, str):
+                obj.name = value
             if isinstance(value, PyFunction):
                 value.owner_class = obj
             return
@@ -3485,6 +4493,83 @@ class Interpreter:
             return
         try:
             setattr(obj, name, value)
+        except Exception as exc:
+            raise _Raise(exc)
+
+    def _set_attr_default(self, obj, name, value, node):
+        class_value = obj.cls.find(name)
+        if isinstance(class_value, _Property):
+            if class_value.fset is None:
+                self.error("AttributeError: can't set attribute", node)
+            self.call_value(class_value.fset, [obj, value], {}, node)
+            return
+        if class_value is not _MISSING and \
+                self._is_data_descriptor(class_value):
+            set_method = self._descriptor_method(class_value, "__set__")
+            if set_method is None:
+                self.error("AttributeError: __set__", node)
+            self.call_value(set_method, [obj, value], {}, node)
+            return
+        if name == "__dict__":
+            if obj.cls.has_dict and isinstance(value, dict):
+                obj.dict = value
+                return
+            self.error("AttributeError: %r object has no attribute "
+                       "'__dict__'" % obj.cls.name, node)
+        if not obj.cls.has_dict and name not in obj.cls.all_slots():
+            self.error("AttributeError: %r object has no attribute %r"
+                       % (obj.cls.name, name), node)
+        obj.dict[name] = value
+
+    def del_attr(self, obj, name, node, use_hook=True):
+        if isinstance(obj, PyInstance):
+            if use_hook:
+                hook = obj.cls.find("__delattr__")
+                if hook is not _MISSING:
+                    self.call_value(self.bind_maybe(hook, obj), [name],
+                                    {}, node)
+                    return
+            class_value = obj.cls.find(name)
+            if isinstance(class_value, _Property):
+                if class_value.fdel is None:
+                    self.error("AttributeError: can't delete attribute",
+                               node)
+                self.call_value(class_value.fdel, [obj], {}, node)
+                return
+            if class_value is not _MISSING and \
+                    self._is_data_descriptor(class_value):
+                delete_method = self._descriptor_method(class_value,
+                                                        "__delete__")
+                if delete_method is None:
+                    self.error("AttributeError: __delete__", node)
+                self.call_value(delete_method, [obj], {}, node)
+                return
+            if name in obj.dict and \
+                    (obj.cls.has_dict or name in obj.cls.all_slots()):
+                del obj.dict[name]
+                return
+            self.error("AttributeError: %r object has no attribute %r"
+                       % (obj.cls.name, name), node)
+        if isinstance(obj, PyClass):
+            if obj.metaclass is not None:
+                hook = obj.metaclass.find("__delattr__")
+                if hook is not _MISSING:
+                    self.call_value(self._bind_for_class(hook, obj),
+                                    [name], {}, node)
+                    return
+            if name in obj.namespace:
+                del obj.namespace[name]
+                return
+            self.error("AttributeError: type object %r has no attribute "
+                       "%r" % (obj.name, name), node)
+        if isinstance(obj, PyModule):
+            if name in obj.env.vars:
+                del obj.env.vars[name]
+                return
+            self.error("AttributeError: module %r has no attribute %r"
+                       % (obj.name, name), node)
+        try:
+            delattr(obj, name)
         except Exception as exc:
             raise _Raise(exc)
 
@@ -3733,40 +4818,74 @@ def make_builtins(interp):
     def _repr(value):
         return interp.to_repr(value)
 
-    def _type(value):
+    def _type(value, bases=None, namespace=None, **kwargs):
+        if bases is not None or namespace is not None:
+            # type(name, bases, namespace) builds a class.
+            return interp.make_class(value, list(bases or []),
+                                     dict(namespace or {}), None,
+                                     kwargs, None)
         if isinstance(value, PyInstance):
             return value.cls
+        if isinstance(value, PyClass):
+            return value.metaclass if value.metaclass is not None \
+                else type
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None:
             return pyro_class
         return type(value)
 
     def _isinstance(value, cls):
-        cls = _resolve_type(cls)
         if isinstance(cls, tuple):
             return any(_isinstance(value, c) for c in cls)
+        if cls is _type:
+            return isinstance(value, (PyClass, type))
+        if cls is OBJECT_CLASS:
+            return True
+        cls = _resolve_type(cls)
+        if isinstance(value, PyClass) and isinstance(cls, PyClass):
+            metaclass = value.metaclass
+            return metaclass is not None and \
+                metaclass.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, PyClass):
             return value.cls.is_subclass_of(cls)
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None and isinstance(cls, PyClass):
             return pyro_class.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, type):
+            if cls is object:
+                return True
             for klass in value.cls.mro():
                 for base in klass.bases:
                     if isinstance(base, type) and issubclass(base, cls):
                         return True
             return False
+        if isinstance(value, PyClass) and isinstance(cls, type):
+            return cls is object or cls is type
         if isinstance(cls, type):
             return isinstance(value, cls)
         return False
 
     def _issubclass(cls, base):
-        cls = _resolve_type(cls)
-        base = _resolve_type(base)
         if isinstance(base, tuple):
             return any(_issubclass(cls, b) for b in base)
+        if base is _type:
+            if isinstance(cls, PyClass):
+                return cls.is_metaclass
+            return isinstance(cls, type) and issubclass(cls, type)
+        if base is OBJECT_CLASS:
+            return True
+        cls = _resolve_type(cls)
+        base = _resolve_type(base)
         if isinstance(cls, PyClass) and isinstance(base, PyClass):
             return cls.is_subclass_of(base)
+        if isinstance(cls, PyClass) and isinstance(base, type):
+            if base is object:
+                return True
+            for klass in cls.mro():
+                for item in klass.bases:
+                    if isinstance(item, type) and issubclass(item, base):
+                        return True
+            return False
         if isinstance(cls, type) and isinstance(base, type):
             return issubclass(cls, base)
         return False
@@ -3806,17 +4925,58 @@ def make_builtins(interp):
     def _getattr(obj, name, *default):
         try:
             return interp.get_attr(obj, name, None)
-        except PyroborosError:
-            if default:
-                return default[0]
-            raise _Raise(AttributeError(name))
+        except _Raise as exc:
+            if interp._is_attribute_error(exc):
+                if default:
+                    return default[0]
+                raise _Raise(AttributeError(
+                    "%r object has no attribute %r"
+                    % (type(obj).__name__, name)))
+            raise
 
     def _hasattr(obj, name):
         try:
             interp.get_attr(obj, name, None)
             return True
-        except PyroborosError:
-            return False
+        except _Raise as exc:
+            if interp._is_attribute_error(exc):
+                return False
+            raise
+
+    def _vars(obj=None):
+        if obj is None:
+            raise TypeError("vars() without arguments is not supported")
+        if isinstance(obj, PyInstance):
+            if not obj.cls.has_dict:
+                raise TypeError("vars() argument must have __dict__")
+            return obj.dict
+        if isinstance(obj, PyClass):
+            return types.MappingProxyType(obj.namespace)
+        if isinstance(obj, PyModule):
+            return obj.env.vars
+        return vars(obj)
+
+    def _dir(obj=None):
+        if obj is None:
+            raise TypeError("dir() without arguments is not supported")
+        if isinstance(obj, PyInstance):
+            names = set(obj.dict.keys())
+            for cls in obj.cls.mro():
+                names.update(cls.namespace.keys())
+                names.update(cls.own_slots)
+            return sorted(names)
+        if isinstance(obj, PyClass):
+            names = set()
+            for cls in obj.mro():
+                names.update(cls.namespace.keys())
+                names.update(cls.own_slots)
+            if obj.metaclass is not None:
+                for cls in obj.metaclass.mro():
+                    names.update(cls.namespace.keys())
+            return sorted(names)
+        if isinstance(obj, PyModule):
+            return sorted(obj.env.vars.keys())
+        return dir(obj)
 
     def _callable(value):
         if isinstance(value, (PyFunction, PyClass)):
@@ -3956,6 +5116,12 @@ def make_builtins(interp):
         _set: type(set()), _int: type(1), _float: type(1.0),
         _str: type(""), _bool: type(True),
     })
+    for _wrapper, _wrapper_name in (
+            (_list, "list"), (_tuple, "tuple"), (_dict, "dict"),
+            (_set, "set"), (_int, "int"), (_float, "float"),
+            (_str, "str"), (_bool, "bool"), (_type, "type")):
+        _wrapper.__name__ = _wrapper_name
+        _wrapper.__qualname__ = _wrapper_name
 
     builtins = {
         "print": _print, "len": _len, "str": _str, "repr": _repr,
@@ -3979,22 +5145,18 @@ def make_builtins(interp):
         "open": open, "chr": chr, "ord": ord, "hex": hex, "bin": bin,
         "oct": oct, "round": round, "divmod": divmod, "pow": pow,
         "id": id, "hash": hash, "format": format, "ascii": ascii,
-        "vars": lambda obj=None: obj.dict if isinstance(obj, PyInstance)
-            else vars(obj),
-        "dir": lambda obj=None: sorted(obj.dict.keys())
-            if isinstance(obj, PyInstance) else dir(obj),
+        "vars": _vars, "dir": _dir,
         "setattr": lambda obj, name, value:
             interp.set_attr(obj, name, value, None),
-        "delattr": lambda obj, name: interp.delete(
-            Node("attr", 0, value=Node("const", 0, value=obj), attr=name),
-            Env()),
+        "delattr": lambda obj, name: interp.del_attr(obj, name, None),
         "NotImplemented": NotImplemented, "Ellipsis": Ellipsis,
     }
     for exc_name in (
             "BaseException", "Exception", "ArithmeticError", "AssertionError",
             "AttributeError", "EOFError", "ImportError", "IndexError",
             "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError",
-            "NameError", "NotImplementedError", "OSError", "OverflowError",
+            "NameError", "UnboundLocalError", "NotImplementedError",
+            "OSError", "OverflowError",
             "RecursionError", "RuntimeError", "StopIteration", "SyntaxError",
             "SystemExit", "TypeError", "ValueError", "ZeroDivisionError",
             "FileNotFoundError", "PermissionError", "TimeoutError",
