@@ -48,7 +48,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.7.0
+## What works in v0.8.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -69,6 +69,15 @@ python3 pyroboros.py examples/demo.py
   `__getattribute__`/`__setattr__`/`__delattr__`/`__getattr__`;
   host metaclasses work too, so `abc.ABC` and `enum.Enum` behave
   like CPython
+- `dataclasses`, implemented in Pyroboros itself (the host module
+  cannot process interpreted classes): `@dataclass` with
+  `init`/`repr`/`eq`/`order`/`unsafe_hash`/`frozen`/`match_args`/
+  `kw_only`/`slots`, `field()` with `default_factory`, `InitVar`,
+  `ClassVar`, `KW_ONLY`, `__post_init__`, inheritance, and
+  `fields()`/`is_dataclass()`/`asdict()`/`astuple()`/`replace()`/
+  `make_dataclass()`; host classes are delegated to the real
+  module. `__class_getitem__` works too, and `hash()` honours
+  interpreted `__hash__` (including `__hash__ = None`)
 - Generators: `yield`, `yield from`, `send()`, `close()`, lazy
   generator expressions
 - `async`/`await`: coroutines the real `asyncio` can drive
@@ -104,13 +113,13 @@ python3 pyroboros.py examples/demo.py
   covers a subset of plain functions; module-level code,
   comprehensions, generators, `async` bodies and anything with
   `try`/`with`/nested definitions still runs on the tree-walker.
-- Some CPython corner cases are still simplified (e.g. host
-  decorators that rewrite classes, like `dataclasses.dataclass`,
-  do not work on interpreted classes yet).
+- Some CPython corner cases are still simplified (e.g. other host
+  decorators that rewrite classes may not work on interpreted
+  classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-139 differential tests: every snippet must print exactly what CPython
+145 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

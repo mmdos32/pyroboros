@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 
 class PyroborosError(Exception):
@@ -3135,6 +3135,126 @@ class _Property:
         self.fdel(obj)
 
 
+class _GeneratedMethod:
+    """A method the interpreter itself generated (dataclasses).
+
+    Plain host functions in a class namespace do not bind, so
+    generated methods wrap their function the way PyFunction does:
+    bind_maybe() binds them to an instance, calling the unbound
+    form passes the instance explicitly, like CPython."""
+
+    def __init__(self, func, name):
+        self.func = func
+        self.name = name
+        self.__name__ = name
+        self.__qualname__ = name
+
+    def bind(self, instance):
+        func = self.func
+        return lambda *args, **kwargs: func(instance, *args, **kwargs)
+
+    def __call__(self, *args, **kwargs):
+        return self.func(*args, **kwargs)
+
+    def __repr__(self):
+        return "<function %s>" % self.name
+
+
+# -- dataclasses shim -------------------------------------------------------
+# The host dataclasses module cannot process an interpreted class
+# (inspect.get_annotations rejects anything that is not a real
+# type), so `import dataclasses` returns a module implemented here,
+# in Pyroboros itself, against the interpreted object model.  Host
+# classes are still delegated to the real dataclasses module.
+
+class _MISSING_TYPE:
+    def __repr__(self):
+        return "dataclasses.MISSING"
+
+
+_MISSING = _MISSING_TYPE()
+
+
+class _KW_ONLY_TYPE:
+    def __repr__(self):
+        return "dataclasses.KW_ONLY"
+
+
+_KW_ONLY = _KW_ONLY_TYPE()
+
+
+class FrozenInstanceError(AttributeError):
+    pass
+
+
+class InitVar:
+    def __init__(self, type):
+        self.type = type
+
+    @classmethod
+    def __class_getitem__(cls, type):
+        return cls(type)
+
+    def __repr__(self):
+        if isinstance(self.type, PyClass):
+            shown = "<class '%s'>" % self.type.name
+        else:
+            shown = repr(self.type)
+        return "dataclasses.InitVar(%s)" % shown
+
+
+class Field:
+    __slots__ = ("name", "type", "default", "default_factory", "init",
+                 "repr", "hash", "compare", "metadata", "kw_only",
+                 "_field_type")
+
+    def __init__(self, default=_MISSING, default_factory=_MISSING,
+                 init=True, repr=True, hash=None, compare=True,
+                 metadata=None, kw_only=None):
+        self.name = None
+        self.type = None
+        self.default = default
+        self.default_factory = default_factory
+        self.init = init
+        self.repr = repr
+        self.hash = hash
+        self.compare = compare
+        self.metadata = types.MappingProxyType(
+            dict(metadata) if metadata else {})
+        self.kw_only = kw_only
+        self._field_type = "_FIELD"
+
+    def __repr__(self):
+        if isinstance(self.type, PyClass):
+            shown = "<class '%s'>" % self.type.name
+        else:
+            shown = repr(self.type)
+        return ("Field(name=%r,type=%s,default=%r,default_factory=%r,"
+                "init=%r,repr=%r,hash=%r,compare=%r,metadata=%r,"
+                "kw_only=%r,_field_type=%s)"
+                % (self.name, shown, self.default, self.default_factory,
+                   self.init, self.repr, self.hash, self.compare,
+                   self.metadata, self.kw_only, self._field_type))
+
+
+class _DataclassParams:
+    __slots__ = ("init", "repr", "eq", "order", "unsafe_hash", "frozen")
+
+    def __init__(self, init, repr, eq, order, unsafe_hash, frozen):
+        self.init = init
+        self.repr = repr
+        self.eq = eq
+        self.order = order
+        self.unsafe_hash = unsafe_hash
+        self.frozen = frozen
+
+    def __repr__(self):
+        return ("_DataclassParams(init=%r,repr=%r,eq=%r,order=%r,"
+                "unsafe_hash=%r,frozen=%r)"
+                % (self.init, self.repr, self.eq, self.order,
+                   self.unsafe_hash, self.frozen))
+
+
 OBJECT_CLASS = PyClass("object", [], {})
 OBJECT_CLASS.has_dict = False
 
@@ -3246,7 +3366,8 @@ class Interpreter:
                 return None
             return self.bind_maybe(method, value)
         if isinstance(value, (PyFunction, PyClass, _Property,
-                              _StaticMethod, _ClassMethod, type)):
+                              _StaticMethod, _ClassMethod, type,
+                              _GeneratedMethod)):
             return None
         for klass in type(value).__mro__:
             if name in klass.__dict__:
@@ -4533,6 +4654,8 @@ class Interpreter:
     def bind_maybe(self, value, instance):
         if isinstance(value, PyFunction):
             return value.bind(instance)
+        if isinstance(value, _GeneratedMethod):
+            return value.bind(instance)
         if isinstance(value, _StaticMethod):
             return value.func
         if isinstance(value, _ClassMethod):
@@ -4955,6 +5078,21 @@ class Interpreter:
             return True
         return bool(value)
 
+    def hash_value(self, value):
+        if isinstance(value, PyInstance):
+            method = value.cls.find("__hash__")
+            if method is None:
+                raise _Raise(TypeError(
+                    "unhashable type: %r" % value.cls.name))
+            if method is not _MISSING:
+                return self.call_value(
+                    self.bind_maybe(method, value), [], {}, None)
+            return id(value) // 16
+        try:
+            return hash(value)
+        except Exception as exc:
+            raise _Raise(exc)
+
     def unary(self, op, value, node):
         if isinstance(value, PyInstance):
             dunder = {"-": "__neg__", "+": "__pos__", "~": "__invert__"}[op]
@@ -5064,6 +5202,16 @@ class Interpreter:
                                          [right], {}, node)
                 if result is not NotImplemented:
                     return self.truthy(result)
+            elif op in ("==", "!="):
+                # object.__ne__ delegates to __eq__ (and vice versa),
+                # so a class defining only one still compares right.
+                other = left.cls.lookup(
+                    "__ne__" if op == "==" else "__eq__")
+                if other is not None:
+                    result = self.call_value(
+                        self.bind_maybe(other, left), [right], {}, node)
+                    if result is not NotImplemented:
+                        return not self.truthy(result)
         try:
             if op == "==":
                 return left == right
@@ -5554,6 +5702,17 @@ class Interpreter:
             raise _Raise(exc)
 
     def get_item(self, obj, key, node):
+        if isinstance(obj, PyClass):
+            # C[int] goes through __class_getitem__, which CPython
+            # treats as an implicit classmethod.
+            method = obj.find("__class_getitem__")
+            if method is _MISSING:
+                self.error("TypeError: type %r is not subscriptable"
+                           % obj.name, node)
+            if isinstance(method, _StaticMethod):
+                return self.call_value(method.func, [key], {}, node)
+            return self.call_value(self._bind_for_class(method, obj),
+                                   [key], {}, node)
         if isinstance(obj, PyInstance):
             method = obj.cls.lookup("__getitem__")
             if method is not None:
@@ -5659,6 +5818,558 @@ class Interpreter:
             return "{" + ", ".join(self.to_repr(v) for v in value) + "}"
         return repr(value)
 
+    # -- dataclasses ------------------------------------------------------------
+    # Implemented against the interpreted object model because the
+    # host dataclasses module rejects interpreted classes.  The
+    # module factory below is what `import dataclasses` returns.
+
+    def _dc_is_classvar(self, annotation):
+        if isinstance(annotation, str):
+            return annotation.startswith("ClassVar") or \
+                annotation.startswith("typing.ClassVar")
+        shown = repr(annotation)
+        return shown == "typing.ClassVar" or \
+            shown.startswith("typing.ClassVar[")
+
+    def _dc_is_initvar(self, annotation):
+        if isinstance(annotation, InitVar) or annotation is InitVar:
+            return True
+        if isinstance(annotation, str):
+            return annotation in ("InitVar", "dataclasses.InitVar") or \
+                annotation.startswith("InitVar[") or \
+                annotation.startswith("dataclasses.InitVar[")
+        return False
+
+    def _dc_callable(self, value):
+        if isinstance(value, (PyFunction, PyClass, _GeneratedMethod)):
+            return True
+        if isinstance(value, PyInstance):
+            return value.cls.lookup("__call__") is not None
+        return callable(value)
+
+    def _dc_collect_fields(self, cls, kw_only):
+        fields = {}
+        for base in reversed(cls.mro()[1:]):
+            stored = base.namespace.get("__dataclass_fields__")
+            if stored:
+                for name, field in stored.items():
+                    fields[name] = field
+        annotations = cls.namespace.get("__annotations__", {})
+        seen_kw_only = kw_only
+        for name, annotation in annotations.items():
+            if annotation is _KW_ONLY:
+                seen_kw_only = True
+                continue
+            if self._dc_is_classvar(annotation):
+                fields.pop(name, None)
+                continue
+            # getattr semantics: an inherited default still counts
+            # when a subclass re-annotates the field.
+            default = cls.find(name)
+            if default is _MISSING:
+                default = _MISSING
+            if isinstance(default, Field):
+                field = Field(
+                    default=default.default,
+                    default_factory=default.default_factory,
+                    init=default.init, repr=default.repr,
+                    hash=default.hash, compare=default.compare,
+                    metadata=dict(default.metadata),
+                    kw_only=default.kw_only)
+            else:
+                if isinstance(default, (list, dict, set)):
+                    raise _Raise(ValueError(
+                        "mutable default %r for field %s is not "
+                        "allowed: use default_factory"
+                        % (type(default), name)))
+                field = Field(default=default)
+            field.name = name
+            field.type = _resolve_type(annotation)
+            field._field_type = "_FIELD_INITVAR" \
+                if self._dc_is_initvar(annotation) else "_FIELD"
+            if field.kw_only is None:
+                field.kw_only = seen_kw_only
+            if field.default_factory is not _MISSING and \
+                    not self._dc_callable(field.default_factory):
+                raise _Raise(TypeError(
+                    "field %s: default_factory must be a "
+                    "zero-argument callable" % name))
+            fields[name] = field
+        return list(fields.values())
+
+    def _dc_compare_values(self, op, left, right):
+        for a, b in zip(left, right):
+            if not self.compare("==", a, b, None):
+                if op == "==":
+                    return False
+                if op == "!=":
+                    return True
+                return self.compare(op, a, b, None)
+        return op in ("==", "<=", ">=")
+
+    def _dc_missing_message(self, cls, kind, names):
+        quoted = ["%r" % name for name in names]
+        if len(quoted) == 1:
+            listing = quoted[0]
+        elif len(quoted) == 2:
+            listing = quoted[0] + " and " + quoted[1]
+        else:
+            listing = ", ".join(quoted[:-1]) + ", and " + quoted[-1]
+        return ("%s.__init__() missing %d required %s argument%s: %s"
+                % (cls.name, len(names), kind,
+                   "" if len(names) == 1 else "s", listing))
+
+    def _dc_process(self, cls, init, repr_, eq, order, unsafe_hash,
+                    frozen, match_args, kw_only, slots):
+        interp = self
+        if order and not eq:
+            raise _Raise(ValueError("eq must be true if order is true"))
+        for base in cls.mro()[1:]:
+            params = base.namespace.get("__dataclass_params__")
+            if params is not None:
+                if params.frozen != frozen:
+                    raise _Raise(TypeError(
+                        "cannot inherit %s dataclass from a %s one"
+                        % ("frozen" if frozen else "non-frozen",
+                           "frozen" if params.frozen else "non-frozen")))
+                break
+        if slots and "__slots__" in cls.namespace:
+            raise _Raise(TypeError(
+                "%s already specifies __slots__" % cls.name))
+        if frozen:
+            for name in ("__setattr__", "__delattr__"):
+                if name in cls.namespace:
+                    raise _Raise(TypeError(
+                        "Cannot overwrite attribute %s in class %s"
+                        % (name, cls.name)))
+        if order:
+            for name in ("__lt__", "__le__", "__gt__", "__ge__"):
+                if name in cls.namespace:
+                    raise _Raise(TypeError(
+                        "Cannot overwrite attribute %s in class %s. "
+                        "Consider using functools.total_ordering"
+                        % (name, cls.name)))
+        fields = self._dc_collect_fields(cls, kw_only)
+        seen_default = False
+        for field in fields:
+            if not field.init or field.kw_only:
+                continue
+            if field.default is _MISSING and \
+                    field.default_factory is _MISSING:
+                if seen_default:
+                    raise _Raise(TypeError(
+                        "non-default argument %r follows default "
+                        "argument" % field.name))
+            else:
+                seen_default = True
+        real_fields = [f for f in fields
+                       if f._field_type == "_FIELD"]
+        init_fields = [f for f in fields if f.init]
+        positional = [f for f in init_fields if not f.kw_only]
+        has_post_init = cls.find("__post_init__") is not _MISSING
+
+        if init and "__init__" not in cls.namespace:
+            def dc_init(self_obj, *args, **kwargs):
+                if len(args) > len(positional):
+                    required = len([f for f in positional
+                                    if f.default is _MISSING and
+                                    f.default_factory is _MISSING])
+                    if required < len(positional):
+                        takes = "from %d to %d" % (
+                            required + 1, len(positional) + 1)
+                    else:
+                        takes = "%d" % (len(positional) + 1)
+                    raise _Raise(TypeError(
+                        "%s.__init__() takes %s positional "
+                        "argument%s but %d were given"
+                        % (cls.name, takes,
+                           "" if len(positional) == 0 else "s",
+                           len(args) + 1)))
+                values = {}
+                for field, value in zip(positional, args):
+                    values[field.name] = value
+                for name in list(kwargs.keys()):
+                    if name in values:
+                        raise _Raise(TypeError(
+                            "%s.__init__() got multiple values for "
+                            "argument %r" % (cls.name, name)))
+                init_names = [f.name for f in init_fields]
+                for name in kwargs:
+                    if name not in init_names:
+                        raise _Raise(TypeError(
+                            "%s.__init__() got an unexpected keyword "
+                            "argument %r" % (cls.name, name)))
+                values.update(kwargs)
+                missing_pos = []
+                missing_kw = []
+                for field in init_fields:
+                    if field.name in values:
+                        continue
+                    if field.default_factory is not _MISSING:
+                        values[field.name] = interp.call_value(
+                            field.default_factory, [], {}, None)
+                    elif field.default is not _MISSING:
+                        values[field.name] = field.default
+                    elif field.kw_only:
+                        missing_kw.append(field.name)
+                    else:
+                        missing_pos.append(field.name)
+                if missing_pos:
+                    raise _Raise(TypeError(interp._dc_missing_message(
+                        cls, "positional", missing_pos)))
+                if missing_kw:
+                    raise _Raise(TypeError(interp._dc_missing_message(
+                        cls, "keyword-only", missing_kw)))
+                for field in fields:
+                    if field._field_type == "_FIELD_INITVAR":
+                        continue
+                    if field.init:
+                        value = values[field.name]
+                    elif field.default_factory is not _MISSING:
+                        value = interp.call_value(
+                            field.default_factory, [], {}, None)
+                    else:
+                        continue
+                    if frozen:
+                        interp._set_attr_default(
+                            self_obj, field.name, value, None)
+                    else:
+                        interp.set_attr(
+                            self_obj, field.name, value, None)
+                if has_post_init:
+                    initvars = [values[f.name] for f in fields
+                                if f._field_type == "_FIELD_INITVAR"
+                                and f.init]
+                    post_init = interp.get_attr(
+                        self_obj, "__post_init__", None)
+                    interp.call_value(post_init, initvars, {}, None)
+
+            cls.namespace["__init__"] = _GeneratedMethod(
+                dc_init, "__init__")
+
+        if repr_ and "__repr__" not in cls.namespace:
+            repr_names = [f.name for f in real_fields if f.repr]
+
+            def dc_repr(self_obj):
+                active = getattr(interp, "_dc_repr_active", None)
+                if active is None:
+                    active = set()
+                    interp._dc_repr_active = active
+                if id(self_obj) in active:
+                    return "..."
+                active.add(id(self_obj))
+                try:
+                    parts = ["%s=%s" % (
+                        name, interp.to_repr(interp.get_attr(
+                            self_obj, name, None)))
+                        for name in repr_names]
+                finally:
+                    active.discard(id(self_obj))
+                return "%s(%s)" % (self_obj.cls.name,
+                                   ", ".join(parts))
+
+            cls.namespace["__repr__"] = _GeneratedMethod(
+                dc_repr, "__repr__")
+
+        compare_names = [f.name for f in real_fields if f.compare]
+        if eq and "__eq__" not in cls.namespace:
+            def dc_eq(self_obj, other):
+                if not isinstance(other, PyInstance) or \
+                        other.cls is not self_obj.cls:
+                    return NotImplemented
+                return interp._dc_compare_values(
+                    "==",
+                    [interp.get_attr(self_obj, name, None)
+                     for name in compare_names],
+                    [interp.get_attr(other, name, None)
+                     for name in compare_names])
+
+            cls.namespace["__eq__"] = _GeneratedMethod(dc_eq, "__eq__")
+
+        if order:
+            for op, dunder in (("<", "__lt__"), ("<=", "__le__"),
+                               (">", "__gt__"), (">=", "__ge__")):
+                def make_order(op=op):
+                    def dc_order(self_obj, other):
+                        if not isinstance(other, PyInstance) or \
+                                other.cls is not self_obj.cls:
+                            return NotImplemented
+                        return interp._dc_compare_values(
+                            op,
+                            [interp.get_attr(self_obj, name, None)
+                             for name in compare_names],
+                            [interp.get_attr(other, name, None)
+                             for name in compare_names])
+                    return dc_order
+
+                cls.namespace[dunder] = _GeneratedMethod(
+                    make_order(), dunder)
+
+        if "__hash__" not in cls.namespace:
+            if unsafe_hash or (eq and frozen):
+                hash_names = [
+                    f.name for f in real_fields
+                    if f.hash or (f.hash is None and f.compare)]
+
+                def dc_hash(self_obj):
+                    return hash(tuple(
+                        interp.hash_value(interp.get_attr(
+                            self_obj, name, None))
+                        for name in hash_names))
+
+                cls.namespace["__hash__"] = _GeneratedMethod(
+                    dc_hash, "__hash__")
+            elif eq:
+                cls.namespace["__hash__"] = None
+
+        if frozen:
+            def dc_setattr(self_obj, name, value):
+                raise _Raise(FrozenInstanceError(
+                    "cannot assign to field %r" % name))
+
+            def dc_delattr(self_obj, name):
+                raise _Raise(FrozenInstanceError(
+                    "cannot delete field %r" % name))
+
+            cls.namespace["__setattr__"] = _GeneratedMethod(
+                dc_setattr, "__setattr__")
+            cls.namespace["__delattr__"] = _GeneratedMethod(
+                dc_delattr, "__delattr__")
+
+        for field in fields:
+            if slots or field._field_type == "_FIELD_INITVAR":
+                cls.namespace.pop(field.name, None)
+            elif field.default is not _MISSING:
+                cls.namespace[field.name] = field.default
+            else:
+                cls.namespace.pop(field.name, None)
+        if slots:
+            base_has_dict = False
+            for base in cls.mro()[1:]:
+                if base is not OBJECT_CLASS and base.has_dict:
+                    base_has_dict = True
+            for base in cls.bases:
+                resolved = _resolve_type(base)
+                if isinstance(resolved, type):
+                    for klass in resolved.__mro__:
+                        if "__dict__" in klass.__dict__:
+                            base_has_dict = True
+            cls.own_slots = [f.name for f in real_fields]
+            cls.has_dict = base_has_dict
+        cls.namespace["__dataclass_fields__"] = {
+            f.name: f for f in fields}
+        cls.namespace["__dataclass_params__"] = _DataclassParams(
+            init, repr_, eq, order, unsafe_hash, frozen)
+        if match_args:
+            cls.namespace["__match_args__"] = tuple(
+                f.name for f in init_fields if not f.kw_only)
+        return cls
+
+    def _dataclasses_module(self):
+        interp = self
+
+        def dataclass(_cls=None, *, init=True, repr=True, eq=True,
+                      order=False, unsafe_hash=False, frozen=False,
+                      match_args=True, kw_only=False, slots=False,
+                      weakref_slot=False):
+            def wrap(cls):
+                if isinstance(cls, type):
+                    # A real host class: the real module handles it.
+                    host = importlib.import_module("dataclasses")
+                    return host.dataclass(
+                        init=init, repr=repr, eq=eq, order=order,
+                        unsafe_hash=unsafe_hash, frozen=frozen,
+                        match_args=match_args, kw_only=kw_only,
+                        slots=slots, weakref_slot=weakref_slot)(cls)
+                if not isinstance(cls, PyClass):
+                    raise _Raise(TypeError(
+                        "dataclass() should be called on a class"))
+                if weakref_slot and not slots:
+                    raise _Raise(ValueError(
+                        "weakref_slot is True but slots is False"))
+                return interp._dc_process(
+                    cls, init, repr, eq, order, unsafe_hash, frozen,
+                    match_args, kw_only, slots)
+
+            if _cls is None:
+                return wrap
+            return wrap(_cls)
+
+        def field(*, default=_MISSING, default_factory=_MISSING,
+                  init=True, repr=True, hash=None, compare=True,
+                  metadata=None, kw_only=None):
+            if default is not _MISSING and \
+                    default_factory is not _MISSING:
+                raise _Raise(ValueError(
+                    "cannot specify both default and default_factory"))
+            return Field(default=default,
+                         default_factory=default_factory, init=init,
+                         repr=repr, hash=hash, compare=compare,
+                         metadata=metadata, kw_only=kw_only)
+
+        def is_dataclass(obj):
+            if isinstance(obj, PyClass):
+                return any("__dataclass_fields__" in base.namespace
+                           for base in obj.mro())
+            if isinstance(obj, PyInstance):
+                return is_dataclass(obj.cls)
+            return hasattr(obj, "__dataclass_fields__") or \
+                hasattr(type(obj), "__dataclass_fields__")
+
+        def stored_fields(obj):
+            cls = obj if isinstance(obj, PyClass) else obj.cls
+            for base in cls.mro():
+                if "__dataclass_fields__" in base.namespace:
+                    return list(
+                        base.namespace["__dataclass_fields__"].values())
+            return None
+
+        def fields(obj):
+            if isinstance(obj, (PyClass, PyInstance)):
+                stored = stored_fields(obj)
+                if stored is None:
+                    raise _Raise(TypeError(
+                        "must be called with a dataclass type or "
+                        "instance"))
+                return tuple(f for f in stored
+                             if f._field_type == "_FIELD")
+            host = importlib.import_module("dataclasses")
+            try:
+                return host.fields(obj)
+            except TypeError as exc:
+                raise _Raise(exc)
+
+        def asdict(obj, *, dict_factory=dict):
+            def recurse(value):
+                if isinstance(value, PyInstance) and \
+                        is_dataclass(value):
+                    pairs = [(f.name, recurse(interp.get_attr(
+                        value, f.name, None)))
+                        for f in stored_fields(value)
+                        if f._field_type == "_FIELD"]
+                    return interp.call_value(
+                        dict_factory, [pairs], {}, None)
+                if isinstance(value, list):
+                    return [recurse(item) for item in value]
+                if isinstance(value, tuple):
+                    return tuple(recurse(item) for item in value)
+                if isinstance(value, dict):
+                    return {recurse(k): recurse(v)
+                            for k, v in value.items()}
+                return value
+
+            if isinstance(obj, PyInstance) and is_dataclass(obj):
+                return recurse(obj)
+            if is_dataclass(obj):
+                host = importlib.import_module("dataclasses")
+                return host.asdict(obj, dict_factory=dict_factory)
+            raise _Raise(TypeError(
+                "asdict() should be called on dataclass instances"))
+
+        def astuple(obj, *, tuple_factory=tuple):
+            def recurse(value):
+                if isinstance(value, PyInstance) and \
+                        is_dataclass(value):
+                    items = [recurse(interp.get_attr(
+                        value, f.name, None))
+                        for f in stored_fields(value)
+                        if f._field_type == "_FIELD"]
+                    return interp.call_value(
+                        tuple_factory, [items], {}, None)
+                if isinstance(value, list):
+                    return [recurse(item) for item in value]
+                if isinstance(value, tuple):
+                    return tuple(recurse(item) for item in value)
+                if isinstance(value, dict):
+                    return {recurse(k): recurse(v)
+                            for k, v in value.items()}
+                return value
+
+            if isinstance(obj, PyInstance) and is_dataclass(obj):
+                return recurse(obj)
+            if is_dataclass(obj):
+                host = importlib.import_module("dataclasses")
+                return host.astuple(obj, tuple_factory=tuple_factory)
+            raise _Raise(TypeError(
+                "astuple() should be called on dataclass instances"))
+
+        def replace(obj, **changes):
+            if not (isinstance(obj, PyInstance) and
+                    is_dataclass(obj)):
+                if is_dataclass(obj):
+                    host = importlib.import_module("dataclasses")
+                    return host.replace(obj, **changes)
+                raise _Raise(TypeError(
+                    "replace() should be called on dataclass "
+                    "instances"))
+            stored = stored_fields(obj)
+            by_name = {f.name: f for f in stored}
+            for name in changes:
+                field = by_name.get(name)
+                if field is not None and not field.init:
+                    raise _Raise(ValueError(
+                        "field %s is declared with init=False, it "
+                        "cannot be specified with replace()" % name))
+            kwargs = {}
+            for field in stored:
+                if field.name in changes:
+                    kwargs[field.name] = changes.pop(field.name)
+                elif field._field_type == "_FIELD_INITVAR":
+                    if field.default is _MISSING and \
+                            field.default_factory is _MISSING:
+                        raise _Raise(ValueError(
+                            "InitVar %r must be specified with "
+                            "replace()" % field.name))
+                elif field.init:
+                    kwargs[field.name] = interp.get_attr(
+                        obj, field.name, None)
+            kwargs.update(changes)
+            return interp.call_value(obj.cls, [], kwargs, None)
+
+        def make_dataclass(cls_name, fields, *, bases=(),
+                           namespace=None, **kwargs):
+            annotations = {}
+            ns = dict(namespace) if namespace else {}
+            for item in fields:
+                if isinstance(item, str):
+                    name = item
+                    annotation = importlib.import_module(
+                        "typing").Any
+                    default = _MISSING
+                elif len(item) == 2:
+                    name, annotation = item
+                    default = _MISSING
+                else:
+                    name, annotation, default = item
+                annotations[name] = annotation
+                if default is not _MISSING:
+                    ns[name] = default
+            ns["__annotations__"] = annotations
+            cls = interp.make_class(
+                cls_name, list(bases), ns, None, {}, None)
+            return dataclass(cls, **kwargs)
+
+        env = Env()
+        env.vars["__name__"] = "dataclasses"
+        env.vars["__all__"] = [
+            "dataclass", "field", "Field", "fields", "is_dataclass",
+            "asdict", "astuple", "replace", "make_dataclass",
+            "InitVar", "FrozenInstanceError", "MISSING", "KW_ONLY"]
+        env.vars["dataclass"] = dataclass
+        env.vars["field"] = field
+        env.vars["Field"] = Field
+        env.vars["fields"] = fields
+        env.vars["is_dataclass"] = is_dataclass
+        env.vars["asdict"] = asdict
+        env.vars["astuple"] = astuple
+        env.vars["replace"] = replace
+        env.vars["make_dataclass"] = make_dataclass
+        env.vars["InitVar"] = InitVar
+        env.vars["FrozenInstanceError"] = FrozenInstanceError
+        env.vars["MISSING"] = _MISSING
+        env.vars["KW_ONLY"] = _KW_ONLY
+        return PyModule("dataclasses", env)
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -5687,6 +6398,13 @@ class Interpreter:
                 self.run(source, filename, env)
             finally:
                 self.base_dir = old_base
+            return module
+        if dotted == "dataclasses":
+            # The host module cannot process interpreted classes;
+            # serve the shim implemented above instead.  A local
+            # dataclasses.py (checked just above) still wins.
+            module = self._dataclasses_module()
+            self.modules[dotted] = module
             return module
         try:
             module = importlib.import_module(dotted)
@@ -6109,7 +6827,8 @@ def make_builtins(interp):
         "filter": _filter, "reversed": _reversed, "input": input,
         "open": open, "chr": chr, "ord": ord, "hex": hex, "bin": bin,
         "oct": oct, "round": round, "divmod": divmod, "pow": pow,
-        "id": id, "hash": hash, "format": format, "ascii": ascii,
+        "id": id, "hash": lambda value: interp.hash_value(value),
+        "format": format, "ascii": ascii,
         "vars": _vars, "dir": _dir,
         "setattr": lambda obj, name, value:
             interp.set_attr(obj, name, value, None),

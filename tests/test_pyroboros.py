@@ -939,6 +939,183 @@ for label, bases in [('slots,slots', (S, S2)),
     except TypeError as e:
         print(label, 'TypeError:', e)
 """,
+    # dataclasses (implemented in Pyroboros itself; the host module
+    # cannot process interpreted classes)
+    """
+from dataclasses import (dataclass, field, fields, is_dataclass,
+                         asdict, astuple, replace)
+from typing import ClassVar
+@dataclass
+class Point:
+    x: int
+    y: int = 5
+    tags: list = field(default_factory=list)
+    kind: ClassVar[str] = "point"
+p = Point(1)
+print(p, p.kind, Point.y, is_dataclass(Point), is_dataclass(p),
+      is_dataclass(1))
+print([f.name for f in fields(Point)], fields(Point)[0].type,
+      fields(Point)[1].default)
+print(asdict(p), astuple(p), replace(p, x=9))
+print(Point(1) == Point(1), Point(1) != Point(2),
+      Point.__match_args__)
+match p:
+    case Point(x=1, y=y):
+        print("matched", y)
+""",
+    """
+from dataclasses import dataclass, field, FrozenInstanceError
+@dataclass(frozen=True, order=True)
+class Temp:
+    value: float
+    label: str = field(default="c", compare=False)
+print(Temp(20) < Temp(30), Temp(20, "a") == Temp(20, "b"),
+      hash(Temp(20)) == hash(Temp(20, "z")),
+      sorted([Temp(3), Temp(1)]))
+t = Temp(10)
+try:
+    t.value = 11
+except FrozenInstanceError as e:
+    print("frozen:", e)
+try:
+    del t.value
+except AttributeError as e:
+    print("frozen del:", e)
+@dataclass(frozen=True)
+class FrozenChild(Temp):
+    extra: int = 0
+print(FrozenChild(5), hash(FrozenChild(5)) == hash(FrozenChild(5)))
+""",
+    """
+from dataclasses import dataclass, field, fields, replace, InitVar, KW_ONLY
+@dataclass
+class Base:
+    a: int = 1
+    b: int = 2
+@dataclass
+class Child(Base):
+    b: int = 20
+    c: int = 3
+print(Child(), Child(9), [f.name for f in fields(Child)])
+@dataclass
+class WithInitVar:
+    x: int
+    scale: InitVar[int] = 10
+    total: int = field(init=False, default=0)
+    def __post_init__(self, scale):
+        self.total = self.x * scale
+w = WithInitVar(3)
+print(w, w.total, [f.name for f in fields(WithInitVar)],
+      replace(w, x=4))
+try:
+    replace(w, total=1)
+except ValueError as e:
+    print("replace:", e)
+@dataclass(kw_only=True)
+class Kw:
+    a: int
+    b: int = 2
+print(Kw(a=1))
+@dataclass
+class KwMarker:
+    a: int
+    _: KW_ONLY
+    b: int
+    c: int = 3
+print(KwMarker(1, b=2))
+""",
+    """
+from dataclasses import dataclass, field, asdict, astuple, make_dataclass
+@dataclass(slots=True)
+class Slotty:
+    x: int = 1
+    y: list = field(default_factory=list)
+s = Slotty()
+print(s, hasattr(s, "__dict__"))
+try:
+    s.z = 1
+except AttributeError as e:
+    print("slots:", e)
+@dataclass
+class Inner:
+    v: int
+@dataclass
+class Outer:
+    inner: Inner
+    items: list = field(default_factory=list)
+print(asdict(Outer(Inner(1), [Inner(2)])), astuple(Outer(Inner(1))))
+@dataclass
+class Node:
+    next: object = None
+n = Node()
+n.next = n
+print(n)
+Dyn = make_dataclass("Dyn", [("x", int), ("y", int, 7)])
+print(Dyn(1), Dyn(1, 2))
+""",
+    """
+from dataclasses import dataclass, field
+@dataclass
+class Point:
+    x: int
+    y: int = 5
+for bad in [lambda: Point(), lambda: Point(1, 2, 3),
+            lambda: Point(1, z=2), lambda: Point(1, x=2)]:
+    try:
+        bad()
+    except TypeError as e:
+        print("TypeError:", e)
+try:
+    hash(Point(1))
+except TypeError as e:
+    print("unhashable:", e)
+try:
+    @dataclass
+    class Bad:
+        xs: list = []
+except ValueError as e:
+    print("mutable:", e)
+try:
+    @dataclass
+    class BadOrder:
+        a: int = 1
+        b: int = 2
+    @dataclass
+    class BadChild(BadOrder):
+        c: int
+except TypeError as e:
+    print("non-default:", e)
+""",
+    """
+from dataclasses import dataclass, field, fields
+from typing import ClassVar
+@dataclass(eq=False)
+class Identity:
+    x: int
+one = Identity(1)
+print(one == Identity(1), hash(one) == hash(one))
+@dataclass
+class Secret:
+    name: str
+    password: str = field(repr=False, metadata={"sensitive": True})
+print(Secret("a", "hunter2"), fields(Secret)[1].metadata)
+@dataclass
+class Custom:
+    x: int = 1
+    def __repr__(self):
+        return "custom!"
+print(Custom(), Custom(5))
+@dataclass
+class Quoted:
+    x: "int"
+    y: ClassVar[int] = 3
+print(Quoted(1), Quoted.y, [f.name for f in fields(Quoted)])
+class Plain:
+    def __class_getitem__(cls, item):
+        return ("generic", cls.__name__, item.__name__
+                if hasattr(item, "__name__") else item)
+print(Plain[int])
+""",
 ]
 
 
