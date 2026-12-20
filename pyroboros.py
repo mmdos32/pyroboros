@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 class PyroborosError(Exception):
@@ -2798,6 +2798,21 @@ class PyFunction:
 _MISSING = object()
 
 
+# list/dict/... are wrapper functions (so they accept interpreted
+# iterables); this maps each wrapper back to the real host type so
+# isinstance(x, list) and type(x) is list behave like CPython.
+_TYPE_WRAPPERS = {}
+
+
+def _resolve_type(value):
+    try:
+        return _TYPE_WRAPPERS.get(value, value)
+    except TypeError:
+        return value
+
+
+
+
 class member_descriptor:
     """The descriptor __slots__ installs for each slot name."""
 
@@ -2827,6 +2842,40 @@ class member_descriptor:
         return "<member %r of %r objects>" % (self.name, self.owner_name)
 
 
+def _class_display_name(cls):
+    return cls.name if isinstance(cls, PyClass) else cls.__name__
+
+
+def _c3_merge(sequences):
+    """C3 merge of MRO sequences; raises TypeError like CPython when
+    no consistent order exists.  Identity, not equality, decides
+    whether two entries are the same class."""
+    sequences = [list(seq) for seq in sequences if seq]
+    result = []
+    while sequences:
+        candidate = None
+        for seq in sequences:
+            head = seq[0]
+            if not any(head is item for other in sequences
+                       for item in other[1:]):
+                candidate = head
+                break
+        if candidate is None:
+            heads = []
+            for seq in sequences:
+                if not any(seq[0] is seen for seen in heads):
+                    heads.append(seq[0])
+            raise TypeError(
+                "Cannot create a consistent method resolution\n"
+                "order (MRO) for bases %s"
+                % ", ".join(_class_display_name(cls) for cls in heads))
+        result.append(candidate)
+        sequences = [[item for item in seq if item is not candidate]
+                     for seq in sequences]
+        sequences = [seq for seq in sequences if seq]
+    return result
+
+
 class PyClass:
     def __init__(self, name, bases, namespace, metaclass=None,
                  is_metaclass=False):
@@ -2835,6 +2884,8 @@ class PyClass:
         self.namespace = namespace
         self.metaclass = metaclass
         self.is_metaclass = is_metaclass
+        self._subclasses = []
+        self._full_mro = self._compute_mro()
         for value in namespace.values():
             if isinstance(value, PyFunction):
                 value.owner_class = self
@@ -2868,22 +2919,97 @@ class PyClass:
                     # e.g. the type builtin: metaclass instances are
                     # classes and always have a namespace.
                     self.has_dict = True
+        # Register only once creation has fully succeeded, so a
+        # rejected class never shows up in __subclasses__().
+        for base in bases:
+            if isinstance(base, PyClass):
+                base._subclasses.append(self)
+
+    def _compute_mro(self):
+        """Full C3 linearization, host bases included (host `object`
+        is shown as OBJECT_CLASS so it appears exactly once).
+        Raises TypeError for duplicate bases, instance lay-out
+        conflicts and inconsistent hierarchies, like CPython."""
+        if not self.bases:
+            return [self]
+        # Builtin wrappers (the int/str/type/... callables) stand
+        # for their host types as bases.
+        bases = [_resolve_type(base) for base in self.bases]
+        for base in bases:
+            if not isinstance(base, (PyClass, type)):
+                raise TypeError(
+                    "metaclass conflict: the metaclass of a derived "
+                    "class must be a (non-strict) subclass of the "
+                    "metaclasses of all its bases")
+            if isinstance(base, type) and \
+                    not base.__flags__ & (1 << 10):
+                # Py_TPFLAGS_BASETYPE unset: bool, range, ...
+                raise TypeError(
+                    "type %r is not an acceptable base type"
+                    % base.__name__)
+        seen = []
+        for base in bases:
+            if any(base is other for other in seen):
+                raise TypeError("duplicate base class %s"
+                                % _class_display_name(base))
+            seen.append(base)
+        # Instance lay-out: two unrelated "solid" bases (int vs
+        # str, a __slots__ class vs Exception, ...) cannot be
+        # combined.  A host class is solid at the ancestor where
+        # its instance size stops matching its parent's, so plain
+        # Python classes and ABCs (same size as object) never
+        # conflict, exactly like CPython.
+        solids = []
+        for base in bases:
+            solid = self._solid_base(base)
+            if solid is not None:
+                solids.append(solid)
+        for index, solid in enumerate(solids):
+            for other in solids[index + 1:]:
+                if solid is other:
+                    continue
+                if isinstance(solid, type) and isinstance(other, type) \
+                        and (issubclass(solid, other)
+                             or issubclass(other, solid)):
+                    continue
+                if isinstance(solid, PyClass) \
+                        and isinstance(other, PyClass) \
+                        and (solid.is_subclass_of(other)
+                             or other.is_subclass_of(solid)):
+                    continue
+                raise TypeError(
+                    "multiple bases have instance lay-out conflict")
+        sequences = [self._base_mro(base) for base in bases]
+        sequences.append(list(bases))
+        return [self] + _c3_merge(sequences)
+
+    @staticmethod
+    def _solid_base(base):
+        for klass in PyClass._base_mro(base):
+            if isinstance(klass, PyClass):
+                if getattr(klass, "own_slots", None):
+                    return klass
+            elif isinstance(klass, type):
+                solid = klass
+                while solid.__base__ is not None and \
+                        solid.__basicsize__ == \
+                        solid.__base__.__basicsize__:
+                    solid = solid.__base__
+                return None if solid is object else solid
+        return None
+
+    @staticmethod
+    def _base_mro(base):
+        if isinstance(base, PyClass):
+            return list(base._full_mro)
+        return [OBJECT_CLASS if klass is object else klass
+                for klass in base.__mro__]
 
     def mro(self):
-        result = []
-        seen = set()
-
-        def visit(cls):
-            if id(cls) in seen:
-                return
-            seen.add(id(cls))
-            result.append(cls)
-            for base in cls.bases:
-                if isinstance(base, PyClass):
-                    visit(base)
-
-        visit(self)
-        return result
+        # Internal view: interpreted classes only, in C3 order.
+        # Host bases stay available through _full_mro / __mro__.
+        return [cls for cls in self._full_mro
+                if isinstance(cls, PyClass)]
 
     def find(self, name):
         for cls in self.mro():
@@ -2920,19 +3046,13 @@ class PyClass:
 
     @property
     def __bases__(self):
-        return tuple(object if base is OBJECT_CLASS else base
-                     for base in self.bases)
+        return tuple(
+            object if base is OBJECT_CLASS else _resolve_type(base)
+            for base in self.bases)
 
     @property
     def __mro__(self):
-        result = list(self.mro())
-        for cls in self.mro():
-            for base in cls.bases:
-                if isinstance(base, type):
-                    for klass in base.__mro__:
-                        if klass not in result:
-                            result.append(klass)
-        return tuple(result)
+        return tuple(self._full_mro)
 
     def __repr__(self):
         return "<class '%s'>" % self.name
@@ -3095,11 +3215,10 @@ class Interpreter:
         if isinstance(value, AttributeError):
             return True
         if isinstance(value, PyInstance):
-            for klass in value.cls.mro():
-                for base in klass.bases:
-                    if isinstance(base, type) and \
-                            issubclass(base, AttributeError):
-                        return True
+            for klass in value.cls._full_mro:
+                if isinstance(klass, type) and \
+                        issubclass(klass, AttributeError):
+                    return True
         return False
 
     # -- classes, metaclasses, descriptors ------------------------------------
@@ -3193,8 +3312,26 @@ class Interpreter:
     def _make_class_raw(self, name, bases, namespace, metaclass,
                         keywords, node):
         type_builtin = self.builtins.get("type")
+        if not bases:
+            bases = [OBJECT_CLASS]
+        if metaclass is None or metaclass is type_builtin \
+                or metaclass is type:
+            # type.__new__(type, ...) still adopts the bases'
+            # metaclass, like CPython.
+            inferred = self._metaclass_of(bases)
+            if isinstance(inferred, PyClass):
+                metaclass = inferred
+        for base in bases:
+            if isinstance(base, PyClass) \
+                    and base.metaclass is not None and not (
+                        isinstance(metaclass, PyClass)
+                        and metaclass.is_subclass_of(base.metaclass)):
+                raise _Raise(TypeError(
+                    "metaclass conflict: the metaclass of a derived "
+                    "class must be a (non-strict) subclass of the "
+                    "metaclasses of all its bases"))
         is_metaclass = any(
-            base is type_builtin or
+            base is type_builtin or _resolve_type(base) is type or
             (isinstance(base, PyClass) and base.is_metaclass)
             for base in bases)
         try:
@@ -3202,7 +3339,7 @@ class Interpreter:
                           metaclass=metaclass
                           if isinstance(metaclass, PyClass) else None,
                           is_metaclass=is_metaclass)
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise _Raise(exc)
         for attr_name, value in list(cls.namespace.items()):
             self._call_set_name(cls, attr_name, value, node)
@@ -3596,10 +3733,9 @@ class Interpreter:
         if isinstance(value, PyInstance) and isinstance(cls, type):
             if cls is object:
                 return True
-            for klass in value.cls.mro():
-                for base in klass.bases:
-                    if isinstance(base, type) and issubclass(base, cls):
-                        return True
+            for klass in value.cls._full_mro:
+                if isinstance(klass, type) and issubclass(klass, cls):
+                    return True
             return False
         if isinstance(cls, type):
             return isinstance(value, cls)
@@ -3710,10 +3846,10 @@ class Interpreter:
         if pyro_class is not None and isinstance(exc_type, PyClass):
             return pyro_class.is_subclass_of(exc_type)
         if isinstance(value, PyInstance) and isinstance(exc_type, type):
-            for klass in value.cls.mro():
-                for base in klass.bases:
-                    if isinstance(base, type) and issubclass(base, exc_type):
-                        return True
+            for klass in value.cls._full_mro:
+                if isinstance(klass, type) and \
+                        issubclass(klass, exc_type):
+                    return True
             return False
         if isinstance(exc_type, type):
             return isinstance(value, exc_type)
@@ -5119,18 +5255,17 @@ class Interpreter:
         if name == "__qualname__":
             return obj.namespace.get("__qualname__", obj.name)
         if name == "__bases__":
-            return tuple(obj.bases)
+            return tuple(base if base is OBJECT_CLASS
+                         else _resolve_type(base)
+                         for base in obj.bases)
         if name == "__base__":
-            return obj.bases[0] if obj.bases else None
+            if not obj.bases:
+                return None
+            base = obj.bases[0]
+            return base if base is OBJECT_CLASS \
+                else _resolve_type(base)
         if name == "__mro__":
-            result = list(obj.mro())
-            for cls in obj.mro():
-                for base in cls.bases:
-                    if isinstance(base, type):
-                        for klass in base.__mro__:
-                            if klass not in result:
-                                result.append(klass)
-            return tuple(result)
+            return tuple(obj._full_mro)
         if name == "__dict__":
             return types.MappingProxyType(obj.namespace)
         if name == "__class__":
@@ -5173,6 +5308,10 @@ class Interpreter:
                 return self.call_value(get, [obj, obj.metaclass], {},
                                        node)
             return self._bind_for_class(meta_value, obj)
+        if name == "mro":
+            return lambda: list(obj._full_mro)
+        if name == "__subclasses__":
+            return lambda: list(obj._subclasses)
         if obj.metaclass is not None:
             meta_getattr = obj.metaclass.find("__getattr__")
             if meta_getattr is not _MISSING:
@@ -5252,7 +5391,8 @@ class Interpreter:
         # type.__new__/__init__/__call__ via a metaclass super().
         for cls in mro:
             for base in cls.bases:
-                if base is self.builtins.get("type"):
+                if base is self.builtins.get("type") or \
+                        _resolve_type(base) is type:
                     if name == "__call__":
                         target = instance
                         return lambda *a, **k: self._instantiate_raw(
@@ -5267,6 +5407,7 @@ class Interpreter:
         # Host base class (e.g. Exception.__init__ via super()).
         for cls in mro:
             for base in cls.bases:
+                base = _resolve_type(base)
                 if isinstance(base, type) and hasattr(base, name):
                     if name == "__new__":
                         return lambda cls_arg, *a, **k: PyInstance(cls_arg)
@@ -5622,19 +5763,6 @@ class _PyIterator:
 # Builtins
 # --------------------------------------------------------------------------
 
-# list/dict/... are wrapper functions (so they accept interpreted
-# iterables); this maps each wrapper back to the real host type so
-# isinstance(x, list) and type(x) is list behave like CPython.
-_TYPE_WRAPPERS = {}
-
-
-def _resolve_type(value):
-    try:
-        return _TYPE_WRAPPERS.get(value, value)
-    except TypeError:
-        return value
-
-
 def make_builtins(interp):
     def _print(*args, sep=" ", end="\n", file=None, flush=False):
         text = sep.join(interp.to_str(arg) for arg in args) + end
@@ -5693,10 +5821,9 @@ def make_builtins(interp):
         if isinstance(value, PyInstance) and isinstance(cls, type):
             if cls is object:
                 return True
-            for klass in value.cls.mro():
-                for base in klass.bases:
-                    if isinstance(base, type) and issubclass(base, cls):
-                        return True
+            for klass in value.cls._full_mro:
+                if isinstance(klass, type) and issubclass(klass, cls):
+                    return True
             return False
         if isinstance(value, PyClass) and isinstance(cls, type):
             return cls is object or cls is type
@@ -5720,10 +5847,9 @@ def make_builtins(interp):
         if isinstance(cls, PyClass) and isinstance(base, type):
             if base is object:
                 return True
-            for klass in cls.mro():
-                for item in klass.bases:
-                    if isinstance(item, type) and issubclass(item, base):
-                        return True
+            for klass in cls._full_mro:
+                if isinstance(klass, type) and issubclass(klass, base):
+                    return True
             return False
         if isinstance(cls, type) and isinstance(base, type):
             return issubclass(cls, base)
@@ -5953,7 +6079,7 @@ def make_builtins(interp):
     _TYPE_WRAPPERS.update({
         _list: type([]), _tuple: type(()), _dict: type({}),
         _set: type(set()), _int: type(1), _float: type(1.0),
-        _str: type(""), _bool: type(True),
+        _str: type(""), _bool: type(True), _type: type,
     })
     for _wrapper, _wrapper_name in (
             (_list, "list"), (_tuple, "tuple"), (_dict, "dict"),

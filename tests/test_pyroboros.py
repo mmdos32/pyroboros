@@ -824,6 +824,121 @@ def nested_loops(n):
     return out
 print(nested_loops(4))
 """,
+    # C3 MRO (v0.7.0)
+    """
+class A:
+    def who(self):
+        return 'A'
+class B(A):
+    def who(self):
+        return 'B>' + super().who()
+class C(A):
+    def who(self):
+        return 'C>' + super().who()
+class D(B, C):
+    def who(self):
+        return 'D>' + super().who()
+print(D().who())
+print([c.__name__ for c in D.__mro__], [c.__name__ for c in D.mro()])
+print([c.__name__ for c in A.__subclasses__()])
+""",
+    """
+class O: pass
+class A(O): pass
+class B(O): pass
+class C(O): pass
+class D(O): pass
+class E(O): pass
+class K1(A, B, C): pass
+class K2(D, B, E): pass
+class K3(D, A): pass
+class Z(K1, K2, K3): pass
+print([c.__name__ for c in Z.__mro__])
+class Root:
+    value = 'root'
+class Left(Root):
+    value = 'left'
+class Right(Root):
+    value = 'right'
+class Both(Left, Right): pass
+class Both2(Right, Left): pass
+print(Both.value, Both2.value)
+""",
+    """
+class P: pass
+class Q: pass
+class R(P, Q): pass
+class S(Q, P): pass
+try:
+    class T(R, S): pass
+except TypeError as e:
+    print('inconsistent', e)
+try:
+    class Dup(P, P): pass
+except TypeError as e:
+    print('duplicate', e)
+class A: pass
+class B(A): pass
+try:
+    class Bad(A, B): pass
+except TypeError as e:
+    print('redundant order', e)
+class Good(B, A): pass
+print([c.__name__ for c in Good.__mro__])
+""",
+    """
+class M1(type): pass
+class M2(type): pass
+class X(metaclass=M1): pass
+class Y(metaclass=M2): pass
+try:
+    class Z(X, Y): pass
+except TypeError as e:
+    print('inferred conflict', e)
+try:
+    class W(X, metaclass=M2): pass
+except TypeError as e:
+    print('explicit conflict', e)
+class Sub(M1): pass
+class V(X, metaclass=Sub): pass
+print(type(V).__name__, [c.__name__ for c in M1.__mro__])
+""",
+    """
+class MyError(Exception): pass
+class A: pass
+class B(A, Exception): pass
+print([c.__name__ for c in MyError.__mro__])
+print([c.__name__ for c in B.__mro__])
+print(issubclass(MyError, Exception), isinstance(MyError('x'), Exception))
+class Number(int): pass
+class Other(int): pass
+class Both(Number, Other): pass
+print([c.__name__ for c in Both.__mro__])
+print(issubclass(Number, int), isinstance(Number(), int), Number.__bases__)
+Dynamic = type('Dynamic', (), {})
+print([c.__name__ for c in Dynamic.__mro__], Dynamic.__bases__)
+""",
+    """
+for label, bases in [('int,str', (int, str)), ('bool', (bool,)),
+                     ('range', (range,)), ('nonclass', (5,)),
+                     ('object,Exception', (object, Exception))]:
+    try:
+        type('C', bases, {})
+        print(label, 'ok')
+    except TypeError as e:
+        print(label, 'TypeError:', e)
+class S:
+    __slots__ = ('x',)
+class S2:
+    __slots__ = ('y',)
+for label, bases in [('slots,slots', (S, S2)),
+                     ('slots,Exception', (S, Exception))]:
+    try:
+        type('C', bases, {})
+        print(label, 'ok')
+    except TypeError as e:
+        print(label, 'TypeError:', e)
+""",
 ]
 
 

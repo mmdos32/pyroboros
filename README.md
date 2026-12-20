@@ -48,14 +48,19 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.6.0
+## What works in v0.7.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
 - `if`/`elif`/`else`, `while`, `for` (with `else`), `break`/`continue`
 - Functions: defaults, `*args`, `**kwargs`, keyword-only, lambda,
   closures, `global`/`nonlocal`, decorators, recursion
-- Classes: inheritance, `super()`, `property`, `classmethod`,
+- Classes: inheritance with a real C3 method resolution order
+  (diamond `super()` chains visit every class exactly once;
+  inconsistent hierarchies, duplicate bases, metaclass conflicts
+  and instance lay-out conflicts are rejected with CPython's own
+  `TypeError` messages; `__mro__`, `mro()` and `__subclasses__()`
+  included), `super()`, `property`, `classmethod`,
   `staticmethod`, dunder methods (`__add__`, `__eq__`, `__lt__`,
   `__len__`, `__iter__`, `__contains__`, `__getitem__`, ...),
   descriptors (`__get__`/`__set__`/`__delete__`/`__set_name__`),
@@ -99,14 +104,13 @@ python3 pyroboros.py examples/demo.py
   covers a subset of plain functions; module-level code,
   comprehensions, generators, `async` bodies and anything with
   `try`/`with`/nested definitions still runs on the tree-walker.
-- Some CPython corner cases are still simplified (e.g. multiple
-  inheritance uses a simple depth-first MRO, and host decorators
-  that rewrite classes, like `dataclasses.dataclass`, do not work
-  on interpreted classes yet).
+- Some CPython corner cases are still simplified (e.g. host
+  decorators that rewrite classes, like `dataclasses.dataclass`,
+  do not work on interpreted classes yet).
 
 ## Tests
 
-133 differential tests: every snippet must print exactly what CPython
+139 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
