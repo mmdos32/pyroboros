@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 
 
 class PyroborosError(Exception):
@@ -830,7 +830,9 @@ class Parser:
             context = self.parse_expression()
             target = None
             if self.accept_name("as"):
-                target = self.parse_target_list()
+                # A single target: the comma separates with-items,
+                # so a tuple target needs parentheses, like CPython.
+                target = self.parse_postfix()
             items.append((context, target))
             if not self.accept_op(","):
                 break
@@ -1801,9 +1803,13 @@ def _analyze_scope(body, params):
 # bytecode once (cached on the PyFunction) and run on a stack VM with
 # locals in numbered slots.  List/set/dict comprehensions are inlined
 # as loops over hidden slots (their targets keep their own scope and
-# never leak into the function).  Anything outside the subset --
-# nested def/class/lambda, generator expressions, async
-# comprehensions, try/with/match, imports, del, global/nonlocal,
+# never leak into the function).  try/except/else/finally and with
+# run on the VM too: a handler stack unwinds exceptions to the
+# compiled handler/finally code (or calls __exit__ and honours
+# suppression), while return/break/continue compile the finally body
+# and __exit__ call inline on their way out, exactly like CPython.
+# Anything outside the subset -- nested def/class/lambda, generator
+# expressions, async comprehensions, match, imports, global/nonlocal,
 # generators, async -- falls back to the tree-walking evaluator
 # unchanged, so semantics never depend on the VM being complete.
 # The VM reuses the evaluator's helpers
@@ -1857,6 +1863,21 @@ _OP_DICT_SET = 42
 _OP_DICT_UPDATE = 43
 _OP_LIST_TO_TUPLE = 44
 _OP_DUP_TWO = 45
+_OP_SETUP_EXCEPT = 46
+_OP_SETUP_FINALLY = 47
+_OP_SETUP_WITH = 48
+_OP_POP_HANDLER = 49
+_OP_MATCH_EXC = 50
+_OP_RERAISE_SLOT = 51
+_OP_PUSH_EXC = 52
+_OP_POP_EXC = 53
+_OP_POP_EXC_STACK = 54
+_OP_END_FINALLY = 55
+_OP_DEL_FAST = 56
+_OP_DEL_ATTR = 57
+_OP_DEL_SUBSCR = 58
+_OP_INSTANTIATE_EXC = 59
+_OP_RAISE_FROM = 60
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -1915,6 +1936,18 @@ class _BytecodeCompiler:
         self.comp_scopes = []
         self.next_slot = len(self.slot_of)
         self.hidden_names = {}
+        # Cleanup frames for try/with/handler bodies being compiled,
+        # innermost last.  return/break/continue emit the cleanups
+        # they cross (finally bodies, __exit__ calls, handler-name
+        # deletion) inline; exceptions unwind through the VM's
+        # handler stack instead.
+        self.cleanups = []
+        # For-loop iterators on the value stack at the statement
+        # being compiled (dead ones included while a finally body is
+        # duplicated onto a return/break/continue path), so break
+        # and continue know how many to pop.
+        self.for_depth = 0
+        self.return_slot = None
 
     def alloc_slot(self, name):
         slot = self.next_slot
@@ -1923,6 +1956,11 @@ class _BytecodeCompiler:
         return slot
 
     def emit(self, op, arg, line):
+        # Duplicating finally bodies onto every exit path can blow
+        # up on deeply nested try/finally; past this size the
+        # tree-walker is the better deal.
+        if len(self.instrs) > 20000:
+            raise _VMUnsupported()
         self.instrs.append((op, arg, line))
         return len(self.instrs) - 1
 
@@ -1976,20 +2014,38 @@ class _BytecodeCompiler:
                 self.expr(node.value)
             else:
                 self.emit(_OP_LOAD_CONST, None, line)
+            if self.cleanups:
+                # Park the value in a slot while the finally bodies
+                # and __exit__ calls run; a return/break/continue
+                # inside one of them abandons this return, exactly
+                # like CPython.
+                if self.return_slot is None:
+                    self.return_slot = self.alloc_slot(".return")
+                self.emit(_OP_STORE_FAST, self.return_slot, line)
+                self.emit_cleanups(0)
+                self.emit(_OP_LOAD_FAST, self.return_slot, line)
             self.emit(_OP_RETURN, None, line)
             return
         if kind == "break":
             if not self.loops:
                 raise _VMUnsupported()
             loop = self.loops[-1]
-            if loop["is_for"]:
-                self.emit(_OP_POP, None, line)  # drop the iterator
+            self.emit_cleanups(loop["cleanup_depth"])
+            # Drop this loop's iterator (and any dead iterators a
+            # duplicated finally body left above it).
+            for _ in range(self.for_depth - loop["for_depth"]):
+                self.emit(_OP_POP, None, line)
             loop["breaks"].append(self.emit(_OP_JUMP, 0, line))
             return
         if kind == "continue":
             if not self.loops:
                 raise _VMUnsupported()
             loop = self.loops[-1]
+            self.emit_cleanups(loop["cleanup_depth"])
+            pops = self.for_depth - loop["for_depth"] - \
+                (1 if loop["is_for"] else 0)
+            for _ in range(pops):
+                self.emit(_OP_POP, None, line)
             if loop["continue_target"] is not None:
                 self.emit(_OP_JUMP, loop["continue_target"], line)
             else:
@@ -2014,7 +2070,9 @@ class _BytecodeCompiler:
             self.expr(node.test)
             jump_else = self.emit(_OP_POP_JUMP_IF_FALSE, 0, line)
             loop = {"breaks": [], "continues": [], "is_for": False,
-                    "continue_target": start}
+                    "continue_target": start,
+                    "cleanup_depth": len(self.cleanups),
+                    "for_depth": self.for_depth}
             self.loops.append(loop)
             for stmt in node.body:
                 self.stmt(stmt)
@@ -2033,10 +2091,14 @@ class _BytecodeCompiler:
             for_iter = self.emit(_OP_FOR_ITER, 0, line)
             self.store(node.target)
             loop = {"breaks": [], "continues": [], "is_for": True,
-                    "continue_target": start}
+                    "continue_target": start,
+                    "cleanup_depth": len(self.cleanups),
+                    "for_depth": self.for_depth}
             self.loops.append(loop)
+            self.for_depth += 1
             for stmt in node.body:
                 self.stmt(stmt)
+            self.for_depth -= 1
             self.loops.pop()
             self.emit(_OP_JUMP, start, line)
             self.patch(for_iter, self.here())
@@ -2056,13 +2118,223 @@ class _BytecodeCompiler:
             self.patch(jump_end, self.here())
             return
         if kind == "raise":
-            if getattr(node, "cause", None) is not None:
-                raise _VMUnsupported()
             if node.value is None:
                 self.emit(_OP_RAISE_RERAISE, None, line)
+            elif getattr(node, "cause", None) is not None:
+                # CPython instantiates the exception before the
+                # cause expression runs.
+                self.expr(node.value)
+                self.emit(_OP_INSTANTIATE_EXC, None, line)
+                self.expr(node.cause)
+                self.emit(_OP_RAISE_FROM, None, line)
             else:
                 self.expr(node.value)
                 self.emit(_OP_RAISE_VALUE, None, line)
+            return
+        if kind == "try":
+            self.stmt_try(node)
+            return
+        if kind == "with":
+            if getattr(node, "is_async", False):
+                raise _VMUnsupported()
+            self.stmt_with(node, 0)
+            return
+        if kind == "del":
+            for target in node.targets:
+                self.delete_target(target)
+            return
+        raise _VMUnsupported()
+
+    # -- try / with / del -----------------------------------------------------
+    def emit_cleanups(self, depth):
+        """Emit the cleanups for frames above depth, innermost
+        first, for a return/break/continue leaving them.  The
+        compiler state itself is unchanged: compilation continues
+        after the jump as if the exit never happened."""
+        index = len(self.cleanups) - 1
+        while index >= depth:
+            frame = self.cleanups[index]
+            kind = frame[0]
+            if kind == "except":
+                self.emit(_OP_POP_HANDLER, None, frame[1])
+            elif kind == "with":
+                self.emit(_OP_POP_HANDLER, None, frame[2])
+                self.emit_with_exit(frame[1], frame[2])
+            elif kind == "handler":
+                self.emit(_OP_POP_EXC, frame[1], frame[2])
+            elif kind == "exc_stack":
+                self.emit(_OP_POP_EXC_STACK, None, frame[1])
+            elif kind == "finally":
+                self.emit(_OP_POP_HANDLER, None, frame[3])
+                # The finally body sees the loops and cleanups that
+                # enclosed the try, not the ones inside it: a break
+                # in it targets the loop around the try.
+                saved_cleanups = self.cleanups
+                saved_loops = self.loops
+                self.cleanups = saved_cleanups[:index]
+                self.loops = saved_loops[:frame[2]]
+                try:
+                    for stmt in frame[1]:
+                        self.stmt(stmt)
+                finally:
+                    self.cleanups = saved_cleanups
+                    self.loops = saved_loops
+            index -= 1
+
+    def emit_with_exit(self, exit_slot, line):
+        self.emit(_OP_LOAD_FAST, exit_slot, line)
+        self.emit(_OP_LOAD_CONST, None, line)
+        self.emit(_OP_LOAD_CONST, None, line)
+        self.emit(_OP_LOAD_CONST, None, line)
+        self.emit(_OP_CALL, (3, ()), line)
+        self.emit(_OP_POP, None, line)
+
+    def stmt_try(self, node):
+        line = node.line
+        has_finally = bool(node.finalbody)
+        pending_slot = self.alloc_slot(".pending") \
+            if has_finally else None
+        setup_finally = None
+        if has_finally:
+            setup_finally = self.emit(_OP_SETUP_FINALLY,
+                                      (0, pending_slot), line)
+        setup_except = None
+        if node.handlers:
+            setup_except = self.emit(_OP_SETUP_EXCEPT, 0, line)
+        finally_frame = ("finally", node.finalbody,
+                         len(self.loops), line)
+        if has_finally:
+            self.cleanups.append(finally_frame)
+        if node.handlers:
+            self.cleanups.append(("except", line))
+        for stmt in node.body:
+            self.stmt(stmt)
+        if node.handlers:
+            self.cleanups.pop()
+            self.emit(_OP_POP_HANDLER, None, line)
+        # The else clause is not protected by the handlers, but the
+        # finally still runs if it raises or returns.
+        for stmt in node.orelse:
+            self.stmt(stmt)
+        if has_finally:
+            self.cleanups.pop()
+            self.emit(_OP_POP_HANDLER, None, line)
+        finally_normal = None
+        if has_finally:
+            finally_normal = self.here()
+            for stmt in node.finalbody:
+                self.stmt(stmt)
+        jump_end = self.emit(_OP_JUMP, 0, line)
+        end_jumps = []
+        if node.handlers:
+            self.patch(setup_except, self.here())
+            exc_slot = self.alloc_slot(".exc")
+            orig_slot = self.alloc_slot(".orig")
+            # Unwind pushed the original exception, then its value.
+            self.emit(_OP_STORE_FAST, exc_slot, line)
+            self.emit(_OP_STORE_FAST, orig_slot, line)
+            for handler in node.handlers:
+                next_jump = None
+                if handler.type is not None:
+                    self.expr(handler.type)
+                    self.emit(_OP_MATCH_EXC, exc_slot, handler.line)
+                    next_jump = self.emit(_OP_POP_JUMP_IF_FALSE, 0,
+                                          handler.line)
+                if handler.name:
+                    if handler.name not in self.slot_of:
+                        raise _VMUnsupported()
+                    name_slot = self.slot_of[handler.name]
+                    self.emit(_OP_LOAD_FAST, exc_slot, handler.line)
+                    self.emit(_OP_STORE_FAST, name_slot, handler.line)
+                else:
+                    name_slot = -1
+                self.emit(_OP_PUSH_EXC, (exc_slot, name_slot),
+                          handler.line)
+                if has_finally:
+                    self.cleanups.append(finally_frame)
+                self.cleanups.append(("handler", name_slot,
+                                      handler.line))
+                for stmt in handler.body:
+                    self.stmt(stmt)
+                self.cleanups.pop()
+                if has_finally:
+                    self.cleanups.pop()
+                # The handler name is deleted before the finally
+                # body runs, like CPython.
+                self.emit(_OP_POP_EXC, name_slot, handler.line)
+                if has_finally:
+                    self.emit(_OP_POP_HANDLER, None, line)
+                    end_jumps.append(self.emit(_OP_JUMP,
+                                               finally_normal, line))
+                else:
+                    end_jumps.append(self.emit(_OP_JUMP, 0, line))
+                if next_jump is not None:
+                    self.patch(next_jump, self.here())
+            self.emit(_OP_RERAISE_SLOT, orig_slot, line)
+        if has_finally:
+            # Exception path: the VM stored the pending exception
+            # and pushed it for a bare raise in the finally body;
+            # END_FINALLY re-raises it unless the body diverted.
+            self.patch(setup_finally, (self.here(), pending_slot))
+            self.cleanups.append(("exc_stack", line))
+            for stmt in node.finalbody:
+                self.stmt(stmt)
+            self.cleanups.pop()
+            self.emit(_OP_END_FINALLY, pending_slot, line)
+        self.patch(jump_end, self.here())
+        for index in end_jumps:
+            if not has_finally:
+                self.patch(index, self.here())
+
+    def stmt_with(self, node, index):
+        if index >= len(node.items):
+            for stmt in node.body:
+                self.stmt(stmt)
+            return
+        line = node.line
+        context_node, target = node.items[index]
+        self.expr(context_node)
+        self.emit(_OP_DUP, None, line)
+        self.emit(_OP_LOAD_ATTR, "__enter__", line)
+        self.emit(_OP_CALL, (0, ()), line)
+        if target is not None:
+            self.store(target)
+        else:
+            self.emit(_OP_POP, None, line)
+        # __exit__ is fetched after __enter__ and the target
+        # assignment, and only then is the body protected: if any
+        # of those raise, __exit__ is not called (like CPython).
+        self.emit(_OP_LOAD_ATTR, "__exit__", line)
+        exit_slot = self.alloc_slot(".exit")
+        self.emit(_OP_STORE_FAST, exit_slot, line)
+        setup = self.emit(_OP_SETUP_WITH, (exit_slot, 0), line)
+        self.cleanups.append(("with", exit_slot, line))
+        self.stmt_with(node, index + 1)
+        self.cleanups.pop()
+        self.emit(_OP_POP_HANDLER, None, line)
+        self.emit_with_exit(exit_slot, line)
+        self.patch(setup, (exit_slot, self.here()))
+
+    def delete_target(self, target):
+        kind = target.kind
+        line = target.line
+        if kind == "name":
+            if target.id not in self.slot_of:
+                raise _VMUnsupported()
+            self.emit(_OP_DEL_FAST, self.slot_of[target.id], line)
+            return
+        if kind == "attr":
+            self.expr(target.value)
+            self.emit(_OP_DEL_ATTR, target.attr, line)
+            return
+        if kind == "subscript":
+            self.expr(target.value)
+            self.expr(target.slice)
+            self.emit(_OP_DEL_SUBSCR, None, line)
+            return
+        if kind in ("tuple", "list"):
+            for elt in target.elts:
+                self.delete_target(elt)
             return
         raise _VMUnsupported()
 
@@ -3924,7 +4196,9 @@ class Interpreter:
             if cause is not None:
                 cause_value = self.evaluate(cause, env)
                 if isinstance(value, PyInstance):
-                    value.dict["__cause__"] = cause_value
+                    value.dict["__cause__"] = cause
+                    value.dict["__suppress_context__"] = True_value
+                    value.dict["__suppress_context__"] = True
                 else:
                     try:
                         value.__cause__ = cause_value
@@ -4159,6 +4433,9 @@ class Interpreter:
         return bindings
 
     def exec_try(self, node, env):
+        # The exception propagating through the finally body, if
+        # any: a bare raise there re-raises it, like CPython.
+        propagating = _UNBOUND
         try:
             try:
                 self.exec_body(node.body, env)
@@ -4172,16 +4449,53 @@ class Interpreter:
                     # keep the traceback captured where it was raised.
                     if reraised.pyro_frames is None:
                         reraised.pyro_frames = exc.pyro_frames
+                    propagating = reraised.value
+                    raise
+                except BaseException as new_exc:
+                    if isinstance(new_exc, _Raise):
+                        propagating = new_exc.value
+                    elif isinstance(new_exc, Exception) and \
+                            not isinstance(new_exc, (PyroborosError,
+                                                     _Return, _Break,
+                                                     _Continue)):
+                        propagating = new_exc
                     raise
             except PyroborosError:
                 raise
             except Exception as exc:  # host exception from primitives
-                self.handle_exception(node, env, exc)
+                try:
+                    self.handle_exception(node, env, exc)
+                except _Raise as reraised:
+                    propagating = reraised.value
+                    raise
+                except BaseException as new_exc:
+                    if isinstance(new_exc, Exception) and \
+                            not isinstance(new_exc, (PyroborosError,
+                                                     _Return, _Break,
+                                                     _Continue)):
+                        propagating = new_exc
+                    raise
             else:
-                self.exec_body(node.orelse, env)
+                try:
+                    self.exec_body(node.orelse, env)
+                except _Raise as exc:
+                    propagating = exc.value
+                    raise
+                except Exception as exc:
+                    if not isinstance(exc, (PyroborosError, _Return,
+                                            _Break, _Continue)):
+                        propagating = exc
+                    raise
         finally:
             if node.finalbody:
-                self.exec_body(node.finalbody, env)
+                if propagating is not _UNBOUND:
+                    self.exception_stack.append(propagating)
+                    try:
+                        self.exec_body(node.finalbody, env)
+                    finally:
+                        self.exception_stack.pop()
+                else:
+                    self.exec_body(node.finalbody, env)
         return None
 
     def handle_exception(self, node, env, value):
@@ -4376,11 +4690,105 @@ class Interpreter:
             self._tls.in_async = outer_async
 
     def _run_code(self, code, slots, env, super_func, frame):
-        instrs = code.instrs
         stack = []
+        handlers = []
+        pc = 0
+        while True:
+            try:
+                return self._vm_dispatch(code, slots, env, super_func,
+                                         frame, stack, handlers, pc)
+            except BaseException as exc:
+                # Unwind to the innermost handler/finally/with entry
+                # (or re-raise out of the function if there is none).
+                pc = self._vm_unwind(exc, handlers, stack, slots,
+                                     frame)
+
+    def _vm_unwind(self, exc, handlers, stack, slots, frame):
+        """Route an exception through the VM handler stack.
+
+        Returns the pc to resume at (handler dispatch, finally body,
+        or just after a suppressing with).  Raises the exception
+        (or a replacement raised by __exit__) when no entry in this
+        function handles it.  Mirrors the tree-walker's exec_try /
+        exec_with: except clauses match _Raise values and host
+        exceptions, never PyroborosError or control flow; finally
+        bodies run for everything; __exit__ sees the exception and
+        may suppress it.
+        """
+        if isinstance(exc, (_Raise, PyroborosError)) and \
+                getattr(exc, "pyro_frames", None) is None:
+            exc.pyro_frames = self._snapshot_frames()
+        while handlers:
+            entry = handlers.pop()
+            kind = entry[0]
+            if kind == "handler":
+                self.exception_stack.pop()
+                if entry[1] >= 0:
+                    slots[entry[1]] = _UNBOUND
+                continue
+            if kind == "exc_stack":
+                if entry[1]:
+                    self.exception_stack.pop()
+                continue
+            if isinstance(exc, _Raise):
+                value = exc.value
+                matchable = True
+                with_exit = True
+            elif isinstance(exc, (PyroborosError, _Return, _Break,
+                                  _Continue)):
+                value = exc
+                matchable = False
+                with_exit = True
+            elif isinstance(exc, Exception):
+                value = exc
+                matchable = True
+                with_exit = True
+            else:  # KeyboardInterrupt, SystemExit, ...
+                value = exc
+                matchable = False
+                with_exit = False
+            if kind == "except":
+                if not matchable:
+                    continue
+                del stack[entry[2]:]
+                stack.append(exc)
+                stack.append(value)
+                return entry[1]
+            if kind == "finally":
+                del stack[entry[2]:]
+                slots[entry[3]] = exc
+                # A bare raise in the finally body re-raises the
+                # pending exception, like CPython.
+                if matchable:
+                    self.exception_stack.append(value)
+                handlers.append(("exc_stack", matchable))
+                return entry[1]
+            if kind == "with":
+                if not with_exit:
+                    continue
+                del stack[entry[3]:]
+                frame[1] = entry[4]
+                try:
+                    if isinstance(exc, (_Return, _Break, _Continue)):
+                        self.call_value(slots[entry[1]],
+                                        [None, None, None], {}, None)
+                    elif self.truthy(self.call_value(
+                            slots[entry[1]],
+                            [type(value), value, None], {}, None)):
+                        return entry[2]
+                except BaseException as new_exc:
+                    exc = new_exc
+                    if isinstance(exc, (_Raise, PyroborosError)) and \
+                            getattr(exc, "pyro_frames", None) is None:
+                        exc.pyro_frames = self._snapshot_frames()
+                continue
+        raise exc
+
+    def _vm_dispatch(self, code, slots, env, super_func, frame,
+                     stack, handlers, pc):
+        instrs = code.instrs
         push = stack.append
         pop = stack.pop
-        pc = 0
         last_line = -1
         while True:
             op, arg, line = instrs[pc]
@@ -4688,6 +5096,70 @@ class Interpreter:
             elif op == _OP_DUP_TWO:
                 push(stack[-2])
                 push(stack[-2])
+            elif op == _OP_SETUP_EXCEPT:
+                handlers.append(("except", arg, len(stack)))
+            elif op == _OP_SETUP_FINALLY:
+                slots[arg[1]] = None
+                handlers.append(("finally", arg[0], len(stack),
+                                 arg[1]))
+            elif op == _OP_SETUP_WITH:
+                handlers.append(("with", arg[0], arg[1], len(stack),
+                                 line))
+            elif op == _OP_POP_HANDLER:
+                handlers.pop()
+            elif op == _OP_MATCH_EXC:
+                push(self.exception_matches(slots[arg], pop()))
+            elif op == _OP_RERAISE_SLOT:
+                raise slots[arg]
+            elif op == _OP_PUSH_EXC:
+                self.exception_stack.append(slots[arg[0]])
+                handlers.append(("handler", arg[1]))
+            elif op == _OP_POP_EXC:
+                handlers.pop()
+                self.exception_stack.pop()
+                if arg >= 0:
+                    slots[arg] = _UNBOUND
+            elif op == _OP_POP_EXC_STACK:
+                if handlers.pop()[1]:
+                    self.exception_stack.pop()
+            elif op == _OP_END_FINALLY:
+                if handlers.pop()[1]:
+                    self.exception_stack.pop()
+                pending = slots[arg]
+                slots[arg] = None
+                if pending is not None:
+                    raise pending
+            elif op == _OP_DEL_FAST:
+                if slots[arg] is _UNBOUND:
+                    self.error("UnboundLocalError: cannot access "
+                               "local variable %r where it is not "
+                               "associated with a value"
+                               % code.slot_names[arg], None)
+                slots[arg] = _UNBOUND
+            elif op == _OP_DEL_ATTR:
+                self.del_attr(pop(), arg, None)
+            elif op == _OP_DEL_SUBSCR:
+                key = pop()
+                self.del_item(pop(), key, None)
+            elif op == _OP_INSTANTIATE_EXC:
+                value = stack[-1]
+                if isinstance(value, PyClass):
+                    stack[-1] = self.call_value(value, [], {}, None)
+                elif isinstance(value, type) and \
+                        issubclass(value, BaseException):
+                    stack[-1] = value()
+            elif op == _OP_RAISE_FROM:
+                cause = pop()
+                value = pop()
+                if isinstance(value, PyInstance):
+                    value.dict["__cause__"] = cause
+                    value.dict["__suppress_context__"] = True
+                else:
+                    try:
+                        value.__cause__ = cause
+                    except Exception:
+                        pass
+                raise _Raise(value)
             else:
                 self.error("unsupported bytecode %r" % (op,), None)
 
@@ -4915,6 +5387,7 @@ class Interpreter:
                 instance.dict.setdefault("args", tuple(args))
                 instance.dict.setdefault("__cause__", None)
                 instance.dict.setdefault("__context__", None)
+                instance.dict.setdefault("__suppress_context__", False)
         init = instance.cls.lookup("__init__")
         if init is not None:
             result = self.call_value(self.bind_maybe(init, instance), args,
@@ -5047,20 +5520,23 @@ class Interpreter:
         elif target.kind == "subscript":
             obj = self.evaluate(target.value, env)
             key = self.evaluate(target.slice, env)
-            if isinstance(obj, PyInstance):
-                method = obj.cls.lookup("__delitem__")
-                if method is None:
-                    self.error("TypeError: %r object does not support "
-                               "item deletion" % obj.cls.name, target)
-                self.call_value(self.bind_maybe(method, obj), [key], {},
-                                target)
-            else:
-                try:
-                    del obj[key]
-                except Exception as exc:
-                    raise _Raise(exc)
+            self.del_item(obj, key, target)
         else:
             self.error("SyntaxError: cannot delete", target)
+
+    def del_item(self, obj, key, node):
+        if isinstance(obj, PyInstance):
+            method = obj.cls.lookup("__delitem__")
+            if method is None:
+                self.error("TypeError: %r object does not support "
+                           "item deletion" % obj.cls.name, node)
+            self.call_value(self.bind_maybe(method, obj), [key], {},
+                            node)
+        else:
+            try:
+                del obj[key]
+            except Exception as exc:
+                raise _Raise(exc)
 
     def lookup_name(self, name, env, node):
         # CPython scoping: locals are decided for the whole body, a

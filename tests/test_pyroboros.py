@@ -1335,6 +1335,225 @@ async def amain():
     return [x * 2 async for x in agen()]
 print(asyncio.run(amain()))
 """,
+    # bytecode widening (v0.11.0): try/except/else/finally and with
+    # run on the stack VM (handler stack for exceptions, finally
+    # bodies and __exit__ calls inlined on return/break/continue)
+    """
+def f(n):
+    try:
+        r = 10 // n
+    except ZeroDivisionError:
+        return "div0"
+    else:
+        r += 1
+    finally:
+        print("fin", n)
+    return r
+print(f(2), f(0))
+def g(n):
+    out = []
+    for i in range(n):
+        try:
+            if i % 2:
+                raise ValueError(i)
+            out.append(i)
+        except ValueError as e:
+            out.append(("odd", e.args[0]))
+        else:
+            out.append(("even", i))
+        finally:
+            out.append(("fin", i))
+    return out
+print(g(4))
+""",
+    """
+log = []
+class CM:
+    def __init__(self, name, fail=False):
+        self.name = name
+        self.fail = fail
+    def __enter__(self):
+        log.append(("enter", self.name))
+        if self.fail:
+            raise RuntimeError("enter fail")
+        return self.name
+    def __exit__(self, t, v, tb):
+        log.append(("exit", self.name,
+                    t.__name__ if t else None))
+        return t is ValueError
+def f():
+    for i in range(5):
+        try:
+            with CM("a") as a, CM("b") as b:
+                if i == 1:
+                    continue
+                if i == 2:
+                    raise ValueError("suppressed")
+                if i == 3:
+                    break
+                log.append((i, a, b))
+        finally:
+            log.append(("fin", i))
+    with CM("c"):
+        return "ret"
+print(f(), log)
+log.clear()
+def g():
+    with CM("x") as x, CM("y", True) as y:
+        log.append("body")
+try:
+    g()
+except RuntimeError as e:
+    print(e, log)
+""",
+    """
+def f():
+    e = "outer"
+    try:
+        raise ValueError("v")
+    except ValueError as e:
+        print("caught", e)
+    try:
+        print(e)
+    except UnboundLocalError:
+        print("handler name deleted")
+    try:
+        return "no"
+    finally:
+        print("finally on return")
+    return "yes"
+print(f())
+def g():
+    for i in range(3):
+        try:
+            for j in range(3):
+                return ("ret", i, j)
+        finally:
+            break
+    return "finally break wins"
+print(g())
+def h():
+    try:
+        raise KeyError("k")
+    finally:
+        raise
+try:
+    h()
+except KeyError as e:
+    print("bare raise in finally", e)
+""",
+    """
+class MyErr(Exception):
+    pass
+def f(n):
+    try:
+        if n == 0:
+            raise MyErr("mine")
+        if n == 1:
+            return [1][5]
+        return int("zz")
+    except (IndexError, ValueError) as e:
+        return type(e).__name__
+print(f(1), f(2))
+try:
+    print(f(0))
+except MyErr as e:
+    print("unmatched reraised", e)
+def g():
+    try:
+        raise ValueError("inner")
+    except ValueError as e:
+        raise MyErr("outer") from e
+try:
+    g()
+except MyErr as e:
+    print(e, type(e.__cause__).__name__, e.__suppress_context__)
+def h():
+    try:
+        raise ValueError("v")
+    except UndefinedName:
+        return "no"
+    finally:
+        print("fin")
+try:
+    h()
+except NameError:
+    print("handler type raised")
+""",
+    """
+class Box:
+    pass
+def f():
+    xs = [1, 2, 3]
+    d = {"a": 1}
+    b = Box()
+    b.v = 5
+    x = y = 10
+    del xs[0], d["a"], b.v, x, y
+    try:
+        print(x)
+    except UnboundLocalError:
+        print("x gone")
+    try:
+        del xs[10]
+    except IndexError:
+        print("index")
+    try:
+        del x
+    except UnboundLocalError:
+        print("unbound del")
+    return xs, d, hasattr(b, "v")
+print(f())
+import contextlib
+def g():
+    out = []
+    with contextlib.suppress(ValueError, KeyError):
+        raise KeyError("k")
+    out.append("suppressed")
+    with contextlib.nullcontext((1, 2)) as (p, q):
+        out.append((p, q))
+    return out
+print(g())
+""",
+    """
+def f():
+    out = []
+    i = 0
+    while i < 4:
+        i += 1
+        try:
+            if i == 2:
+                continue
+            if i == 3:
+                raise ValueError("v3")
+            out.append(i)
+        except ValueError:
+            out.append("caught")
+        finally:
+            out.append(("fin", i))
+    return out
+print(f())
+def g():
+    try:
+        raise ValueError("first")
+    finally:
+        raise KeyError("second")
+try:
+    g()
+except KeyError as e:
+    print("finally replaces", e)
+def h(n):
+    try:
+        try:
+            raise ValueError("inner")
+        except ValueError:
+            if n:
+                raise
+            return "handled"
+    except ValueError as e:
+        return ("outer", str(e))
+print(h(0), h(1))
+""",
 ]
 
 
@@ -1443,7 +1662,7 @@ class ErrorTests(unittest.TestCase):
 
 
 class BytecodeTests(unittest.TestCase):
-    def test_simple_function_uses_bytecode_try_falls_back(self):
+    def test_simple_function_uses_bytecode_nested_def_falls_back(self):
         env = pyroboros.run_source(
             "def fast(n):\n"
             "    total = 0\n"
@@ -1451,13 +1670,28 @@ class BytecodeTests(unittest.TestCase):
             "        total += i\n"
             "    return total\n"
             "def slow(n):\n"
-            "    try:\n"
+            "    def inner():\n"
             "        return n + 1\n"
-            "    except TypeError:\n"
-            "        return 0\n"
+            "    return inner()\n"
             "print(fast(5), slow(1))\n")
         self.assertIsNotNone(env.vars["fast"]._code)
         self.assertIsNone(env.vars["slow"]._code)
+
+    def test_try_with_del_use_bytecode(self):
+        env = pyroboros.run_source(
+            "import contextlib\n"
+            "def run(n):\n"
+            "    xs = [1, 2]\n"
+            "    try:\n"
+            "        with contextlib.nullcontext(n) as value:\n"
+            "            result = xs[value]\n"
+            "    except IndexError:\n"
+            "        result = -1\n"
+            "    finally:\n"
+            "        del xs\n"
+            "    return result\n"
+            "print(run(1), run(5))\n")
+        self.assertIsNotNone(env.vars["run"]._code)
 
     def test_unpacking_and_subscript_augassign_use_bytecode(self):
         env = pyroboros.run_source(
