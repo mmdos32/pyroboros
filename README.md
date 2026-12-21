@@ -28,10 +28,11 @@ Everything is hand-written in a single file, `pyroboros.py`:
    closures, classes, and its own object model.
 4. **Bytecode VM** — plain functions whose bodies fit a supported
    subset (arithmetic, calls including `*args`/`**kwargs`
-   unpacking, loops, unpacking displays, attributes, subscripts
+   unpacking, loops, unpacking displays, list/set/dict
+   comprehensions, attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (nested `def`/`class`, comprehensions,
+   outside the subset (nested `def`/`class`, generator expressions,
    `try`/`with`/`match`, generators, `async`, ...) falls back to
    the tree-walking evaluator unchanged.
 
@@ -49,7 +50,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.9.0
+## What works in v0.10.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -110,21 +111,28 @@ python3 pyroboros.py examples/demo.py
   Starred/`**` calls (`f(*args, **kwargs)`), unpacking displays
   (`[0, *xs]`, `{**d, 'y': 2}`) and subscript augmented assignment
   (`obj[key] += v`, with `obj`/`key` evaluated exactly once, also
-  on the tree-walker) run on the VM
+  on the tree-walker) run on the VM. List/set/dict comprehensions
+  are inlined on the VM too, with CPython's comprehension scope:
+  targets shadow same-named locals, never leak, only the outermost
+  iterable reads the enclosing scope, reading a target before its
+  generator binds it is `UnboundLocalError`, and a walrus inside
+  still binds the containing function. Generator expressions stay
+  lazy on the tree-walker
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
   covers a subset of plain functions; module-level code,
-  comprehensions, generators, `async` bodies and anything with
-  `try`/`with`/nested definitions still runs on the tree-walker.
+  generator expressions, generators, `async` bodies and anything
+  with `try`/`with`/nested definitions still runs on the
+  tree-walker.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-151 differential tests: every snippet must print exactly what CPython
+157 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

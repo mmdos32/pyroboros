@@ -782,7 +782,7 @@ print(tally([('a', 1), ('b', 2), ('a', 3)]))
 """,
     """
 def fallback_mix(xs):
-    # try/comprehension/lambda/nested def stay on the tree-walker;
+    # try/lambda/nested def stay on the tree-walker;
     # results must be identical either way.
     def helper(v):
         return v + 1
@@ -1206,6 +1206,135 @@ for fn in [bad_star, bad_kw, bad_list, bad_dict]:
     except TypeError:
         print("TypeError")
 """,
+    # bytecode widening (v0.10.0): list/set/dict comprehensions are
+    # inlined on the stack VM with their own scope; generator
+    # expressions and async comprehensions stay on the tree-walker
+    """
+def build(xs):
+    squares = [x * x for x in xs if x % 2 == 0]
+    pairs = [(a, b) for a in xs for b in xs if b > a]
+    table = {x: x * x for x in xs}
+    mods = sorted({x % 3 for x in xs})
+    labelled = [label + str(n) for label, n in [("a", 1), ("b", 2)]]
+    return squares, pairs, table, mods, labelled
+print(build([1, 2, 3, 4]))
+""",
+    """
+def shadow(xs):
+    x = 99
+    ys = [x * 2 for x in xs if x > 1]
+    return ys, x
+print(shadow([1, 2, 3]))
+def first_iter():
+    xs = [[1, 2], [3]]
+    return [x for x in xs]
+print(first_iter())
+def leak():
+    out = [q for q in range(3)]
+    return out, q
+try:
+    print(leak())
+except NameError:
+    print("no leak")
+def later_iter():
+    y = [7, 8]
+    return [x + y for x in [1, 2] for y in y]
+try:
+    print(later_iter())
+except UnboundLocalError:
+    print("later unbound")
+def early_if():
+    return [y for x in [1] if y for y in [2]]
+try:
+    print(early_if())
+except UnboundLocalError:
+    print("early unbound")
+""",
+    """
+def nested():
+    return [([x + 100 for x in ys], x)
+            for x in [1, 2] for ys in [[x, x + 1]]]
+print(nested())
+def flatten():
+    return [x for x in [[1, 2], [3]] for x in x]
+print(flatten())
+def grid():
+    return [[a * 10 + b for b in range(3) if b != a]
+            for a in range(3)]
+print(grid())
+def deep():
+    return {k: [v * 2 for v in vs]
+            for k, vs in [("a", [1, 2]), ("b", [3])]}
+print(deep())
+""",
+    """
+calls = []
+def probe(v):
+    calls.append(v)
+    return v
+def order():
+    return [probe(x) + probe(y)
+            for x in probe([1, 2]) if probe(x > 1)
+            for y in probe([10]) if probe(True)]
+print(order(), calls)
+def walrus():
+    total = 0
+    out = [(total := total + n) for n in range(4)]
+    evens = [n for n in range(6) if (half := n // 2) > 1]
+    return out, total, evens, half
+print(walrus())
+""",
+    """
+def bad_unpack():
+    return [a + b for a, b in [(1, 2), (3,)]]
+def bad_iter():
+    return [x for x in 5]
+def bad_elt():
+    return [10 // x for x in [2, 0]]
+def bad_key():
+    return {[x]: x for x in [1]}
+for fn in [bad_unpack, bad_iter, bad_elt, bad_key]:
+    try:
+        fn()
+    except (ValueError, TypeError, ZeroDivisionError) as e:
+        print(type(e).__name__)
+calls = []
+def probe(v):
+    calls.append(v)
+    return v
+def lazy():
+    gen = (probe(x) for x in [1, 2, 3])
+    print("before", calls)
+    print(next(gen), calls, list(gen))
+    fns = [lambda: x for x in range(3)]
+    print([f() for f in fns])
+lazy()
+""",
+    """
+factor = 100
+def outer(base):
+    scale = 10
+    def inner(xs):
+        return [x * scale + base + factor for x in xs]
+    return inner([1, 2])
+print(outer(5))
+class C:
+    vals = [1, 2, 3]
+    doubled = [v * 2 for v in vals]
+    def method(self, xs):
+        return [x + len(self.vals) for x in xs if x != 2]
+print(C.doubled, C().method([1, 2, 3]))
+def rec(n):
+    return [rec(i) for i in range(n)] if n else []
+print(rec(3))
+import asyncio
+async def agen():
+    for i in range(3):
+        yield i
+async def amain():
+    return [x * 2 async for x in agen()]
+print(asyncio.run(amain()))
+""",
 ]
 
 
@@ -1340,6 +1469,21 @@ class BytecodeTests(unittest.TestCase):
             "    return [0, *xs], {'a': 1, **{'b': 2}}\n"
             "print(run())\n")
         self.assertIsNotNone(env.vars["run"]._code)
+
+    def test_comprehensions_use_bytecode_genexp_falls_back(self):
+        env = pyroboros.run_source(
+            "def f(xs):\n"
+            "    return ([x * 2 for x in xs if x > 1],\n"
+            "            {x: x * x for x in xs},\n"
+            "            sorted({x % 2 for x in xs}))\n"
+            "def g(xs):\n"
+            "    return list(x for x in xs)\n"
+            "def h(xs):\n"
+            "    return [lambda: x for x in xs]\n"
+            "print(f([1, 2, 3]), g([4]), [fn() for fn in h([9])])\n")
+        self.assertIsNotNone(env.vars["f"]._code)
+        self.assertIsNone(env.vars["g"]._code)
+        self.assertIsNone(env.vars["h"]._code)
 
     def test_traceback_line_through_bytecode(self):
         source = ("def inner(n):\n"

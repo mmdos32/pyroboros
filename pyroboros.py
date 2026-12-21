@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 
 class PyroborosError(Exception):
@@ -1608,6 +1608,18 @@ def _contains_yield(body):
     return _contains_kind(body, ("yield", "yieldfrom"))
 
 
+def _target_names(target, out):
+    """Names bound by an assignment/for/comprehension target."""
+    if target.kind == "name":
+        out.add(target.id)
+    elif target.kind in ("tuple", "list"):
+        for elt in target.elts:
+            _target_names(
+                elt.value if elt.kind == "starred" else elt, out)
+    elif target.kind == "starred":
+        _target_names(target.value, out)
+
+
 def _analyze_scope(body, params):
     """Names bound in one function body, plus global/nonlocal names.
 
@@ -1787,11 +1799,14 @@ def _analyze_scope(body, params):
 #
 # Plain functions whose bodies fit the subset below are translated to
 # bytecode once (cached on the PyFunction) and run on a stack VM with
-# locals in numbered slots.  Anything outside the subset -- nested
-# def/class/lambda, comprehensions, try/with/match, imports, del,
-# global/nonlocal, generators, async -- falls back to
-# the tree-walking evaluator unchanged, so semantics never depend on
-# the VM being complete.  The VM reuses the evaluator's helpers
+# locals in numbered slots.  List/set/dict comprehensions are inlined
+# as loops over hidden slots (their targets keep their own scope and
+# never leak into the function).  Anything outside the subset --
+# nested def/class/lambda, generator expressions, async
+# comprehensions, try/with/match, imports, del, global/nonlocal,
+# generators, async -- falls back to the tree-walking evaluator
+# unchanged, so semantics never depend on the VM being complete.
+# The VM reuses the evaluator's helpers
 # (binary/compare/get_attr/call_value/...) for everything that is not
 # a plain int operation, which keeps dunder behaviour identical.
 # --------------------------------------------------------------------------
@@ -1857,13 +1872,18 @@ class _Code:
     __slots__ = ("instrs", "slot_of", "slot_names", "nlocals",
                  "param_slots", "simple_params")
 
-    def __init__(self, instrs, slot_of, param_slots, simple_params):
+    def __init__(self, instrs, slot_of, param_slots, simple_params,
+                 nlocals=None, hidden_names=None):
         self.instrs = instrs
         self.slot_of = slot_of
-        self.slot_names = [None] * len(slot_of)
+        # Hidden slots past the named locals hold comprehension
+        # accumulators and iteration targets.
+        self.nlocals = len(slot_of) if nlocals is None else nlocals
+        self.slot_names = [None] * self.nlocals
         for name, slot in slot_of.items():
             self.slot_names[slot] = name
-        self.nlocals = len(slot_of)
+        for slot, name in (hidden_names or {}).items():
+            self.slot_names[slot] = name
         self.param_slots = param_slots
         self.simple_params = simple_params
 
@@ -1890,6 +1910,17 @@ class _BytecodeCompiler:
         self.local_names = local_names
         self.simple_params = not params["kwonly"] and \
             not params["vararg"] and not params["kwarg"]
+        # Comprehension scopes being compiled, innermost last; each
+        # maps every target name of that comprehension to its slot.
+        self.comp_scopes = []
+        self.next_slot = len(self.slot_of)
+        self.hidden_names = {}
+
+    def alloc_slot(self, name):
+        slot = self.next_slot
+        self.next_slot += 1
+        self.hidden_names[slot] = name
+        return slot
 
     def emit(self, op, arg, line):
         self.instrs.append((op, arg, line))
@@ -1909,7 +1940,8 @@ class _BytecodeCompiler:
         self.emit(_OP_LOAD_CONST, None, line)
         self.emit(_OP_RETURN, None, line)
         return _Code(self.instrs, self.slot_of, self.param_slots,
-                     self.simple_params)
+                     self.simple_params, self.next_slot,
+                     self.hidden_names)
 
     # -- statements ---------------------------------------------------------
     def stmt(self, node):
@@ -2114,6 +2146,10 @@ class _BytecodeCompiler:
             self.emit(_OP_LOAD_CONST, node.value, line)
             return
         if kind == "name":
+            for scope in reversed(self.comp_scopes):
+                if node.id in scope:
+                    self.emit(_OP_LOAD_FAST, scope[node.id], line)
+                    return
             if node.id in self.local_names:
                 self.emit(_OP_LOAD_FAST, self.slot_of[node.id], line)
             else:
@@ -2287,6 +2323,123 @@ class _BytecodeCompiler:
                 else:
                     self.emit(_OP_LOAD_CONST, None, line)
             self.emit(_OP_BUILD_SLICE, None, line)
+            return
+        if kind in ("listcomp", "setcomp", "dictcomp"):
+            self.comprehension(node)
+            return
+        raise _VMUnsupported()
+
+    # -- comprehensions -------------------------------------------------------
+    def comprehension(self, node):
+        """Inline a list/set/dict comprehension as nested loops.
+
+        The accumulator and every iteration target live in hidden
+        slots, so targets keep the comprehension's own scope: they
+        shadow function locals of the same name inside it and never
+        leak out.  A walrus inside still binds the function local,
+        exactly like the tree-walker.  Generator expressions stay
+        lazy on the tree-walker, as do async comprehensions.
+        """
+        if any(getattr(gen, "is_async", False)
+               for gen in node.generators):
+            raise _VMUnsupported()
+        line = node.line
+        acc_slot = self.alloc_slot(".comp_acc")
+        # One hidden slot per target name for the whole
+        # comprehension, like CPython's comprehension scope: every
+        # target is a local of that scope from the start, so reading
+        # one before its generator binds it (in a later iterable or
+        # an early condition) is UnboundLocalError, not a read of
+        # the enclosing scope.
+        scope = {}
+        for gen in node.generators:
+            self.comp_target_slots(gen.target, scope)
+        build_op = {"listcomp": _OP_BUILD_LIST,
+                    "setcomp": _OP_BUILD_SET,
+                    "dictcomp": _OP_BUILD_DICT}[node.kind]
+        self.emit(build_op, 0, line)
+        self.emit(_OP_STORE_FAST, acc_slot, line)
+        self.comp_generators(node, 0, acc_slot, scope)
+        self.emit(_OP_LOAD_FAST, acc_slot, line)
+
+    def comp_generators(self, node, index, acc_slot, scope):
+        line = node.line
+        if index >= len(node.generators):
+            self.emit(_OP_LOAD_FAST, acc_slot, line)
+            if node.kind == "dictcomp":
+                self.expr(node.elt.key)
+                self.expr(node.elt.value)
+                self.emit(_OP_DICT_SET, None, line)
+            elif node.kind == "setcomp":
+                self.expr(node.elt)
+                self.emit(_OP_SET_ADD, None, line)
+            else:
+                self.expr(node.elt)
+                self.emit(_OP_LIST_APPEND, None, line)
+            self.emit(_OP_POP, None, line)
+            return
+        gen = node.generators[index]
+        # Only the outermost iterable is compiled outside the
+        # comprehension scope, so a name it shares with a target
+        # still reads the enclosing scope (the function, an outer
+        # comprehension, or a global), like CPython.  Everything
+        # after it -- conditions, later iterables, the element --
+        # sees the comprehension scope.
+        self.expr(gen.iter)
+        self.emit(_OP_GET_ITER, None, line)
+        start = self.here()
+        for_iter = self.emit(_OP_FOR_ITER, 0, line)
+        self.store_comp(gen.target, scope)
+        if index == 0:
+            self.comp_scopes.append(scope)
+        try:
+            skip_jumps = []
+            for cond in gen.ifs:
+                self.expr(cond)
+                skip_jumps.append(
+                    self.emit(_OP_POP_JUMP_IF_FALSE, 0, line))
+            self.comp_generators(node, index + 1, acc_slot, scope)
+        finally:
+            if index == 0:
+                self.comp_scopes.pop()
+        self.emit(_OP_JUMP, start, line)
+        self.patch(for_iter, self.here())
+        for jump in skip_jumps:
+            self.patch(jump, start)
+
+    def comp_target_slots(self, target, mapping):
+        if target.kind == "name":
+            if target.id not in mapping:
+                mapping[target.id] = self.alloc_slot(target.id)
+            return
+        if target.kind in ("tuple", "list"):
+            for elt in target.elts:
+                self.comp_target_slots(
+                    elt.value if elt.kind == "starred" else elt,
+                    mapping)
+            return
+        raise _VMUnsupported()
+
+    def store_comp(self, target, mapping):
+        """Store the value on top of the stack into a comprehension
+        target (names and tuples of names only)."""
+        kind = target.kind
+        line = target.line
+        if kind == "name":
+            self.emit(_OP_STORE_FAST, mapping[target.id], line)
+            return
+        if kind in ("tuple", "list"):
+            starred = [i for i, elt in enumerate(target.elts)
+                       if elt.kind == "starred"]
+            if len(starred) > 1:
+                raise _VMUnsupported()
+            self.emit(_OP_UNPACK,
+                      (len(target.elts), starred[0] if starred else -1),
+                      line)
+            for elt in target.elts:
+                self.store_comp(
+                    elt.value if elt.kind == "starred" else elt,
+                    mapping)
             return
         raise _VMUnsupported()
 
@@ -4942,7 +5095,9 @@ class Interpreter:
                 if first and current.is_class:
                     self.error("NameError: name %r is not defined" % name,
                                node)
-                if first and not current.is_comprehension:
+                if first:
+                    # Includes a comprehension target read in its own
+                    # scope before its generator binds it.
                     self.error(
                         "UnboundLocalError: cannot access local variable "
                         "%r where it is not associated with a value"
@@ -5109,6 +5264,13 @@ class Interpreter:
     def eval_comprehension(self, node, env):
         comp_env = Env(env)
         comp_env.is_comprehension = True
+        # Every target is a local of the comprehension scope from
+        # the start (only the outermost iterable runs outside it),
+        # so reading one before its generator binds it raises
+        # UnboundLocalError instead of seeing the enclosing scope.
+        comp_env.local_names = set()
+        for gen in node.generators:
+            _target_names(gen.target, comp_env.local_names)
         results = []
 
         def walk(index, emit):
