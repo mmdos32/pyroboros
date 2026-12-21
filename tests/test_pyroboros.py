@@ -1116,6 +1116,96 @@ class Plain:
                 if hasattr(item, "__name__") else item)
 print(Plain[int])
 """,
+    # bytecode widening (v0.9.0): starred/** calls, unpacking
+    # displays and subscript augassign now run on the stack VM
+    """
+def add(a, b, c=0):
+    return a + b + c
+def run():
+    xs = [1, 2]
+    kw = {"c": 10}
+    print(add(*xs, **kw), add(1, *[2], c=3), add(*[1, 2], **{}))
+    print(add(*range(2), **{"c": 5}))
+    parts = ["x", "y"]
+    print("-".join([*parts, "z"]), max(*[3, 9, 4]))
+run()
+""",
+    """
+def target(a, b=2, *rest, scale=1, **kw):
+    return (a + b + sum(rest)) * scale, sorted(kw.items())
+def wrap(*args, **kwargs):
+    return target(*args, **kwargs)
+print(wrap(1, 2, 3, 4, scale=10, x=5))
+print(wrap(*[7], **{"b": 8, "scale": 2}))
+""",
+    """
+calls = []
+def probe(x):
+    calls.append(x)
+    return x
+def build():
+    xs = [probe(1), *probe([2, 3]), probe(4)]
+    pair = (probe(5), *[6, 7])
+    bag = sorted({1, *[2, 2, 3], 4})
+    d = {"a": probe(8), **{"b": 9, "a": 10}, "c": 11}
+    return xs, pair, bag, d
+print(build())
+print(calls)
+print([*range(3), *"ab"], {**{"x": 1}, "y": 2})
+""",
+    """
+calls = []
+def key(i):
+    calls.append(i)
+    return i
+def bump():
+    xs = [10, 20, 30]
+    xs[key(1)] += 5
+    d = {"n": [1]}
+    alias = d["n"]
+    d["n"] += [2]
+    xs[0:1] += [99]
+    grid = [[1, 2], [3, 4]]
+    grid[1][0] *= 10
+    return xs, d, alias, grid
+print(bump())
+print(calls)
+ys = [1]
+ys[key(0)] += 10
+print(ys, calls)
+""",
+    """
+class Bag:
+    def __init__(self, items):
+        self.items = items
+    def __iter__(self):
+        return iter(self.items)
+def collect(*args, **kw):
+    return list(args), sorted(kw.items())
+def run():
+    bag = Bag([1, 2, 3])
+    print(collect(*bag, **{"z": 26}))
+    print([0, *bag, 4], tuple([*bag]))
+    print(sorted([*"cab"], **{"reverse": True}))
+run()
+""",
+    """
+def add(a, b):
+    return a + b
+def bad_star():
+    return add(*5)
+def bad_kw():
+    return add(**[("a", 1)])
+def bad_list():
+    return [*5]
+def bad_dict():
+    return {**5}
+for fn in [bad_star, bad_kw, bad_list, bad_dict]:
+    try:
+        fn()
+    except TypeError:
+        print("TypeError")
+""",
 ]
 
 
@@ -1239,6 +1329,17 @@ class BytecodeTests(unittest.TestCase):
             "print(fast(5), slow(1))\n")
         self.assertIsNotNone(env.vars["fast"]._code)
         self.assertIsNone(env.vars["slow"]._code)
+
+    def test_unpacking_and_subscript_augassign_use_bytecode(self):
+        env = pyroboros.run_source(
+            "def add(a, b, c=0):\n"
+            "    return a + b + c\n"
+            "def run():\n"
+            "    xs = [1, 2]\n"
+            "    xs[0] += add(*xs, **{'c': 10})\n"
+            "    return [0, *xs], {'a': 1, **{'b': 2}}\n"
+            "print(run())\n")
+        self.assertIsNotNone(env.vars["run"]._code)
 
     def test_traceback_line_through_bytecode(self):
         source = ("def inner(n):\n"

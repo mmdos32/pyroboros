@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 
 class PyroborosError(Exception):
@@ -1789,7 +1789,7 @@ def _analyze_scope(body, params):
 # bytecode once (cached on the PyFunction) and run on a stack VM with
 # locals in numbered slots.  Anything outside the subset -- nested
 # def/class/lambda, comprehensions, try/with/match, imports, del,
-# global/nonlocal, starred calls, generators, async -- falls back to
+# global/nonlocal, generators, async -- falls back to
 # the tree-walking evaluator unchanged, so semantics never depend on
 # the VM being complete.  The VM reuses the evaluator's helpers
 # (binary/compare/get_attr/call_value/...) for everything that is not
@@ -1833,6 +1833,15 @@ _OP_FORMAT_VALUE = 33
 _OP_RAISE_VALUE = 34
 _OP_RAISE_RERAISE = 35
 _OP_RAISE_ASSERT = 36
+_OP_CALL_EX = 37
+_OP_LIST_APPEND = 38
+_OP_LIST_EXTEND = 39
+_OP_SET_ADD = 40
+_OP_SET_UPDATE = 41
+_OP_DICT_SET = 42
+_OP_DICT_UPDATE = 43
+_OP_LIST_TO_TUPLE = 44
+_OP_DUP_TWO = 45
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2079,10 +2088,22 @@ class _BytecodeCompiler:
             self.emit(_OP_AUGMENTED, node.op, line)
             self.emit(_OP_STORE_ATTR, target.attr, line)
             return
-        # Subscript augassign (obj[key] += value) stays on the
-        # tree-walker for now; the rest of the function still runs
-        # there too, unchanged.
-        raise _VMUnsupported()
+        if target.kind == "subscript":
+            # Evaluate obj and key exactly once (like CPython):
+            # [obj, key] -> DUP_TWO -> BINARY_SUBSCR leaves
+            # [obj, key, current]; after the augmented op the stack
+            # is [obj, key, result], and two ROT_THREEs reorder it
+            # to [key, result, obj] for STORE_SUBSCR.
+            self.expr(target.value)
+            self.expr(target.slice)
+            self.emit(_OP_DUP_TWO, None, line)
+            self.emit(_OP_BINARY_SUBSCR, None, line)
+            self.expr(node.value)
+            self.emit(_OP_AUGMENTED, node.op, line)
+            self.emit(_OP_ROT_THREE, None, line)
+            self.emit(_OP_ROT_THREE, None, line)
+            self.emit(_OP_STORE_SUBSCR, None, line)
+            return
         raise _VMUnsupported()
 
     # -- expressions ----------------------------------------------------------
@@ -2106,18 +2127,49 @@ class _BytecodeCompiler:
             self.emit(_OP_STORE_FAST, self.slot_of[node.target], line)
             return
         if kind in ("list", "tuple", "set"):
+            if any(elt.kind == "starred" for elt in node.elts):
+                # Build incrementally so starred elements splice in
+                # at their position, in evaluation order.
+                if kind == "set":
+                    self.emit(_OP_BUILD_SET, 0, line)
+                    for elt in node.elts:
+                        if elt.kind == "starred":
+                            self.expr(elt.value)
+                            self.emit(_OP_SET_UPDATE, None, line)
+                        else:
+                            self.expr(elt)
+                            self.emit(_OP_SET_ADD, None, line)
+                else:
+                    self.emit(_OP_BUILD_LIST, 0, line)
+                    for elt in node.elts:
+                        if elt.kind == "starred":
+                            self.expr(elt.value)
+                            self.emit(_OP_LIST_EXTEND, None, line)
+                        else:
+                            self.expr(elt)
+                            self.emit(_OP_LIST_APPEND, None, line)
+                    if kind == "tuple":
+                        self.emit(_OP_LIST_TO_TUPLE, None, line)
+                return
             for elt in node.elts:
-                if elt.kind == "starred":
-                    raise _VMUnsupported()
                 self.expr(elt)
             op = {"list": _OP_BUILD_LIST, "tuple": _OP_BUILD_TUPLE,
                   "set": _OP_BUILD_SET}[kind]
             self.emit(op, len(node.elts), line)
             return
         if kind == "dict":
+            if any(key_node is None for key_node in node.keys):
+                self.emit(_OP_BUILD_DICT, 0, line)
+                for key_node, value_node in zip(node.keys, node.values):
+                    if key_node is None:
+                        self.expr(value_node)
+                        self.emit(_OP_DICT_UPDATE, None, line)
+                    else:
+                        self.expr(key_node)
+                        self.expr(value_node)
+                        self.emit(_OP_DICT_SET, None, line)
+                return
             for key_node, value_node in zip(node.keys, node.values):
-                if key_node is None:
-                    raise _VMUnsupported()
                 self.expr(key_node)
                 self.expr(value_node)
             self.emit(_OP_BUILD_DICT, len(node.keys), line)
@@ -2184,15 +2236,37 @@ class _BytecodeCompiler:
             self.patch(jump_end, self.here())
             return
         if kind == "call":
+            if any(arg_node.kind == "starred" for arg_node in node.args) \
+                    or any(name is None for name, _v in node.kwargs):
+                # f(*args, **kwargs): build the argument list and
+                # keyword dict incrementally, in evaluation order,
+                # then CALL_EX.  Later keywords overwrite earlier
+                # ones, exactly like the tree-walker.
+                self.expr(node.func)
+                self.emit(_OP_BUILD_LIST, 0, line)
+                for arg_node in node.args:
+                    if arg_node.kind == "starred":
+                        self.expr(arg_node.value)
+                        self.emit(_OP_LIST_EXTEND, None, line)
+                    else:
+                        self.expr(arg_node)
+                        self.emit(_OP_LIST_APPEND, None, line)
+                self.emit(_OP_BUILD_DICT, 0, line)
+                for name, value_node in node.kwargs:
+                    if name is None:
+                        self.expr(value_node)
+                        self.emit(_OP_DICT_UPDATE, None, line)
+                    else:
+                        self.emit(_OP_LOAD_CONST, name, line)
+                        self.expr(value_node)
+                        self.emit(_OP_DICT_SET, None, line)
+                self.emit(_OP_CALL_EX, None, line)
+                return
             self.expr(node.func)
             for arg_node in node.args:
-                if arg_node.kind == "starred":
-                    raise _VMUnsupported()
                 self.expr(arg_node)
             kw_names = []
             for name, value_node in node.kwargs:
-                if name is None:
-                    raise _VMUnsupported()
                 kw_names.append(name)
                 self.expr(value_node)
             self.emit(_OP_CALL, (len(node.args), tuple(kw_names)), line)
@@ -3520,6 +3594,25 @@ class Interpreter:
                             value, env)
             return None
         if kind == "augassign":
+            # Attribute/subscript targets are evaluated exactly
+            # once, like CPython (obj[key] += v must not re-run the
+            # obj/key expressions when storing).
+            target = node.target
+            if target.kind == "attr":
+                obj = self.evaluate(target.value, env)
+                current = self.get_attr(obj, target.attr, node)
+                value = self.evaluate(node.value, env)
+                result = self.augmented(node.op, current, value, node)
+                self.set_attr(obj, target.attr, result, node)
+                return None
+            if target.kind == "subscript":
+                obj = self.evaluate(target.value, env)
+                key = self.evaluate(target.slice, env)
+                current = self.get_item(obj, key, node)
+                value = self.evaluate(node.value, env)
+                result = self.augmented(node.op, current, value, node)
+                self.set_item(obj, key, result, node)
+                return None
             current = self.evaluate(node.target, env)
             value = self.evaluate(node.value, env)
             result = self.augmented(node.op, current, value, node)
@@ -4413,6 +4506,35 @@ class Interpreter:
                 raise _Raise(self.exception_stack[-1])
             elif op == _OP_RAISE_ASSERT:
                 raise _Raise(AssertionError(pop()))
+            elif op == _OP_CALL_EX:
+                kwargs = pop()
+                call_args = pop()
+                func = pop()
+                if type(func) is PyFunction:
+                    push(self.call_function(func, call_args,
+                                                    kwargs, None))
+                else:
+                    push(self.call_value(func, call_args,
+                                                 kwargs, None))
+            elif op == _OP_LIST_APPEND:
+                stack[-2].append(pop())
+            elif op == _OP_LIST_EXTEND:
+                stack[-2].extend(self.iterate(pop(), None))
+            elif op == _OP_SET_ADD:
+                stack[-2].add(pop())
+            elif op == _OP_SET_UPDATE:
+                stack[-2].update(self.iterate(pop(), None))
+            elif op == _OP_DICT_SET:
+                value = pop()
+                key = pop()
+                stack[-1][key] = value
+            elif op == _OP_DICT_UPDATE:
+                stack[-2].update(pop())
+            elif op == _OP_LIST_TO_TUPLE:
+                stack[-1] = tuple(stack[-1])
+            elif op == _OP_DUP_TWO:
+                push(stack[-2])
+                push(stack[-2])
             else:
                 self.error("unsupported bytecode %r" % (op,), None)
 

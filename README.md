@@ -27,9 +27,10 @@ Everything is hand-written in a single file, `pyroboros.py`:
 3. **Evaluator** — tree-walking interpreter with lexical scoping,
    closures, classes, and its own object model.
 4. **Bytecode VM** — plain functions whose bodies fit a supported
-   subset (arithmetic, calls, loops, unpacking, attributes,
-   subscripts, f-strings, ...) are translated once to bytecode and
-   run on a stack machine with locals in numbered slots. Anything
+   subset (arithmetic, calls including `*args`/`**kwargs`
+   unpacking, loops, unpacking displays, attributes, subscripts
+   including `obj[key] += ...`, f-strings, ...) are translated
+   once to bytecode and run on a stack machine with locals in numbered slots. Anything
    outside the subset (nested `def`/`class`, comprehensions,
    `try`/`with`/`match`, generators, `async`, ...) falls back to
    the tree-walking evaluator unchanged.
@@ -48,7 +49,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.8.0
+## What works in v0.9.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -105,7 +106,11 @@ python3 pyroboros.py examples/demo.py
 - A bytecode compiler + stack VM for plain functions in the
   supported subset (roughly 2x faster than the tree-walker alone
   on `fib`/loop benchmarks), with automatic fallback for the rest;
-  tracebacks keep exact file/line/function through VM frames
+  tracebacks keep exact file/line/function through VM frames.
+  Starred/`**` calls (`f(*args, **kwargs)`), unpacking displays
+  (`[0, *xs]`, `{**d, 'y': 2}`) and subscript augmented assignment
+  (`obj[key] += v`, with `obj`/`key` evaluated exactly once, also
+  on the tree-walker) run on the VM
 
 ## Honest limitations
 
@@ -119,7 +124,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-145 differential tests: every snippet must print exactly what CPython
+151 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
