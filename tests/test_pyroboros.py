@@ -1554,6 +1554,185 @@ def h(n):
         return ("outer", str(e))
 print(h(0), h(1))
 """,
+    # bytecode widening (v0.12.0): imports and global/nonlocal
+    # inside plain functions run on the VM
+    """
+def f():
+    import math
+    import os.path
+    import os.path as path
+    from math import sqrt, pi
+    from collections import Counter
+    return (math.floor(3.7), os.path.basename("/a/b.txt"),
+            path.join("a", "b"), sqrt(16), round(pi, 2),
+            Counter("aab")["a"])
+print(f())
+def g():
+    out = []
+    for name in ["math", "no_such_module_xyz"]:
+        try:
+            if name == "math":
+                import math as mod
+            else:
+                import no_such_module_xyz as mod
+            out.append(mod.floor(1.9))
+        except ModuleNotFoundError:
+            out.append("missing")
+        finally:
+            out.append("fin")
+    return out
+print(g())
+""",
+    """
+import contextlib
+counter = 0
+def bump():
+    global counter, created, a, b, i, w
+    counter += 1
+    created = counter * 10
+    a, b = 1, 2
+    for i in range(3):
+        pass
+    with contextlib.nullcontext(9) as w:
+        pass
+    return (counter := counter + w)
+print(bump(), counter, created, a, b, i, w)
+def clear():
+    global created
+    del created
+clear()
+try:
+    print(created)
+except NameError:
+    print("created deleted")
+""",
+    """
+def outer():
+    count = 0
+    def inc():
+        nonlocal count
+        count += 1
+        return count
+    def get():
+        return count
+    def reset():
+        nonlocal count
+        del count
+    def revive(value):
+        nonlocal count
+        count = value
+    return inc, get, reset, revive
+inc, get, reset, revive = outer()
+print(inc(), inc(), get())
+reset()
+try:
+    print(get())
+except NameError:
+    print("deleted")
+revive(10)
+print(get(), inc())
+""",
+    """
+def load():
+    global math
+    import math
+    from xml import etree
+    from dataclasses import dataclass
+    return etree, dataclass
+etree, dataclass = load()
+print(math.floor(2.9), etree.__name__)
+@dataclass
+class Point:
+    x: int
+    y: int = 5
+print(Point(1), Point(1, 2))
+def outer():
+    mod = None
+    def load_local():
+        nonlocal mod
+        import math as mod
+        return mod.floor(3.7)
+    print(load_local(), mod.ceil(0.1))
+outer()
+""",
+    """
+e = "outer"
+def f():
+    global e
+    try:
+        raise ValueError("v")
+    except ValueError as e:
+        print("in", e)
+    try:
+        print("after", e)
+    except NameError:
+        print("after gone")
+f()
+try:
+    print(e)
+except NameError:
+    print("e deleted")
+def g():
+    global e
+    try:
+        raise ValueError("v")
+    except ValueError as e:
+        return str(e)
+print(g())
+try:
+    print(e)
+except NameError:
+    print("gone after return")
+def outer():
+    err = "outer"
+    def h():
+        nonlocal err
+        try:
+            raise ValueError("v")
+        except ValueError as err:
+            print("in", err)
+            raise RuntimeError("again")
+    try:
+        h()
+    except RuntimeError:
+        print("caught again")
+    try:
+        print(err)
+    except NameError:
+        print("err deleted")
+outer()
+def gen():
+    global e
+    try:
+        raise ValueError("v")
+    except ValueError as e:
+        yield str(e)
+print(list(gen()))
+try:
+    print(e)
+except NameError:
+    print("gen e deleted")
+""",
+    """
+calls = 0
+class Svc:
+    def run(self, x):
+        global calls
+        import math
+        from math import ceil
+        calls += 1
+        return math.floor(x), ceil(x)
+svc = Svc()
+print(svc.run(2.9), svc.run(3.1), calls)
+cache = {}
+def fib(n):
+    global calls
+    calls += 1
+    if n not in cache:
+        cache[n] = n if n < 2 else fib(n - 1) + fib(n - 2)
+    return cache[n]
+print(fib(10), calls)
+""",
 ]
 
 
@@ -1692,6 +1871,27 @@ class BytecodeTests(unittest.TestCase):
             "    return result\n"
             "print(run(1), run(5))\n")
         self.assertIsNotNone(env.vars["run"]._code)
+
+    def test_imports_and_global_nonlocal_use_bytecode(self):
+        env = pyroboros.run_source(
+            "counter = 0\n"
+            "def bump():\n"
+            "    global counter\n"
+            "    import math\n"
+            "    from math import floor\n"
+            "    counter += floor(1.9)\n"
+            "    return math.ceil(0.1), counter\n"
+            "def outer():\n"
+            "    count = 0\n"
+            "    def inc():\n"
+            "        nonlocal count\n"
+            "        count += 1\n"
+            "        return count\n"
+            "    return inc\n"
+            "inc = outer()\n"
+            "print(bump(), inc(), inc())\n")
+        self.assertIsNotNone(env.vars["bump"]._code)
+        self.assertIsNotNone(env.vars["inc"]._code)
 
     def test_unpacking_and_subscript_augassign_use_bytecode(self):
         env = pyroboros.run_source(

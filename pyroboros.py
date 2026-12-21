@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 
 
 class PyroborosError(Exception):
@@ -1808,8 +1808,12 @@ def _analyze_scope(body, params):
 # compiled handler/finally code (or calls __exit__ and honours
 # suppression), while return/break/continue compile the finally body
 # and __exit__ call inline on their way out, exactly like CPython.
+# Imports and global/nonlocal names run on the VM too: imported
+# values land in the same slots (or the module/enclosing namespace
+# for a global/nonlocal target), and global/nonlocal reads and
+# writes go through the same Env helpers as the tree-walker.
 # Anything outside the subset -- nested def/class/lambda, generator
-# expressions, async comprehensions, match, imports, global/nonlocal,
+# expressions, async comprehensions, match, star imports,
 # generators, async -- falls back to the tree-walking evaluator
 # unchanged, so semantics never depend on the VM being complete.
 # The VM reuses the evaluator's helpers
@@ -1878,6 +1882,12 @@ _OP_DEL_ATTR = 57
 _OP_DEL_SUBSCR = 58
 _OP_INSTANTIATE_EXC = 59
 _OP_RAISE_FROM = 60
+_OP_IMPORT = 61
+_OP_IMPORT_FROM = 62
+_OP_STORE_GLOBAL = 63
+_OP_STORE_NONLOCAL = 64
+_OP_DEL_GLOBAL = 65
+_OP_DEL_NONLOCAL = 66
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -1910,7 +1920,10 @@ class _Code:
 
 
 class _BytecodeCompiler:
-    def __init__(self, params, local_names):
+    def __init__(self, params, local_names, global_names=(),
+                 nonlocal_names=()):
+        self.global_names = set(global_names)
+        self.nonlocal_names = set(nonlocal_names)
         self.instrs = []
         self.loops = []
         self.slot_of = {}
@@ -1971,6 +1984,27 @@ class _BytecodeCompiler:
     def here(self):
         return len(self.instrs)
 
+    def store_name(self, name, line):
+        """Store the value on top of the stack into a plain name,
+        honouring a global/nonlocal declaration for it."""
+        if name in self.global_names:
+            self.emit(_OP_STORE_GLOBAL, name, line)
+        elif name in self.nonlocal_names:
+            self.emit(_OP_STORE_NONLOCAL, name, line)
+        elif name in self.slot_of:
+            self.emit(_OP_STORE_FAST, self.slot_of[name], line)
+        else:
+            raise _VMUnsupported()
+
+    def load_name(self, name, line):
+        """Load a plain name: a slot for a local, otherwise the
+        Env lookup (global/nonlocal/free/builtin), like the
+        tree-walker."""
+        if name in self.local_names:
+            self.emit(_OP_LOAD_FAST, self.slot_of[name], line)
+        else:
+            self.emit(_OP_LOAD_NAME, name, line)
+
     def build(self, body):
         for stmt in body:
             self.stmt(stmt)
@@ -2002,9 +2036,7 @@ class _BytecodeCompiler:
             # Function-local annotations are not evaluated (CPython).
             if node.value is not None:
                 self.expr(node.value)
-                if node.target not in self.slot_of:
-                    raise _VMUnsupported()
-                self.emit(_OP_STORE_FAST, self.slot_of[node.target], line)
+                self.store_name(node.target, line)
             return
         if kind == "augassign":
             self.augassign(node)
@@ -2143,6 +2175,26 @@ class _BytecodeCompiler:
             for target in node.targets:
                 self.delete_target(target)
             return
+        if kind in ("global", "nonlocal"):
+            # Scope was decided by _analyze_scope; nothing to run.
+            return
+        if kind == "import":
+            for dotted, alias in node.names:
+                # Without an alias CPython binds the top-level
+                # package; with one it binds the submodule itself.
+                self.emit(_OP_IMPORT, (dotted, alias is None), line)
+                self.store_name(alias or dotted.split(".")[0], line)
+            return
+        if kind == "fromimport":
+            if node.star:
+                # Star imports bind names the compiler cannot see
+                # (and CPython rejects them in a function anyway);
+                # keep the tree-walker's behaviour for them.
+                raise _VMUnsupported()
+            for name, alias in node.names:
+                self.emit(_OP_IMPORT_FROM, (node.module, name), line)
+                self.store_name(alias or name, line)
+            return
         raise _VMUnsupported()
 
     # -- try / with / del -----------------------------------------------------
@@ -2241,18 +2293,30 @@ class _BytecodeCompiler:
                     next_jump = self.emit(_OP_POP_JUMP_IF_FALSE, 0,
                                           handler.line)
                 if handler.name:
-                    if handler.name not in self.slot_of:
+                    # The handler name is bound in its declared
+                    # namespace (local slot, global or nonlocal)
+                    # and deleted from there when the handler
+                    # exits, like CPython.  The descriptor carries
+                    # enough for the VM to delete it on every exit
+                    # path, including exception unwinding.
+                    if handler.name in self.global_names:
+                        binding = (-1, "global", handler.name)
+                    elif handler.name in self.nonlocal_names:
+                        binding = (-1, "nonlocal", handler.name)
+                    elif handler.name in self.slot_of:
+                        binding = (self.slot_of[handler.name],
+                                   "local", handler.name)
+                    else:
                         raise _VMUnsupported()
-                    name_slot = self.slot_of[handler.name]
                     self.emit(_OP_LOAD_FAST, exc_slot, handler.line)
-                    self.emit(_OP_STORE_FAST, name_slot, handler.line)
+                    self.store_name(handler.name, handler.line)
                 else:
-                    name_slot = -1
-                self.emit(_OP_PUSH_EXC, (exc_slot, name_slot),
+                    binding = (-1, None, None)
+                self.emit(_OP_PUSH_EXC, (exc_slot, binding),
                           handler.line)
                 if has_finally:
                     self.cleanups.append(finally_frame)
-                self.cleanups.append(("handler", name_slot,
+                self.cleanups.append(("handler", binding,
                                       handler.line))
                 for stmt in handler.body:
                     self.stmt(stmt)
@@ -2261,7 +2325,7 @@ class _BytecodeCompiler:
                     self.cleanups.pop()
                 # The handler name is deleted before the finally
                 # body runs, like CPython.
-                self.emit(_OP_POP_EXC, name_slot, handler.line)
+                self.emit(_OP_POP_EXC, binding, handler.line)
                 if has_finally:
                     self.emit(_OP_POP_HANDLER, None, line)
                     end_jumps.append(self.emit(_OP_JUMP,
@@ -2319,9 +2383,14 @@ class _BytecodeCompiler:
         kind = target.kind
         line = target.line
         if kind == "name":
-            if target.id not in self.slot_of:
+            if target.id in self.global_names:
+                self.emit(_OP_DEL_GLOBAL, target.id, line)
+            elif target.id in self.nonlocal_names:
+                self.emit(_OP_DEL_NONLOCAL, target.id, line)
+            elif target.id in self.slot_of:
+                self.emit(_OP_DEL_FAST, self.slot_of[target.id], line)
+            else:
                 raise _VMUnsupported()
-            self.emit(_OP_DEL_FAST, self.slot_of[target.id], line)
             return
         if kind == "attr":
             self.expr(target.value)
@@ -2343,9 +2412,7 @@ class _BytecodeCompiler:
         kind = target.kind
         line = target.line
         if kind == "name":
-            if target.id not in self.slot_of:
-                raise _VMUnsupported()
-            self.emit(_OP_STORE_FAST, self.slot_of[target.id], line)
+            self.store_name(target.id, line)
             return
         if kind in ("tuple", "list"):
             starred = [i for i, elt in enumerate(target.elts)
@@ -2377,12 +2444,10 @@ class _BytecodeCompiler:
         target = node.target
         line = node.line
         if target.kind == "name":
-            if target.id not in self.slot_of:
-                raise _VMUnsupported()
-            self.emit(_OP_LOAD_FAST, self.slot_of[target.id], line)
+            self.load_name(target.id, line)
             self.expr(node.value)
             self.emit(_OP_AUGMENTED, node.op, line)
-            self.emit(_OP_STORE_FAST, self.slot_of[target.id], line)
+            self.store_name(target.id, line)
             return
         if target.kind == "attr":
             self.expr(target.value)
@@ -2422,17 +2487,14 @@ class _BytecodeCompiler:
                 if node.id in scope:
                     self.emit(_OP_LOAD_FAST, scope[node.id], line)
                     return
-            if node.id in self.local_names:
-                self.emit(_OP_LOAD_FAST, self.slot_of[node.id], line)
-            else:
-                self.emit(_OP_LOAD_NAME, node.id, line)
+            self.load_name(node.id, line)
             return
         if kind == "namedexpr":
-            if node.target not in self.slot_of:
-                raise _VMUnsupported()
+            # A walrus binds the containing function (even inside a
+            # comprehension), honouring global/nonlocal.
             self.expr(node.value)
             self.emit(_OP_DUP, None, line)
-            self.emit(_OP_STORE_FAST, self.slot_of[node.target], line)
+            self.store_name(node.target, line)
             return
         if kind in ("list", "tuple", "set"):
             if any(elt.kind == "starred" for elt in node.elts):
@@ -2721,10 +2783,11 @@ def _build_bytecode(func):
     tree-walking evaluator."""
     if func.is_generator or func.is_async:
         return None
-    if func.local_names is None or func.global_names or \
-            func.nonlocal_names:
+    if func.local_names is None:
         return None
-    compiler = _BytecodeCompiler(func.params, func.local_names)
+    compiler = _BytecodeCompiler(func.params, func.local_names,
+                                 func.global_names,
+                                 func.nonlocal_names)
     try:
         return compiler.build(func.body)
     except _VMUnsupported:
@@ -4224,10 +4287,12 @@ class Interpreter:
             for dotted, alias in node.names:
                 module = self.import_module(dotted, node)
                 if alias:
-                    env.vars[alias] = module
+                    self.assign(Node("name", node.line, id=alias),
+                                module, env)
                 else:
                     top = dotted.split(".")[0]
-                    env.vars[top] = self.import_module(top, node)
+                    self.assign(Node("name", node.line, id=top),
+                                self.import_module(top, node), env)
             return None
         if kind == "fromimport":
             module = self.import_module(node.module, node) \
@@ -4246,7 +4311,8 @@ class Interpreter:
                     value = self.import_module(
                         (node.module + "." + name) if node.module else name,
                         node)
-                env.vars[alias or name] = value
+                self.assign(Node("name", node.line,
+                                 id=alias or name), value, env)
             return None
         self.error("unsupported statement %r" % kind, node)
 
@@ -4507,14 +4573,26 @@ class Interpreter:
                 matched = self.exception_matches(value, exc_type)
             if matched:
                 if handler.name:
-                    env.vars[handler.name] = value
+                    # Bind (and later delete) in the declared
+                    # namespace: a global/nonlocal handler name
+                    # lives there, not in this frame, like CPython.
+                    self.assign(Node("name", handler.line,
+                                     id=handler.name), value, env)
                 self.exception_stack.append(value)
                 try:
                     self.exec_body(handler.body, env)
                 finally:
                     self.exception_stack.pop()
                     if handler.name:
-                        env.vars.pop(handler.name, None)
+                        if handler.name in env.global_names:
+                            env.root().vars.pop(handler.name, None)
+                        elif handler.name in env.nonlocal_names:
+                            outer = self._nonlocal_env(
+                                env, handler.name)
+                            if outer is not None:
+                                outer.vars.pop(handler.name, None)
+                        else:
+                            env.vars.pop(handler.name, None)
                 return
         raise _Raise(value)
 
@@ -4669,6 +4747,8 @@ class Interpreter:
         if env is None:
             env = Env(func.closure)
             env.local_names = func.local_names
+            env.global_names = set(func.global_names)
+            env.nonlocal_names = set(func.nonlocal_names)
             func._vm_env = env
         return env
 
@@ -4701,9 +4781,22 @@ class Interpreter:
                 # Unwind to the innermost handler/finally/with entry
                 # (or re-raise out of the function if there is none).
                 pc = self._vm_unwind(exc, handlers, stack, slots,
-                                     frame)
+                                     env, frame)
 
-    def _vm_unwind(self, exc, handlers, stack, slots, frame):
+    def _delete_handler_binding(self, binding, slots, env):
+        """Delete an except-handler name from the namespace it was
+        bound in; tolerant if the body already deleted it."""
+        slot, scope, name = binding
+        if scope == "local":
+            slots[slot] = _UNBOUND
+        elif scope == "global":
+            env.root().vars.pop(name, None)
+        elif scope == "nonlocal":
+            outer = self._nonlocal_env(env, name)
+            if outer is not None:
+                outer.vars.pop(name, None)
+
+    def _vm_unwind(self, exc, handlers, stack, slots, env, frame):
         """Route an exception through the VM handler stack.
 
         Returns the pc to resume at (handler dispatch, finally body,
@@ -4723,8 +4816,7 @@ class Interpreter:
             kind = entry[0]
             if kind == "handler":
                 self.exception_stack.pop()
-                if entry[1] >= 0:
-                    slots[entry[1]] = _UNBOUND
+                self._delete_handler_binding(entry[1], slots, env)
                 continue
             if kind == "exc_stack":
                 if entry[1]:
@@ -5117,8 +5209,7 @@ class Interpreter:
             elif op == _OP_POP_EXC:
                 handlers.pop()
                 self.exception_stack.pop()
-                if arg >= 0:
-                    slots[arg] = _UNBOUND
+                self._delete_handler_binding(arg, slots, env)
             elif op == _OP_POP_EXC_STACK:
                 if handlers.pop()[1]:
                     self.exception_stack.pop()
@@ -5160,6 +5251,47 @@ class Interpreter:
                     except Exception:
                         pass
                 raise _Raise(value)
+            elif op == _OP_IMPORT:
+                dotted, bind_top = arg
+                module = self.import_module(dotted, None)
+                if bind_top:
+                    module = self.import_module(
+                        dotted.split(".")[0], None)
+                push(module)
+            elif op == _OP_IMPORT_FROM:
+                module_name, name = arg
+                module = self.import_module(module_name, None) \
+                    if module_name else None
+                try:
+                    value = self.get_attr(module, name, None)
+                except (PyroborosError, _Raise):
+                    # Maybe a submodule: from package import sub
+                    value = self.import_module(
+                        (module_name + "." + name) if module_name
+                        else name, None)
+                push(value)
+            elif op == _OP_STORE_GLOBAL:
+                env.root().vars[arg] = pop()
+            elif op == _OP_STORE_NONLOCAL:
+                outer = self._nonlocal_env(env, arg)
+                if outer is None:
+                    self.error("SyntaxError: no binding for "
+                               "nonlocal %r" % arg, None)
+                outer.vars[arg] = pop()
+            elif op == _OP_DEL_GLOBAL:
+                root = env.root()
+                if arg not in root.vars:
+                    self.error("NameError: name %r is not defined"
+                               % arg, None)
+                del root.vars[arg]
+            elif op == _OP_DEL_NONLOCAL:
+                outer = self._nonlocal_env(env, arg)
+                if outer is None or arg not in outer.vars:
+                    self.error(
+                        "NameError: cannot access free variable %r "
+                        "where it is not associated with a value in "
+                        "enclosing scope" % arg, None)
+                del outer.vars[arg]
             else:
                 self.error("unsupported bytecode %r" % (op,), None)
 

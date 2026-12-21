@@ -30,7 +30,7 @@ Everything is hand-written in a single file, `pyroboros.py`:
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
    comprehensions, `try`/`except`/`else`/`finally`, `with`, `del`,
-   attributes, subscripts
+   imports, `global`/`nonlocal`, attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
    outside the subset (nested `def`/`class`, generator expressions,
@@ -51,7 +51,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.11.0
+## What works in v0.12.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -127,7 +127,14 @@ python3 pyroboros.py examples/demo.py
   handler name is deleted before the finally body runs, and a
   bare `raise` in a finally re-raises the pending exception, all
   like CPython. `del` (name/attribute/item) and
-  `raise ... from ...` are on the VM as well
+  `raise ... from ...` are on the VM as well. Imports inside
+  functions (`import os.path`, `import x as y`,
+  `from x import y`, including local modules and the
+  `dataclasses` shim) and `global`/`nonlocal` reads, writes and
+  `del` run on the VM too; an `except ... as e` name declared
+  `global`/`nonlocal` is bound and deleted in that namespace on
+  every exit path, like CPython (also fixed on the tree-walker).
+  Star imports stay on the tree-walker.
 
 ## Honest limitations
 
@@ -142,7 +149,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-163 differential tests: every snippet must print exactly what CPython
+169 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
