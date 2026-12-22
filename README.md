@@ -30,10 +30,11 @@ Everything is hand-written in a single file, `pyroboros.py`:
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
    comprehensions, `try`/`except`/`else`/`finally`, `with`, `del`,
-   imports, `global`/`nonlocal`, `match`, attributes, subscripts
+   imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`,
+   attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (nested `def`/`class`, generator expressions,
+   outside the subset (nested `class`, generator expressions,
    generators, `async`, ...) falls back to
    the tree-walking evaluator unchanged.
 
@@ -51,7 +52,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.13.0
+## What works in v0.14.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -141,21 +142,33 @@ python3 pyroboros.py examples/demo.py
   patterns see the same names the tree-walker would), and
   captures land in their slots -- or the `global`/`nonlocal`
   namespace -- before the guard runs, staying bound if the
-  guard fails, like CPython.
+  guard fails, like CPython. Nested `def`/`lambda` run on the VM
+  too: a local a nested function captures lives in a shared cell
+  instead of a slot, so the closure sees later writes (late
+  binding), its `nonlocal` writes are seen by the enclosing
+  function, sibling closures share the cell, and recursion gets
+  a fresh cell per activation -- all like CPython. Decorator
+  expressions evaluate top to bottom, then the defaults, then
+  decorators apply bottom to top (also fixed on the
+  tree-walker), a `def`/`class` name declared `global` or
+  `nonlocal` binds in that namespace, and zero-argument
+  `super()` inside a nested function raises `RuntimeError`
+  like CPython instead of silently working. A lambda inside a
+  comprehension still falls back to the tree-walker.
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
   covers a subset of plain functions; module-level code,
   generator expressions, generators, `async` bodies and anything
-  with nested definitions still runs on the tree-walker.
+  with a nested `class` still runs on the tree-walker.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-175 differential tests: every snippet must print exactly what CPython
+182 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

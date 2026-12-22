@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 
 class PyroborosError(Exception):
@@ -1796,6 +1796,129 @@ def _analyze_scope(body, params):
     return local_names, global_names, nonlocal_names
 
 
+def _collect_refs(value, comp_bound, subtract, out):
+    """Names a scope body reads from outside itself.
+
+    Direct name loads are collected unless a comprehension target
+    or the ``subtract`` set (a class body's own names, which only
+    code directly in the class body can see) covers them.  A
+    nested def/lambda/class contributes its own free names whole:
+    they skip this scope's bindings exactly like CPython (a method
+    cannot see the class namespace, a closure reads the enclosing
+    function's cell).  Decorators, defaults and bases are read in
+    this scope, so they are collected with the same rules.
+    """
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_refs(item, comp_bound, subtract, out)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _collect_refs(item, comp_bound, subtract, out)
+        return
+    if not isinstance(value, Node):
+        return
+    kind = value.kind
+    if kind == "name":
+        if value.id not in comp_bound and value.id not in subtract:
+            out.add(value.id)
+        return
+    if kind in ("def", "lambda"):
+        out.update(_free_names(value))
+        _collect_refs(getattr(value, "decorators", []),
+                      comp_bound, subtract, out)
+        _collect_refs(list(value.params["defaults"].values()),
+                      comp_bound, subtract, out)
+        _collect_refs(list(value.params["kwdefaults"].values()),
+                      comp_bound, subtract, out)
+        return
+    if kind == "class":
+        out.update(_class_free_names(value))
+        _collect_refs(value.decorators, comp_bound, subtract, out)
+        _collect_refs(value.bases, comp_bound, subtract, out)
+        _collect_refs(list(getattr(value, "keywords", {}).values()),
+                      comp_bound, subtract, out)
+        return
+    if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
+        # Only the outermost iterable reads this scope; everything
+        # else runs in the comprehension's own scope, which cannot
+        # see a class namespace either.
+        _collect_refs(value.generators[0].iter, comp_bound,
+                      subtract, out)
+        targets = set()
+        for gen in value.generators:
+            _target_names(gen.target, targets)
+        inner_bound = comp_bound | targets
+        for gen in value.generators[1:]:
+            _collect_refs(gen.iter, inner_bound, (), out)
+        for gen in value.generators:
+            _collect_refs(gen.ifs, inner_bound, (), out)
+        _collect_refs(value.elt, inner_bound, (), out)
+        return
+    _collect_refs(list(value.fields.values()), comp_bound,
+                  subtract, out)
+
+
+def _free_names(node):
+    """Names a def/lambda reads from an enclosing function scope."""
+    local_names, global_names, nonlocal_names = _analyze_scope(
+        node.body, node.params)
+    refs = set()
+    _collect_refs(node.body, frozenset(), (), refs)
+    return (refs - local_names - global_names) | nonlocal_names
+
+
+def _class_free_names(node):
+    """Names a class body (and its methods) read from outside."""
+    local_names, global_names, nonlocal_names = _analyze_scope(
+        node.body, None)
+    refs = set()
+    _collect_refs(node.body, frozenset(), local_names, refs)
+    return (refs - global_names) | nonlocal_names
+
+
+def _captured_names(body, local_names):
+    """Locals of one function that a nested def/lambda captures,
+    plus whether the body creates a function at all.
+
+    Captured locals cannot live in a plain slot: the nested
+    function must see later writes (and its nonlocal writes must
+    be seen here), so they live in a shared cell Env instead.
+    """
+    captured = set()
+    makes_functions = []
+
+    def walk(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        if value.kind in ("def", "lambda"):
+            makes_functions.append(True)
+            captured.update(_free_names(value) & local_names)
+            # Decorators and defaults run in this scope and may
+            # hold lambdas of their own; the body is a new scope.
+            walk(getattr(value, "decorators", []))
+            walk(list(value.params["defaults"].values()))
+            walk(list(value.params["kwdefaults"].values()))
+            return
+        if value.kind == "class":
+            walk(value.decorators)
+            walk(value.bases)
+            walk(list(getattr(value, "keywords", {}).values()))
+            return
+        walk(list(value.fields.values()))
+
+    walk(body)
+    return captured, bool(makes_functions)
+
+
 # --------------------------------------------------------------------------
 # Bytecode compiler + stack VM (v0.6.0)
 #
@@ -1819,7 +1942,13 @@ def _analyze_scope(body, params):
 # and class patterns see the same locals the tree-walker would;
 # captures land in their slots (or global/nonlocal namespace)
 # before the guard runs, exactly like CPython.
-# Anything outside the subset -- nested def/class/lambda, generator
+# Nested def/lambda compile too: a local a nested function
+# captures lives in a shared cell Env (LOAD_CELL/STORE_CELL)
+# instead of a slot, so the closure sees later writes and its
+# nonlocal writes are seen here, exactly like CPython; the nested
+# function's closure is that Env.  A lambda inside a comprehension
+# (capturing the iteration target) still falls back.
+# Anything outside the subset -- nested class, generator
 # expressions, async comprehensions, star imports,
 # generators, async -- falls back to the tree-walking evaluator
 # unchanged, so semantics never depend on the VM being complete.
@@ -1896,6 +2025,10 @@ _OP_STORE_NONLOCAL = 64
 _OP_DEL_GLOBAL = 65
 _OP_DEL_NONLOCAL = 66
 _OP_MATCH_PATTERN = 67
+_OP_LOAD_CELL = 68
+_OP_STORE_CELL = 69
+_OP_DEL_CELL = 70
+_OP_MAKE_FUNCTION = 71
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -1909,10 +2042,12 @@ class _VMUnsupported(Exception):
 
 class _Code:
     __slots__ = ("instrs", "slot_of", "slot_names", "nlocals",
-                 "param_slots", "simple_params")
+                 "param_slots", "simple_params", "cell_names",
+                 "makes_functions")
 
     def __init__(self, instrs, slot_of, param_slots, simple_params,
-                 nlocals=None, hidden_names=None):
+                 nlocals=None, hidden_names=None, cell_names=(),
+                 makes_functions=False):
         self.instrs = instrs
         self.slot_of = slot_of
         # Hidden slots past the named locals hold comprehension
@@ -1925,13 +2060,18 @@ class _Code:
             self.slot_names[slot] = name
         self.param_slots = param_slots
         self.simple_params = simple_params
+        self.cell_names = cell_names
+        self.makes_functions = makes_functions
 
 
 class _BytecodeCompiler:
     def __init__(self, params, local_names, global_names=(),
-                 nonlocal_names=()):
+                 nonlocal_names=(), cell_names=(),
+                 makes_functions=False):
         self.global_names = set(global_names)
         self.nonlocal_names = set(nonlocal_names)
+        self.cell_names = set(cell_names)
+        self.makes_functions = makes_functions
         self.instrs = []
         self.loops = []
         self.slot_of = {}
@@ -1999,6 +2139,8 @@ class _BytecodeCompiler:
             self.emit(_OP_STORE_GLOBAL, name, line)
         elif name in self.nonlocal_names:
             self.emit(_OP_STORE_NONLOCAL, name, line)
+        elif name in self.cell_names:
+            self.emit(_OP_STORE_CELL, name, line)
         elif name in self.slot_of:
             self.emit(_OP_STORE_FAST, self.slot_of[name], line)
         else:
@@ -2008,7 +2150,9 @@ class _BytecodeCompiler:
         """Load a plain name: a slot for a local, otherwise the
         Env lookup (global/nonlocal/free/builtin), like the
         tree-walker."""
-        if name in self.local_names:
+        if name in self.cell_names:
+            self.emit(_OP_LOAD_CELL, name, line)
+        elif name in self.local_names:
             self.emit(_OP_LOAD_FAST, self.slot_of[name], line)
         else:
             self.emit(_OP_LOAD_NAME, name, line)
@@ -2021,7 +2165,9 @@ class _BytecodeCompiler:
         self.emit(_OP_RETURN, None, line)
         return _Code(self.instrs, self.slot_of, self.param_slots,
                      self.simple_params, self.next_slot,
-                     self.hidden_names)
+                     self.hidden_names,
+                     tuple(sorted(self.cell_names)),
+                     self.makes_functions)
 
     # -- statements ---------------------------------------------------------
     def stmt(self, node):
@@ -2206,7 +2352,42 @@ class _BytecodeCompiler:
         if kind == "match":
             self.stmt_match(node)
             return
+        if kind == "def":
+            self.stmt_def(node)
+            return
         raise _VMUnsupported()
+
+    def make_function_code(self, node):
+        """Compile a nested def/lambda creation: defaults are
+        evaluated here (they may read any local), then
+        MAKE_FUNCTION builds the PyFunction over the cell Env."""
+        default_names = list(node.params["defaults"])
+        for name in default_names:
+            self.expr(node.params["defaults"][name])
+        kwdefault_names = list(node.params["kwdefaults"])
+        for name in kwdefault_names:
+            self.expr(node.params["kwdefaults"][name])
+        self.emit(_OP_MAKE_FUNCTION,
+                  (node, tuple(default_names),
+                   tuple(kwdefault_names)), node.line)
+
+    def stmt_def(self, node):
+        line = node.line
+        # CPython evaluates the decorator expressions top to
+        # bottom, then the defaults, creates the function, and
+        # applies the decorators bottom to top.
+        decorator_slots = []
+        for decorator in node.decorators:
+            self.expr(decorator)
+            slot = self.alloc_slot(".decorator")
+            self.emit(_OP_STORE_FAST, slot, line)
+            decorator_slots.append(slot)
+        self.make_function_code(node)
+        for slot in reversed(decorator_slots):
+            self.emit(_OP_LOAD_FAST, slot, line)
+            self.emit(_OP_ROT_TWO, None, line)
+            self.emit(_OP_CALL, (1, ()), line)
+        self.store_name(node.name, line)
 
     # -- match ---------------------------------------------------------------
     def pattern_captures(self, pattern, out):
@@ -2260,6 +2441,8 @@ class _BytecodeCompiler:
                     descriptors.append((name, -1, "global"))
                 elif name in self.nonlocal_names:
                     descriptors.append((name, -1, "nonlocal"))
+                elif name in self.cell_names:
+                    descriptors.append((name, -1, "cell"))
                 elif name in self.slot_of:
                     descriptors.append(
                         (name, self.slot_of[name], "local"))
@@ -2391,6 +2574,8 @@ class _BytecodeCompiler:
                         binding = (-1, "global", handler.name)
                     elif handler.name in self.nonlocal_names:
                         binding = (-1, "nonlocal", handler.name)
+                    elif handler.name in self.cell_names:
+                        binding = (-1, "cell", handler.name)
                     elif handler.name in self.slot_of:
                         binding = (self.slot_of[handler.name],
                                    "local", handler.name)
@@ -2475,6 +2660,8 @@ class _BytecodeCompiler:
                 self.emit(_OP_DEL_GLOBAL, target.id, line)
             elif target.id in self.nonlocal_names:
                 self.emit(_OP_DEL_NONLOCAL, target.id, line)
+            elif target.id in self.cell_names:
+                self.emit(_OP_DEL_CELL, target.id, line)
             elif target.id in self.slot_of:
                 self.emit(_OP_DEL_FAST, self.slot_of[target.id], line)
             else:
@@ -2749,6 +2936,13 @@ class _BytecodeCompiler:
         if kind in ("listcomp", "setcomp", "dictcomp"):
             self.comprehension(node)
             return
+        if kind == "lambda":
+            if self.comp_scopes:
+                # Capturing a comprehension target needs a cell
+                # per iteration; the tree-walker handles it.
+                raise _VMUnsupported()
+            self.make_function_code(node)
+            return
         raise _VMUnsupported()
 
     # -- comprehensions -------------------------------------------------------
@@ -2873,9 +3067,12 @@ def _build_bytecode(func):
         return None
     if func.local_names is None:
         return None
+    cell_names, makes_functions = _captured_names(
+        func.body, func.local_names)
     compiler = _BytecodeCompiler(func.params, func.local_names,
                                  func.global_names,
-                                 func.nonlocal_names)
+                                 func.nonlocal_names,
+                                 cell_names, makes_functions)
     try:
         return compiler.build(func.body)
     except _VMUnsupported:
@@ -4248,13 +4445,20 @@ class Interpreter:
                 self.exec_body(node.orelse, env)
             return None
         if kind == "def":
+            # CPython evaluates decorator expressions top to
+            # bottom, then the defaults, then applies the
+            # decorators bottom to top.
+            decorators = [self.evaluate(decorator, env)
+                          for decorator in node.decorators]
             func = self.make_function(node, env, node.name)
-            for decorator in reversed(node.decorators):
-                func = self.call_value(self.evaluate(decorator, env), [func],
-                                       {}, node)
-            env.vars[node.name] = func
+            for decorator in reversed(decorators):
+                func = self.call_value(decorator, [func], {}, node)
+            self.assign(Node("name", node.line, id=node.name), func,
+                        env)
             return None
         if kind == "class":
+            decorators = [self.evaluate(decorator, env)
+                          for decorator in node.decorators]
             bases = []
             for base_node in node.bases:
                 base = self.evaluate(base_node, env)
@@ -4305,10 +4509,10 @@ class Interpreter:
                 self._pop_frame()
             cls = self.make_class(node.name, bases, class_env.vars,
                                   metaclass, keywords, node)
-            for decorator in reversed(node.decorators):
-                cls = self.call_value(self.evaluate(decorator, env), [cls], {},
-                                      node)
-            env.vars[node.name] = cls
+            for decorator in reversed(decorators):
+                cls = self.call_value(decorator, [cls], {}, node)
+            self.assign(Node("name", node.line, id=node.name), cls,
+                        env)
             return None
         if kind == "match":
             subject = self.evaluate(node.subject, env)
@@ -4846,8 +5050,23 @@ class Interpreter:
         frames = self._frames()
         frame = [func.filename, func.line, func.name]
         frames.append(frame)
+        if code.cell_names or code.makes_functions:
+            # Captured locals live in this Env, shared with every
+            # nested function this activation creates, so it must
+            # be fresh per call (recursion included) -- the cached
+            # read-only Env is only for plain slot functions.
+            env = Env(func.closure)
+            env.local_names = func.local_names
+            env.global_names = set(func.global_names)
+            env.nonlocal_names = set(func.nonlocal_names)
+            for name in code.cell_names:
+                value = slots[code.slot_of[name]]
+                if value is not _UNBOUND:
+                    env.vars[name] = value
+        else:
+            env = self._vm_env_for(func)
         try:
-            return self._run_code(code, slots, self._vm_env_for(func),
+            return self._run_code(code, slots, env,
                                   super_func, frame)
         except (_Raise, PyroborosError) as exc:
             if getattr(exc, "pyro_frames", None) is None:
@@ -4877,6 +5096,8 @@ class Interpreter:
         slot, scope, name = binding
         if scope == "local":
             slots[slot] = _UNBOUND
+        elif scope == "cell":
+            env.vars.pop(name, None)
         elif scope == "global":
             env.root().vars.pop(name, None)
         elif scope == "nonlocal":
@@ -5069,6 +5290,42 @@ class Interpreter:
                     push(super_func)
                 else:
                     push(self.lookup_name(arg, env, None))
+            elif op == _OP_LOAD_CELL:
+                if arg not in env.vars:
+                    self.error("UnboundLocalError: cannot access local "
+                               "variable %r where it is not associated "
+                               "with a value" % arg, None)
+                push(env.vars[arg])
+            elif op == _OP_STORE_CELL:
+                env.vars[arg] = pop()
+            elif op == _OP_DEL_CELL:
+                if arg not in env.vars:
+                    self.error("UnboundLocalError: cannot access local "
+                               "variable %r where it is not associated "
+                               "with a value" % arg, None)
+                del env.vars[arg]
+            elif op == _OP_MAKE_FUNCTION:
+                node, default_names, kwdefault_names = arg
+                kwdefaults = {}
+                for name in reversed(kwdefault_names):
+                    kwdefaults[name] = pop()
+                defaults = {}
+                for name in reversed(default_names):
+                    defaults[name] = pop()
+                func = PyFunction(
+                    self,
+                    node.name if node.kind == "def" else "<lambda>",
+                    node.params, node.body, env, defaults,
+                    kwdefaults)
+                func.is_async = bool(getattr(node, "is_async", False))
+                func.filename = frame[0]
+                func.line = node.line
+                local_names, global_names, nonlocal_names = \
+                    _analyze_scope(node.body, node.params)
+                func.local_names = local_names
+                func.global_names = global_names
+                func.nonlocal_names = nonlocal_names
+                push(func)
             elif op == _OP_RETURN:
                 return pop()
             elif op == _OP_AUGMENTED:
@@ -5394,7 +5651,13 @@ class Interpreter:
                 snapshot.local_names = env.local_names
                 snapshot.global_names = set(env.global_names)
                 snapshot.nonlocal_names = set(env.nonlocal_names)
+                # Captured locals live in the cell Env; the rest
+                # come from their slots (a captured name's slot
+                # still holds its stale entry value).
+                snapshot.vars.update(env.vars)
                 for name, slot in code.slot_of.items():
+                    if name in code.cell_names:
+                        continue
                     value = slots[slot]
                     if value is not _UNBOUND:
                         snapshot.vars[name] = value
@@ -5412,6 +5675,8 @@ class Interpreter:
                             continue
                         if scope == "local":
                             slots[slot] = bindings[name]
+                        elif scope == "cell":
+                            env.vars[name] = bindings[name]
                         elif scope == "global":
                             env.root().vars[name] = bindings[name]
                         else:
@@ -5452,10 +5717,7 @@ class Interpreter:
                         return PySuper(_owner, _first)
                     return PySuper(a[0], a[1])
 
-                if "super" in code.slot_of:
-                    if slots[code.slot_of["super"]] is _UNBOUND:
-                        slots[code.slot_of["super"]] = _super
-                else:
+                if "super" not in func.local_names:
                     super_func = _super
             return self._execute_vm(func, code, slots, super_func)
         positional = params["posonly"] + params["args"]
@@ -5510,7 +5772,8 @@ class Interpreter:
                     return PySuper(_owner, _first)
                 return PySuper(a[0], a[1])
 
-            local.vars.setdefault("super", _super)
+            if "super" not in func.local_names:
+                local.vars.setdefault("super", _super)
         if func.is_generator or func.is_async:
             def executor(yield_fn, _func=func, _local=local):
                 self._tls.yield_fn = yield_fn
@@ -5827,7 +6090,12 @@ class Interpreter:
                 current = current.parent
                 continue
             if name in current.vars:
-                return current.vars[name]
+                if name == "super" and not first and \
+                        current.local_names is not None and \
+                        "super" not in current.local_names:
+                    pass  # the method's implicit super: skip it
+                else:
+                    return current.vars[name]
             if current.local_names is not None and \
                     name in current.local_names:
                 if first and current.is_class:
@@ -7692,7 +7960,7 @@ def make_builtins(interp):
 
     def _super(cls=None, instance=None):
         if cls is None:
-            raise RuntimeError("super() needs a class outside a method")
+            raise RuntimeError("super(): no arguments")
         return PySuper(cls, instance)
 
     def _items(value):

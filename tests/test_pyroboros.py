@@ -1917,7 +1917,220 @@ def fib(n):
             return fib(n - 1) + fib(n - 2)
 print([fib(i) for i in range(10)])
 """,
+    # nested def/lambda on the VM (v0.14.0): captured locals live
+    # in a shared cell, so closures see later writes and nonlocal
+    # writes are seen by the enclosing function
+    """
+def counter(start):
+    def inc():
+        nonlocal start
+        start += 1
+        return start
+    def get():
+        return start
+    return inc, get
+inc, get = counter(10)
+print(inc(), inc(), get())
+inc2, get2 = counter(0)
+print(inc2(), get())
+def outer():
+    funcs = []
+    x = 0
+    for i in range(3):
+        x = i * 10
+        funcs.append(lambda: x)
+    return [f() for f in funcs], x
+print(outer())
+def walk(n):
+    total = n
+    def deeper(k):
+        nonlocal total
+        if k:
+            total += walk(k - 1)
+        return total
+    return deeper(n - 1) if n else total
+print(walk(5))
+""",
+    """
+calls = []
+def dec(name):
+    calls.append('eval ' + name)
+    def wrap(fn):
+        calls.append('apply ' + name)
+        def inner(*a, **k):
+            text, seen, read = fn(*a, **k)
+            return text + name, seen, read
+        return inner
+    return wrap
+def outer():
+    suffix = '!'
+    x = 5
+    @dec('a')
+    @dec('b')
+    def greet(who='world', seen=x, read=lambda: x):
+        return 'hi ' + who + suffix, seen, read()
+    x = 9
+    return greet()
+print(outer(), calls)
+""",
+    """
+import contextlib
+def outer():
+    results = []
+    try:
+        raise ValueError('x')
+    except ValueError as e:
+        def read():
+            return str(e)
+        results.append(read())
+    with contextlib.nullcontext(5) as v:
+        def read_v():
+            return v
+        results.append(read_v())
+    match [42]:
+        case [n]:
+            def read_n():
+                return n
+            results.append(read_n())
+    return results
+print(outer())
+def handler_cell():
+    e = 'before'
+    def read():
+        return e
+    try:
+        raise ValueError('boom')
+    except ValueError as e:
+        print('inside', read())
+    try:
+        print(read())
+    except NameError as err:
+        print('after', err)
+handler_cell()
+""",
+    """
+def outer():
+    x = 1
+    def read():
+        return x
+    print(read())
+    del x
+    try:
+        read()
+    except NameError as e:
+        print('name error', e)
+    x = 2
+    print(read())
+outer()
+def match_cell():
+    limit = 10
+    result = None
+    def check(value):
+        nonlocal result
+        match value:
+            case [limit]:
+                result = 'at limit'
+            case [n] if n > limit:
+                result = 'over'
+            case _:
+                result = 'under'
+        return result
+    return check([10]), check([20]), check([3]), limit
+print(match_cell())
+""",
+    """
+def outer():
+    global made
+    def made():
+        return 7
+    count = 0
+    def middle():
+        nonlocal count
+        def count():
+            return 'shadow'
+        return count
+    fn = middle()
+    return fn(), callable(count)
+print(outer(), made())
+class A:
+    def who(self):
+        return 'A'
+class B(A):
+    def who(self):
+        def inner():
+            try:
+                return super().who()
+            except RuntimeError as e:
+                return 'runtime: ' + str(e)
+        return inner() + '/' + super().who()
+print(B().who())
+class C(A):
+    def who(self):
+        super = lambda: 'explicit'
+        def inner():
+            return super()
+        return inner()
+print(C().who())
+class D(A):
+    def who(self):
+        try:
+            print(super)
+        except UnboundLocalError as e:
+            print('unbound', e)
+        super = 5
+        return super
+print(D().who())
+""",
+    """
+def outer():
+    x = 5
+    def make():
+        class C:
+            y = x + 1
+            def m(self):
+                return x * 2
+        return C
+    C = make()
+    return C.y, C().m()
+print(outer())
+def a():
+    x = 1
+    def b():
+        def c():
+            nonlocal x
+            x += 10
+            return x
+        return c
+    fn = b()
+    print(fn(), x)
+    x = 100
+    print(fn())
+a()
+""",
+    """
+def outer():
+    base = 100
+    def gen():
+        yield base + 1
+        yield base + 2
+    return list(gen())
+print(outer())
+import asyncio
+def outer2():
+    base = 7
+    async def coro():
+        return base * 6
+    return asyncio.run(coro())
+print(outer2())
+def factorials():
+    factor = 3
+    funcs = [lambda v=v: v * factor for v in range(3)]
+    factor = 10
+    return [f() for f in funcs]
+print(factorials())
+""",
 ]
+
 
 
 class DifferentialTests(unittest.TestCase):
@@ -2025,7 +2238,7 @@ class ErrorTests(unittest.TestCase):
 
 
 class BytecodeTests(unittest.TestCase):
-    def test_simple_function_uses_bytecode_nested_def_falls_back(self):
+    def test_simple_and_nested_def_use_bytecode(self):
         env = pyroboros.run_source(
             "def fast(n):\n"
             "    total = 0\n"
@@ -2038,7 +2251,8 @@ class BytecodeTests(unittest.TestCase):
             "    return inner()\n"
             "print(fast(5), slow(1))\n")
         self.assertIsNotNone(env.vars["fast"]._code)
-        self.assertIsNone(env.vars["slow"]._code)
+        self.assertIsNotNone(env.vars["slow"]._code)
+        self.assertEqual(env.vars["slow"]._code.cell_names, ("n",))
 
     def test_try_with_del_use_bytecode(self):
         env = pyroboros.run_source(
