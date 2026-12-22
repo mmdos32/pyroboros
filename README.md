@@ -30,11 +30,11 @@ Everything is hand-written in a single file, `pyroboros.py`:
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
    comprehensions, `try`/`except`/`else`/`finally`, `with`, `del`,
-   imports, `global`/`nonlocal`, attributes, subscripts
+   imports, `global`/`nonlocal`, `match`, attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
    outside the subset (nested `def`/`class`, generator expressions,
-   `match`, generators, `async`, ...) falls back to
+   generators, `async`, ...) falls back to
    the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
@@ -51,7 +51,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.12.0
+## What works in v0.13.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -134,22 +134,28 @@ python3 pyroboros.py examples/demo.py
   `del` run on the VM too; an `except ... as e` name declared
   `global`/`nonlocal` is bound and deleted in that namespace on
   every exit path, like CPython (also fixed on the tree-walker).
-  Star imports stay on the tree-walker.
+  Star imports stay on the tree-walker. `match` statements inside
+  functions run on the VM too: the subject, guards and case
+  bodies are bytecode, the pattern test reuses the evaluator's
+  matcher against a snapshot of the locals (so value and class
+  patterns see the same names the tree-walker would), and
+  captures land in their slots -- or the `global`/`nonlocal`
+  namespace -- before the guard runs, staying bound if the
+  guard fails, like CPython.
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
   covers a subset of plain functions; module-level code,
   generator expressions, generators, `async` bodies and anything
-  with nested definitions or `match` still runs on the
-  tree-walker.
+  with nested definitions still runs on the tree-walker.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-169 differential tests: every snippet must print exactly what CPython
+175 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

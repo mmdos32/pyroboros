@@ -1733,6 +1733,190 @@ def fib(n):
     return cache[n]
 print(fib(10), calls)
 """,
+    # bytecode widening (v0.13.0): match statements inside plain
+    # functions run on the VM (subject/guard/body compiled, pattern
+    # test reuses the evaluator's matcher, captures land in slots
+    # or the global/nonlocal namespace before the guard runs)
+    """
+def classify(value):
+    match value:
+        case True:
+            return "true"
+        case 1:
+            return "one"
+        case None:
+            return "none"
+        case 2 | 3 as n if n == 3:
+            return ("three", n)
+        case 2 | 3 as n:
+            return ("small", n)
+        case "hi":
+            return "greeting"
+        case _:
+            return "other"
+print([classify(v) for v in [True, 1, None, 3, 2, "hi", 9.5]])
+def guard_bindings(value):
+    match value:
+        case [x] if x > 100:
+            return ("big", x)
+        case [y] if False:
+            return "never"
+        case _:
+            return ("fell through", x, y)
+print(guard_bindings([42]))
+""",
+    """
+def shape(value):
+    match value:
+        case [[a, b], [c]]:
+            return ("nested", a, b, c)
+        case [first, *middle, last]:
+            return ("seq", first, middle, last)
+        case {"kind": "point", "x": x, "y": y, **rest}:
+            return ("point", x, y, rest)
+        case {"kind": kind}:
+            return ("kind", kind)
+        case _:
+            return ("other", value)
+print(shape([1, 2, 3, 4]))
+print(shape({"kind": "point", "x": 1, "y": 2, "z": 3}))
+print(shape({"kind": "line", "extra": 9}))
+print(shape([[1, 2], [3]]))
+print(shape("text"))
+print(shape([]))
+""",
+    """
+class Point:
+    __match_args__ = ("x", "y")
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+class Color:
+    RED = 1
+    BLUE = 2
+def describe(value, wanted=Color.BLUE):
+    match value:
+        case Point(0, y):
+            return ("on y", y)
+        case Point(x=x, y=y) if x == y:
+            return ("diagonal", x)
+        case Point():
+            return "point"
+        case Color.RED:
+            return "red"
+        case int() as n:
+            return ("int", n)
+        case str() as s:
+            return ("str", s)
+        case _:
+            return "other"
+print(describe(Point(0, 5)), describe(Point(3, 3)))
+print(describe(Point(1, 2)), describe(1), describe(7))
+print(describe("hey"), describe(2.5))
+def local_class():
+    class Box:
+        __match_args__ = ("item",)
+        def __init__(self, item):
+            self.item = item
+    limit = 10
+    def check(value):
+        match value:
+            case Box(item) if item > limit:
+                return ("over", item)
+            case Box(item):
+                return ("under", item)
+            case _:
+                return "not a box"
+    return check(Box(20)), check(Box(5)), check(20)
+print(local_class())
+""",
+    """
+captured = None
+def store(value):
+    global captured
+    match value:
+        case [captured]:
+            return "stored"
+        case _:
+            return "ignored"
+print(store([99]), captured)
+print(store("nope"), captured)
+def outer():
+    seen = []
+    def visit(value):
+        nonlocal seen
+        match value:
+            case [head, *tail]:
+                seen = seen + [head]
+                return visit(tail) if tail else seen
+            case _:
+                return seen
+    return visit([1, 2, 3])
+print(outer())
+""",
+    """
+calls = []
+def subject():
+    calls.append(1)
+    return [10, 20]
+def run():
+    out = []
+    for value in [[1], [2, 3], "skip", [4], "stop"]:
+        match value:
+            case "skip":
+                continue
+            case "stop":
+                break
+            case [x]:
+                out.append(("one", x))
+            case [x, y]:
+                match x + y:
+                    case 5:
+                        out.append("five")
+                    case total:
+                        out.append(("sum", total))
+            case _:
+                out.append("other")
+    match subject():
+        case [a, b] if (total := a + b) > 0:
+            out.append(("subject", total, len(calls)))
+    try:
+        match [7]:
+            case [n]:
+                raise ValueError(n)
+    except ValueError as e:
+        out.append(("caught", e.args[0]))
+    finally:
+        out.append("finally")
+    return out
+print(run())
+def shadow(x):
+    match [x + 1]:
+        case [x]:
+            return x
+print(shadow(41))
+""",
+    """
+def tree_sum(node):
+    match node:
+        case int() as n:
+            return n
+        case [left, right]:
+            return tree_sum(left) + tree_sum(right)
+        case {"value": value, "kids": kids}:
+            return value + sum(tree_sum(kid) for kid in kids)
+        case _:
+            return 0
+print(tree_sum([[1, 2], [3, [4, 5]]]))
+print(tree_sum({"value": 10, "kids": [1, {"value": 2, "kids": []}]}))
+def fib(n):
+    match n:
+        case 0 | 1:
+            return n
+        case _:
+            return fib(n - 1) + fib(n - 2)
+print([fib(i) for i in range(10)])
+""",
 ]
 
 

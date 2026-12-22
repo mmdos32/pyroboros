@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 
 class PyroborosError(Exception):
@@ -1812,8 +1812,15 @@ def _analyze_scope(body, params):
 # values land in the same slots (or the module/enclosing namespace
 # for a global/nonlocal target), and global/nonlocal reads and
 # writes go through the same Env helpers as the tree-walker.
+# match statements compile too: the subject, guards and case
+# bodies are bytecode, while the pattern test itself reuses the
+# evaluator's match_pattern (like _OP_MATCH_EXC reuses
+# exception_matches) against a snapshot Env of the slots, so value
+# and class patterns see the same locals the tree-walker would;
+# captures land in their slots (or global/nonlocal namespace)
+# before the guard runs, exactly like CPython.
 # Anything outside the subset -- nested def/class/lambda, generator
-# expressions, async comprehensions, match, star imports,
+# expressions, async comprehensions, star imports,
 # generators, async -- falls back to the tree-walking evaluator
 # unchanged, so semantics never depend on the VM being complete.
 # The VM reuses the evaluator's helpers
@@ -1888,6 +1895,7 @@ _OP_STORE_GLOBAL = 63
 _OP_STORE_NONLOCAL = 64
 _OP_DEL_GLOBAL = 65
 _OP_DEL_NONLOCAL = 66
+_OP_MATCH_PATTERN = 67
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2195,7 +2203,87 @@ class _BytecodeCompiler:
                 self.emit(_OP_IMPORT_FROM, (node.module, name), line)
                 self.store_name(alias or name, line)
             return
+        if kind == "match":
+            self.stmt_match(node)
+            return
         raise _VMUnsupported()
+
+    # -- match ---------------------------------------------------------------
+    def pattern_captures(self, pattern, out):
+        """Capture names a pattern can bind, in first-seen order
+        (mirrors _analyze_scope's bind_pattern)."""
+        kind = pattern.kind
+        if kind == "pat_capture":
+            names = [pattern.name]
+        elif kind == "pat_star":
+            names = [pattern.name] if pattern.name else []
+        elif kind == "pat_as":
+            self.pattern_captures(pattern.pattern, out)
+            names = [pattern.name] if pattern.name and \
+                pattern.name != "_" else []
+        elif kind == "pat_seq":
+            names = []
+            for elt in pattern.elts:
+                self.pattern_captures(elt, out)
+        elif kind == "pat_or":
+            names = []
+            for alt in pattern.alts:
+                self.pattern_captures(alt, out)
+        elif kind == "pat_map":
+            names = [pattern.rest] if pattern.rest else []
+            for _key, sub in pattern.items:
+                self.pattern_captures(sub, out)
+        elif kind == "pat_class":
+            names = []
+            for sub in pattern.pos:
+                self.pattern_captures(sub, out)
+            for _attr, sub in pattern.kw:
+                self.pattern_captures(sub, out)
+        else:
+            names = []
+        for name in names:
+            if name not in out:
+                out.append(name)
+
+    def stmt_match(self, node):
+        line = node.line
+        subject_slot = self.alloc_slot(".subject")
+        self.expr(node.subject)
+        self.emit(_OP_STORE_FAST, subject_slot, line)
+        end_jumps = []
+        for case in node.cases:
+            names = []
+            self.pattern_captures(case.pattern, names)
+            descriptors = []
+            for name in names:
+                if name in self.global_names:
+                    descriptors.append((name, -1, "global"))
+                elif name in self.nonlocal_names:
+                    descriptors.append((name, -1, "nonlocal"))
+                elif name in self.slot_of:
+                    descriptors.append(
+                        (name, self.slot_of[name], "local"))
+                else:
+                    raise _VMUnsupported()
+            self.emit(_OP_LOAD_FAST, subject_slot, case.line)
+            self.emit(_OP_MATCH_PATTERN,
+                      (case.pattern, tuple(descriptors)), case.line)
+            next_case = self.emit(_OP_POP_JUMP_IF_FALSE, 0, case.line)
+            guard_jump = None
+            if case.guard is not None:
+                # Captures are already bound when the guard runs,
+                # and stay bound if it fails, like CPython.
+                self.expr(case.guard)
+                guard_jump = self.emit(_OP_POP_JUMP_IF_FALSE, 0,
+                                       case.line)
+            for stmt in case.body:
+                self.stmt(stmt)
+            end_jumps.append(self.emit(_OP_JUMP, 0, case.line))
+            self.patch(next_case, self.here())
+            if guard_jump is not None:
+                self.patch(guard_jump, self.here())
+        for index in end_jumps:
+            self.patch(index, self.here())
 
     # -- try / with / del -----------------------------------------------------
     def emit_cleanups(self, depth):
@@ -5292,6 +5380,48 @@ class Interpreter:
                         "where it is not associated with a value in "
                         "enclosing scope" % arg, None)
                 del outer.vars[arg]
+            elif op == _OP_MATCH_PATTERN:
+                pattern, descriptors = arg
+                subject = pop()
+                # Pattern expressions (value patterns, mapping
+                # keys, class patterns) are names/attributes, so
+                # they need an Env holding the locals: snapshot the
+                # slots into a fresh Env over the same closure.
+                # Fresh each time, so recursion and pattern
+                # evaluation calling back into this function cannot
+                # disturb another activation's locals.
+                snapshot = Env(env.parent)
+                snapshot.local_names = env.local_names
+                snapshot.global_names = set(env.global_names)
+                snapshot.nonlocal_names = set(env.nonlocal_names)
+                for name, slot in code.slot_of.items():
+                    value = slots[slot]
+                    if value is not _UNBOUND:
+                        snapshot.vars[name] = value
+                if super_func is not None and \
+                        "super" not in snapshot.vars and \
+                        "super" not in (env.local_names or ()):
+                    snapshot.vars["super"] = super_func
+                bindings = self.match_pattern(pattern, subject,
+                                              snapshot)
+                if bindings is None:
+                    push(False)
+                else:
+                    for name, slot, scope in descriptors:
+                        if name not in bindings:
+                            continue
+                        if scope == "local":
+                            slots[slot] = bindings[name]
+                        elif scope == "global":
+                            env.root().vars[name] = bindings[name]
+                        else:
+                            outer = self._nonlocal_env(env, name)
+                            if outer is None:
+                                self.error(
+                                    "SyntaxError: no binding for "
+                                    "nonlocal %r" % name, None)
+                            outer.vars[name] = bindings[name]
+                    push(True)
             else:
                 self.error("unsupported bytecode %r" % (op,), None)
 
