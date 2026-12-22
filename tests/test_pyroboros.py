@@ -2129,6 +2129,245 @@ def factorials():
     return [f() for f in funcs]
 print(factorials())
 """,
+    # nested class on the VM (v0.15.0): the class body runs over
+    # the cell Env, so it reads enclosing locals, methods capture
+    # them with late binding, and nonlocal writes are shared
+    """
+def make(start):
+    count = start
+    class Counter:
+        label = 'count=' + str(count)
+        def inc(self):
+            nonlocal count
+            count += 1
+            return count
+        def get(self):
+            return count
+    count = 100
+    return Counter
+C = make(1)
+c = C()
+print(C.label, c.get(), c.inc(), c.inc())
+print(C.__qualname__, C.inc.__qualname__)
+print(make(5)().get(), c.get())
+def outer():
+    x = 10
+    class C:
+        x = 2
+        y = x + 1
+        def m(self, a=y, b=x):
+            return a, b, x
+    classes = []
+    for i in range(3):
+        class D:
+            n = i
+            def get(self):
+                return i
+        classes.append(D)
+    i = 99
+    return C.y, C().m(), [(d.n, d().get()) for d in classes]
+print(outer())
+""",
+    """
+calls = []
+def dec(name):
+    calls.append('eval ' + name)
+    def wrap(cls):
+        calls.append('apply ' + name)
+        cls.tag = name
+        return cls
+    return wrap
+class Base:
+    def who(self):
+        return 'base'
+def outer():
+    suffix = '!'
+    @dec('a')
+    @dec('b')
+    class C(Base):
+        def who(self):
+            return super().who() + suffix
+    return C
+C = outer()
+print(C().who(), C.tag, calls, issubclass(C, Base))
+class Meta(type):
+    @classmethod
+    def __prepare__(mcls, name, bases, **kw):
+        print('prepare', name, kw)
+        return {'seed': kw.get('seed', 0)}
+    def __new__(mcls, name, bases, ns, **kw):
+        print('new', name,
+              sorted(k for k in ns if not k.startswith('__')))
+        return super().__new__(mcls, name, bases, ns)
+class Root:
+    def __init_subclass__(cls, **kw):
+        print('init_subclass', cls.__name__, kw)
+def build():
+    factor = 3
+    class D(Root, metaclass=Meta, seed=7, extra='x'):
+        value = seed * factor
+    return D
+print(build().value)
+""",
+    """
+made = None
+def outer():
+    global made
+    class made:
+        pass
+    count = 0
+    def middle():
+        nonlocal count
+        class count:
+            pass
+        return count
+    cls = middle()
+    return cls.__name__, callable(count)
+print(outer(), made.__name__)
+def outer2():
+    state = 'before'
+    class C:
+        nonlocal state
+        state = 'set in body'
+        x = state
+    first = C
+    del C
+    class C:
+        pass
+    return state, first.x, first is C
+print(outer2())
+""",
+    """
+def outer():
+    base = 5
+    class Outer:
+        class Inner:
+            value = base + 1
+            def get(self):
+                return base * 2
+        def build(self, v):
+            class Local:
+                result = v * base
+                def get(self):
+                    return v + base
+            return Local
+    local = Outer().build(3)
+    return (Outer.Inner.value, Outer.Inner().get(),
+            local.result, local().get(),
+            Outer.Inner.__qualname__, local.__qualname__)
+print(outer())
+def f():
+    def g():
+        pass
+    class C:
+        def m(self):
+            class D:
+                pass
+            return D.__qualname__
+        lam = lambda self: 1
+    return (g.__qualname__, C.__qualname__, C.m.__qualname__,
+            C.lam.__qualname__, C().m(),
+            (lambda: 1).__qualname__)
+print(f())
+""",
+    """
+def outer():
+    log = []
+    try:
+        class C:
+            x = 1
+            raise ValueError('boom')
+    except ValueError as e:
+        log.append(str(e))
+    finally:
+        log.append('fin')
+    out = []
+    i = 0
+    while i < 5:
+        i += 1
+        if i == 2:
+            continue
+        class D:
+            n = i
+        out.append(D.n)
+        if i == 4:
+            break
+    else:
+        out.append('else')
+    return log, out
+print(outer())
+def make(n):
+    class C:
+        depth = n
+        def child(self):
+            return make(n - 1) if n else None
+    return C
+c = make(2)
+print(c.depth, c().child().depth, c().child()().child().depth)
+""",
+    """
+from dataclasses import dataclass
+def outer():
+    factor = 10
+    class C:
+        import math
+        root = math.sqrt(16)
+        vals = [i * factor for i in range(3)]
+        total = sum(vals)
+        fns = [lambda v=v: v + factor for v in range(2)]
+        if (n := len(vals)) > 2:
+            big = n
+    @dataclass
+    class Point:
+        x: int
+        y: int = 5
+        def scaled(self):
+            return (self.x + self.y) * factor
+    class S:
+        __slots__ = ('a',)
+        kind: str = 's'
+    s = S()
+    s.a = 3
+    match Point(1):
+        case Point(x=1):
+            matched = 'yes'
+        case _:
+            matched = 'no'
+    return (C.root, C.vals, C.total, [f() for f in C.fns],
+            C.big, Point(1), Point(1).scaled(), s.a,
+            S.__annotations__['kind'].__name__, matched)
+print(outer())
+""",
+    # the implicit __class__ cell, like CPython: methods and
+    # closures inside them see the defining class (shadowing a
+    # global), a comprehension directly in the class body does
+    # not, and the cell is unbound while the body still runs
+    """
+__class__ = 'global'
+class A:
+    def m(self):
+        def inner():
+            return __class__.__name__
+        return inner(), [__class__.__name__ for _ in range(1)]
+    f = lambda self: __class__.__name__
+    vals = [__class__ for _ in range(1)]
+print(A().m(), A().f(), A.vals)
+def outer():
+    class B:
+        def m(self):
+            class Inner:
+                x = __class__.__name__
+            return Inner.x
+    class C:
+        def m(self):
+            return __class__
+        try:
+            x = m(object())
+        except NameError:
+            x = 'name error'
+    return B().m(), C.x, C().m().__name__
+print(outer())
+""",
 ]
 
 
@@ -2316,6 +2555,26 @@ class BytecodeTests(unittest.TestCase):
         self.assertIsNotNone(env.vars["f"]._code)
         self.assertIsNone(env.vars["g"]._code)
         self.assertIsNone(env.vars["h"]._code)
+
+    def test_nested_class_uses_bytecode(self):
+        env = pyroboros.run_source(
+            "def make(start):\n"
+            "    count = start\n"
+            "    class Counter:\n"
+            "        def inc(self):\n"
+            "            nonlocal count\n"
+            "            count += 1\n"
+            "            return count\n"
+            "    return Counter\n"
+            "def plain():\n"
+            "    class C:\n"
+            "        x = 1\n"
+            "    return C.x\n"
+            "print(make(1)().inc(), plain())\n")
+        self.assertIsNotNone(env.vars["make"]._code)
+        self.assertEqual(env.vars["make"]._code.cell_names,
+                         ("count",))
+        self.assertIsNotNone(env.vars["plain"]._code)
 
     def test_traceback_line_through_bytecode(self):
         source = ("def inner(n):\n"

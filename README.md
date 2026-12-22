@@ -30,11 +30,11 @@ Everything is hand-written in a single file, `pyroboros.py`:
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
    comprehensions, `try`/`except`/`else`/`finally`, `with`, `del`,
-   imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`,
+   imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`/`class`,
    attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (nested `class`, generator expressions,
+   outside the subset (generator expressions,
    generators, `async`, ...) falls back to
    the tree-walking evaluator unchanged.
 
@@ -52,7 +52,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.14.0
+## What works in v0.15.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -154,21 +154,33 @@ python3 pyroboros.py examples/demo.py
   `nonlocal` binds in that namespace, and zero-argument
   `super()` inside a nested function raises `RuntimeError`
   like CPython instead of silently working. A lambda inside a
-  comprehension still falls back to the tree-walker.
+  comprehension still falls back to the tree-walker. Nested
+  `class` statements run on the VM too: decorators, bases and
+  keyword values are bytecode, then the class body runs over
+  the same cell environment, so it reads enclosing locals,
+  methods capture them with late binding (including `nonlocal`
+  writes), and metaclass `__prepare__`/`__init_subclass__`
+  see the same namespace as on the tree-walker. `__qualname__`
+  is now the real qualified name everywhere (`f.<locals>.C`,
+  `C.m`, ...), dataclass `repr` uses it too, and the implicit
+  `__class__` cell works like CPython: methods and closures
+  inside them see the defining class, a comprehension
+  directly in the class body does not, and the cell is unbound
+  while the body still runs.
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
   covers a subset of plain functions; module-level code,
-  generator expressions, generators, `async` bodies and anything
-  with a nested `class` still runs on the tree-walker.
+  generator expressions, generators and `async` bodies still
+  run on the tree-walker.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-182 differential tests: every snippet must print exactly what CPython
+189 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

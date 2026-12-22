@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 
 class PyroborosError(Exception):
@@ -1555,7 +1555,8 @@ def parse(source, filename="<pyroboros>"):
 
 class Env:
     __slots__ = ("vars", "parent", "global_names", "nonlocal_names",
-                 "is_comprehension", "local_names", "is_class")
+                 "is_comprehension", "local_names", "is_class",
+                 "qualname_prefix", "class_cell")
 
     def __init__(self, parent=None):
         self.vars = {}
@@ -1568,6 +1569,14 @@ class Env:
         # when an outer scope has the same name (like CPython).
         self.local_names = None
         self.is_class = False
+        # Prefix for __qualname__ of defs/classes created directly
+        # in this scope: "" at module level, "f.<locals>." inside
+        # a function, "C." inside a class body.
+        self.qualname_prefix = ""
+        # For a class-body Env: the class being built, once it
+        # exists.  Methods read it as the implicit __class__
+        # cell (zero-argument super() uses owner_class instead).
+        self.class_cell = None
 
     def root(self):
         env = self
@@ -1878,12 +1887,14 @@ def _class_free_names(node):
 
 
 def _captured_names(body, local_names):
-    """Locals of one function that a nested def/lambda captures,
-    plus whether the body creates a function at all.
+    """Locals of one function that a nested def/lambda/class
+    captures, plus whether the body creates a function at all.
 
     Captured locals cannot live in a plain slot: the nested
-    function must see later writes (and its nonlocal writes must
-    be seen here), so they live in a shared cell Env instead.
+    function (or a method of the nested class, or the class body
+    itself) must see later writes -- and its nonlocal writes
+    must be seen here -- so they live in a shared cell Env
+    instead.
     """
     captured = set()
     makes_functions = []
@@ -1909,6 +1920,13 @@ def _captured_names(body, local_names):
             walk(list(value.params["kwdefaults"].values()))
             return
         if value.kind == "class":
+            # The class body runs over the cell Env and its
+            # methods close over it, so every enclosing local the
+            # body or a method reads is a cell, exactly like a
+            # nested def's captures.  Decorators, bases and
+            # keywords run in this scope and may hold lambdas.
+            makes_functions.append(True)
+            captured.update(_class_free_names(value) & local_names)
             walk(value.decorators)
             walk(value.bases)
             walk(list(getattr(value, "keywords", {}).values()))
@@ -1948,7 +1966,14 @@ def _captured_names(body, local_names):
 # nonlocal writes are seen here, exactly like CPython; the nested
 # function's closure is that Env.  A lambda inside a comprehension
 # (capturing the iteration target) still falls back.
-# Anything outside the subset -- nested class, generator
+# Nested class statements compile too: decorators, bases and
+# keywords are bytecode, then MAKE_CLASS runs the class body
+# (the evaluator's build_class, shared with the tree-walker)
+# over that same cell Env, so the body reads enclosing locals,
+# methods capture them with late binding, and metaclass
+# __prepare__/__init_subclass__ see the same namespace as on
+# the tree-walker.
+# Anything outside the subset -- generator
 # expressions, async comprehensions, star imports,
 # generators, async -- falls back to the tree-walking evaluator
 # unchanged, so semantics never depend on the VM being complete.
@@ -2029,6 +2054,7 @@ _OP_LOAD_CELL = 68
 _OP_STORE_CELL = 69
 _OP_DEL_CELL = 70
 _OP_MAKE_FUNCTION = 71
+_OP_MAKE_CLASS = 72
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2355,6 +2381,9 @@ class _BytecodeCompiler:
         if kind == "def":
             self.stmt_def(node)
             return
+        if kind == "class":
+            self.stmt_class(node)
+            return
         raise _VMUnsupported()
 
     def make_function_code(self, node):
@@ -2383,6 +2412,32 @@ class _BytecodeCompiler:
             self.emit(_OP_STORE_FAST, slot, line)
             decorator_slots.append(slot)
         self.make_function_code(node)
+        for slot in reversed(decorator_slots):
+            self.emit(_OP_LOAD_FAST, slot, line)
+            self.emit(_OP_ROT_TWO, None, line)
+            self.emit(_OP_CALL, (1, ()), line)
+        self.store_name(node.name, line)
+
+    def stmt_class(self, node):
+        line = node.line
+        # Like stmt_def, and like the tree-walker: decorator
+        # expressions top to bottom, then bases, then keyword
+        # values (metaclass=..., __init_subclass__ keywords);
+        # MAKE_CLASS runs the body and builds the class, then
+        # decorators apply bottom to top.
+        decorator_slots = []
+        for decorator in node.decorators:
+            self.expr(decorator)
+            slot = self.alloc_slot(".decorator")
+            self.emit(_OP_STORE_FAST, slot, line)
+            decorator_slots.append(slot)
+        for base in node.bases:
+            self.expr(base)
+        keyword_names = list(getattr(node, "keywords", {}))
+        for keyword in keyword_names:
+            self.expr(node.keywords[keyword])
+        self.emit(_OP_MAKE_CLASS,
+                  (node, len(node.bases), tuple(keyword_names)), line)
         for slot in reversed(decorator_slots):
             self.emit(_OP_LOAD_FAST, slot, line)
             self.emit(_OP_ROT_TWO, None, line)
@@ -3602,6 +3657,7 @@ class PyFunction:
         self.defaults = defaults
         self.kwdefaults = kwdefaults
         self.owner_class = None
+        self.qualname = name
         self.bound_self = None
         self.is_generator = _contains_yield(body)
         self.is_async = False
@@ -3617,6 +3673,7 @@ class PyFunction:
         bound = PyFunction(self.interp, self.name, self.params, self.body,
                            self.closure, self.defaults, self.kwdefaults)
         bound.owner_class = self.owner_class
+        bound.qualname = self.qualname
         bound.bound_self = instance
         bound.is_async = self.is_async
         bound.filename = self.filename
@@ -4323,6 +4380,67 @@ class Interpreter:
                             keywords or {}, node)
         return cls
 
+    def build_class(self, node, bases, keywords, env):
+        """Run a class body over env and build the class.
+
+        Shared by the tree-walker and the VM's MAKE_CLASS: env is
+        the enclosing scope (for a VM function, its cell Env, so
+        the body and its methods capture enclosing locals with
+        late binding).  Decorators and binding the name are the
+        caller's job, in CPython's order.
+        """
+        keywords = dict(keywords)
+        if not bases:
+            bases = [OBJECT_CLASS]
+        metaclass = keywords.pop("metaclass", None)
+        if metaclass is None:
+            metaclass = self._metaclass_of(bases)
+        # A custom metaclass may prepare the namespace first;
+        # the class body then writes into that very mapping
+        # (enum's _EnumDict tracks members that way).
+        namespace = {}
+        if isinstance(metaclass, PyClass):
+            prepare = metaclass.lookup("__prepare__")
+            if prepare is not None:
+                namespace = self.call_value(
+                    self._bind_for_class(prepare, metaclass),
+                    [node.name, tuple(bases)], keywords, node)
+        elif isinstance(metaclass, type):
+            prepare = getattr(metaclass, "__prepare__", None)
+            if prepare is not None:
+                namespace = prepare(node.name, tuple(bases),
+                                    **keywords)
+        if not isinstance(namespace, dict):
+            namespace = dict(namespace)
+        qualname = env.qualname_prefix + node.name
+        class_env = Env(env)
+        class_env.is_class = True
+        class_env.qualname_prefix = qualname + "."
+        class_env.vars = namespace
+        class_env.vars.setdefault("__module__",
+                                  env.root().vars.get("__name__",
+                                                      "__main__"))
+        class_env.vars.setdefault("__qualname__", qualname)
+        local_names, global_names, nonlocal_names = \
+            _analyze_scope(node.body, None)
+        class_env.local_names = local_names
+        class_env.global_names = set(global_names)
+        class_env.nonlocal_names = set(nonlocal_names)
+        self._push_frame(getattr(self, "filename", "<pyroboros>"),
+                         node.line, node.name)
+        try:
+            self.exec_body(node.body, class_env)
+        finally:
+            self._pop_frame()
+        cls = self.make_class(node.name, bases, class_env.vars,
+                              metaclass, keywords, node)
+        # Fill the __class__ cell only now: a method called
+        # while the body is still running sees it unbound, like
+        # CPython, and a decorator replacing the class does not
+        # change what __class__ means inside its methods.
+        class_env.class_cell = cls
+        return cls
+
     # -- statements -----------------------------------------------------------
     def exec_body(self, body, env):
         result = None
@@ -4463,52 +4581,11 @@ class Interpreter:
             for base_node in node.bases:
                 base = self.evaluate(base_node, env)
                 bases.append(base)
-            if not bases:
-                bases = [OBJECT_CLASS]
             keywords = {}
             for keyword, value_node in \
                     getattr(node, "keywords", {}).items():
                 keywords[keyword] = self.evaluate(value_node, env)
-            metaclass = keywords.pop("metaclass", None)
-            if metaclass is None:
-                metaclass = self._metaclass_of(bases)
-            # A custom metaclass may prepare the namespace first;
-            # the class body then writes into that very mapping
-            # (enum's _EnumDict tracks members that way).
-            namespace = {}
-            if isinstance(metaclass, PyClass):
-                prepare = metaclass.lookup("__prepare__")
-                if prepare is not None:
-                    namespace = self.call_value(
-                        self._bind_for_class(prepare, metaclass),
-                        [node.name, tuple(bases)], keywords, node)
-            elif isinstance(metaclass, type):
-                prepare = getattr(metaclass, "__prepare__", None)
-                if prepare is not None:
-                    namespace = prepare(node.name, tuple(bases),
-                                        **keywords)
-            if not isinstance(namespace, dict):
-                namespace = dict(namespace)
-            class_env = Env(env)
-            class_env.is_class = True
-            class_env.vars = namespace
-            class_env.vars.setdefault("__module__",
-                                      env.root().vars.get("__name__",
-                                                          "__main__"))
-            class_env.vars.setdefault("__qualname__", node.name)
-            local_names, global_names, nonlocal_names = \
-                _analyze_scope(node.body, None)
-            class_env.local_names = local_names
-            class_env.global_names = set(global_names)
-            class_env.nonlocal_names = set(nonlocal_names)
-            self._push_frame(getattr(self, "filename", "<pyroboros>"),
-                             node.line, node.name)
-            try:
-                self.exec_body(node.body, class_env)
-            finally:
-                self._pop_frame()
-            cls = self.make_class(node.name, bases, class_env.vars,
-                                  metaclass, keywords, node)
+            cls = self.build_class(node, bases, keywords, env)
             for decorator in reversed(decorators):
                 cls = self.call_value(decorator, [cls], {}, node)
             self.assign(Node("name", node.line, id=node.name), cls,
@@ -4996,6 +5073,7 @@ class Interpreter:
             kwdefaults[param] = self.evaluate(default_node, env)
         func = PyFunction(self, name, node.params, node.body, env,
                           defaults, kwdefaults)
+        func.qualname = env.qualname_prefix + name
         func.is_async = bool(getattr(node, "is_async", False))
         func.filename = getattr(self, "filename", None) or "<pyroboros>"
         func.line = node.line
@@ -5041,6 +5119,7 @@ class Interpreter:
             env.local_names = func.local_names
             env.global_names = set(func.global_names)
             env.nonlocal_names = set(func.nonlocal_names)
+            env.qualname_prefix = func.qualname + ".<locals>."
             func._vm_env = env
         return env
 
@@ -5059,6 +5138,7 @@ class Interpreter:
             env.local_names = func.local_names
             env.global_names = set(func.global_names)
             env.nonlocal_names = set(func.nonlocal_names)
+            env.qualname_prefix = func.qualname + ".<locals>."
             for name in code.cell_names:
                 value = slots[code.slot_of[name]]
                 if value is not _UNBOUND:
@@ -5317,6 +5397,7 @@ class Interpreter:
                     node.name if node.kind == "def" else "<lambda>",
                     node.params, node.body, env, defaults,
                     kwdefaults)
+                func.qualname = env.qualname_prefix + func.name
                 func.is_async = bool(getattr(node, "is_async", False))
                 func.filename = frame[0]
                 func.line = node.line
@@ -5326,6 +5407,22 @@ class Interpreter:
                 func.global_names = global_names
                 func.nonlocal_names = nonlocal_names
                 push(func)
+            elif op == _OP_MAKE_CLASS:
+                node, nbases, keyword_names = arg
+                keywords = {}
+                for name in reversed(keyword_names):
+                    keywords[name] = pop()
+                # Rebuild in source order (dict order is visible
+                # to __prepare__/__init_subclass__).
+                keywords = {name: keywords[name]
+                            for name in keyword_names}
+                if nbases:
+                    bases = stack[len(stack) - nbases:]
+                    stack[len(stack) - nbases:] = []
+                else:
+                    bases = []
+                push(self.build_class(node, list(bases), keywords,
+                                      env))
             elif op == _OP_RETURN:
                 return pop()
             elif op == _OP_AUGMENTED:
@@ -5648,6 +5745,7 @@ class Interpreter:
                 # evaluation calling back into this function cannot
                 # disturb another activation's locals.
                 snapshot = Env(env.parent)
+                snapshot.qualname_prefix = env.qualname_prefix
                 snapshot.local_names = env.local_names
                 snapshot.global_names = set(env.global_names)
                 snapshot.nonlocal_names = set(env.nonlocal_names)
@@ -5725,6 +5823,7 @@ class Interpreter:
         local.local_names = func.local_names
         local.global_names = set(func.global_names)
         local.nonlocal_names = set(func.nonlocal_names)
+        local.qualname_prefix = func.qualname + ".<locals>."
         bound = {}
         if len(args) > len(positional) and params["vararg"] is None:
             self.error("TypeError: %s() takes %d positional arguments but "
@@ -6085,8 +6184,27 @@ class Interpreter:
                 node)
         current = env
         first = True
+        previous = None
         while current is not None:
+            if name == "__class__" and current.is_class \
+                    and not first and previous is not None and \
+                    not previous.is_comprehension:
+                # The implicit __class__ cell: a method (or a
+                # nested class body, or a closure inside a
+                # method) reads the class it was defined in,
+                # shadowing any enclosing or global __class__.
+                # A comprehension directly in the class body is
+                # the exception -- like the class namespace
+                # itself, the cell is invisible to it, so it
+                # falls through to the enclosing scope.
+                if current.class_cell is not None:
+                    return current.class_cell
+                self.error(
+                    "NameError: cannot access free variable "
+                    "'__class__' where it is not associated with "
+                    "a value in enclosing scope", node)
             if current.is_class and not first:
+                previous = current
                 current = current.parent
                 continue
             if name in current.vars:
@@ -6113,6 +6231,7 @@ class Interpreter:
                     "is not associated with a value in enclosing scope"
                     % name, node)
             first = False
+            previous = current
             current = current.parent
         if name in self.builtins:
             return self.builtins[name]
@@ -6270,6 +6389,7 @@ class Interpreter:
     def eval_comprehension(self, node, env):
         comp_env = Env(env)
         comp_env.is_comprehension = True
+        comp_env.qualname_prefix = env.qualname_prefix
         # Every target is a local of the comprehension scope from
         # the start (only the outermost iterable runs outside it),
         # so reading one before its generator binds it raises
@@ -6635,8 +6755,10 @@ class Interpreter:
             if name == "fdel":
                 return obj.fdel
         if isinstance(obj, PyFunction):
-            if name in ("__name__", "__qualname__"):
+            if name == "__name__":
                 return obj.name
+            if name == "__qualname__":
+                return obj.qualname
             if name == "__defaults__":
                 positional = obj.params["posonly"] + obj.params["args"]
                 defaults = [obj.defaults[param] for param in positional
@@ -7355,8 +7477,10 @@ class Interpreter:
                         for name in repr_names]
                 finally:
                     active.discard(id(self_obj))
-                return "%s(%s)" % (self_obj.cls.name,
-                                   ", ".join(parts))
+                return "%s(%s)" % (
+                    self_obj.cls.namespace.get(
+                        "__qualname__", self_obj.cls.name),
+                    ", ".join(parts))
 
             cls.namespace["__repr__"] = _GeneratedMethod(
                 dc_repr, "__repr__")
@@ -7453,6 +7577,11 @@ class Interpreter:
         if match_args:
             cls.namespace["__match_args__"] = tuple(
                 f.name for f in init_fields if not f.kw_only)
+        for value in cls.namespace.values():
+            if isinstance(value, _GeneratedMethod):
+                value.__qualname__ = "%s.%s" % (
+                    cls.namespace.get("__qualname__", cls.name),
+                    value.name)
         return cls
 
     def _dataclasses_module(self):
