@@ -2368,6 +2368,126 @@ def outer():
     return B().m(), C.x, C().m().__name__
 print(outer())
 """,
+    # lambda inside a comprehension on the VM: one shared cell
+    # per target for the whole comprehension, so every lambda
+    # sees the last value (a default argument still captures
+    # per iteration), and the target shadows a same-named local
+    # without leaking into it
+    """
+def f():
+    late = [lambda: i for i in range(3)]
+    early = [lambda i=i: i for i in range(3)]
+    return [g() for g in late], [g() for g in early]
+print(f())
+def g():
+    i = 99
+    y = 10
+    fs = [lambda: i + y for i in range(3)]
+    y = 20
+    return [h() for h in fs], i
+print(g())
+""",
+    # nested comprehensions: the outer target is one shared
+    # cell, each inner comprehension execution is fresh, and
+    # re-running a comprehension does not disturb old lambdas
+    """
+def f():
+    grid = [[lambda: (i, j) for j in range(2)] for i in range(3)]
+    shadow = [[lambda: i for i in range(2)] for i in range(3)]
+    return ([[g() for g in row] for row in grid],
+            [[g() for g in row] for row in shadow])
+print(f())
+def g():
+    groups = []
+    for k in range(3):
+        groups.append([lambda: i for i in range(k + 1)])
+    return [[h() for h in group] for group in groups]
+print(g())
+def rec(n):
+    fs = [lambda: i + n for i in range(2)]
+    if n:
+        return [h() for h in fs], rec(n - 1)
+    return [h() for h in fs]
+print(rec(2))
+""",
+    # dict/set comprehensions, several generators with a
+    # condition, tuple targets, and a lambda in a later
+    # iterable or in the condition
+    """
+def f():
+    d = {i: (lambda: i * 10) for i in range(3)}
+    s = {(lambda: i) for i in range(2)}
+    pairs = [lambda: (a, b) for a in range(2)
+             for b in range(3) if b > a]
+    tup = [lambda: x + y for x, y in [(1, 2), (3, 4)]]
+    later = [g for i in range(3) for g in [lambda: i]]
+    odds = [i for i in range(6) if (lambda: i % 2)()]
+    return (d[0](), sorted(g() for g in s),
+            [g() for g in pairs], [g() for g in tup],
+            [g() for g in later], odds)
+print(f())
+""",
+    # a lambda in a default argument captures the target, a
+    # lambda parameter shadows it, and a nested lambda inside
+    # the element captures through both scopes
+    """
+def f():
+    fs = [lambda g=(lambda: i): g() for i in range(3)]
+    hs = [lambda i: i * 10 for i in range(3)]
+    nested = [lambda: (lambda: i * 2) for i in range(3)]
+    deep = [lambda: [lambda: i + j for j in range(2)]
+            for i in range(3)]
+    return ([g() for g in fs], [g(5) for g in hs],
+            [g()() for g in nested],
+            [[g() for g in h()] for h in deep])
+print(f())
+""",
+    # reading a later target before its generator binds it is
+    # a NameError from the lambda, and __qualname__ does not
+    # grow a comprehension segment
+    """
+def f():
+    try:
+        return [i for i in range(1) if (lambda: j)()
+                for j in range(2)]
+    except NameError as e:
+        return type(e).__name__
+print(f())
+def h():
+    return [lambda: i for i in range(2)]
+print([g() for g in h()], h()[0].__qualname__)
+class C:
+    def m(self):
+        return [lambda: i for i in range(2)]
+print([g() for g in C().m()], C().m()[0].__qualname__)
+""",
+    # global/nonlocal names alongside a captured target, a
+    # walrus binding the function, and a lambda that captures
+    # only a function local (no target cell needed)
+    """
+i = 'global'
+def f():
+    global i
+    fs = [lambda: i for i in range(3)]
+    return [g() for g in fs], i
+print(f(), i)
+def outer():
+    n = 100
+    def inner():
+        nonlocal n
+        fs = [lambda: i + n for i in range(2)]
+        n = 200
+        return [g() for g in fs]
+    return inner(), n
+print(outer())
+def g():
+    y = 5
+    fs = [lambda: y for i in range(3)]
+    y = 6
+    seen = [lambda: n for i in range(3) if (n := i * 2) >= 0]
+    return [h() for h in fs], [h() for h in seen], n
+print(g())
+""",
 ]
 
 
@@ -2554,7 +2674,10 @@ class BytecodeTests(unittest.TestCase):
             "print(f([1, 2, 3]), g([4]), [fn() for fn in h([9])])\n")
         self.assertIsNotNone(env.vars["f"]._code)
         self.assertIsNone(env.vars["g"]._code)
-        self.assertIsNone(env.vars["h"]._code)
+        # A lambda capturing the comprehension target compiles
+        # too, and the target is not a cell of h itself.
+        self.assertIsNotNone(env.vars["h"]._code)
+        self.assertEqual(env.vars["h"]._code.cell_names, ())
 
     def test_nested_class_uses_bytecode(self):
         env = pyroboros.run_source(

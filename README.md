@@ -52,7 +52,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.15.0
+## What works in v0.16.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -154,7 +154,14 @@ python3 pyroboros.py examples/demo.py
   `nonlocal` binds in that namespace, and zero-argument
   `super()` inside a nested function raises `RuntimeError`
   like CPython instead of silently working. A lambda inside a
-  comprehension still falls back to the tree-walker. Nested
+  comprehension runs on the VM too: when it captures a
+  comprehension target, the comprehension gets its own
+  environment (fresh per execution) with one shared cell per
+  target, so every lambda sees the last value exactly like
+  CPython (a default argument still captures per iteration),
+  nested comprehensions chain their environments, and the
+  target still shadows a same-named local without leaking.
+  Nested
   `class` statements run on the VM too: decorators, bases and
   keyword values are bytecode, then the class body runs over
   the same cell environment, so it reads enclosing locals,
@@ -180,7 +187,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-189 differential tests: every snippet must print exactly what CPython
+195 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

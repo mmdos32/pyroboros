@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 
 
 class PyroborosError(Exception):
@@ -1833,7 +1833,9 @@ def _collect_refs(value, comp_bound, subtract, out):
             out.add(value.id)
         return
     if kind in ("def", "lambda"):
-        out.update(_free_names(value))
+        # A lambda inside a comprehension reads the comprehension
+        # targets from that scope, not from outside it.
+        out.update(_free_names(value) - comp_bound)
         _collect_refs(getattr(value, "decorators", []),
                       comp_bound, subtract, out)
         _collect_refs(list(value.params["defaults"].values()),
@@ -1842,7 +1844,7 @@ def _collect_refs(value, comp_bound, subtract, out):
                       comp_bound, subtract, out)
         return
     if kind == "class":
-        out.update(_class_free_names(value))
+        out.update(_class_free_names(value) - comp_bound)
         _collect_refs(value.decorators, comp_bound, subtract, out)
         _collect_refs(value.bases, comp_bound, subtract, out)
         _collect_refs(list(getattr(value, "keywords", {}).values()),
@@ -1899,25 +1901,30 @@ def _captured_names(body, local_names):
     captured = set()
     makes_functions = []
 
-    def walk(value):
+    def walk(value, comp_bound=frozenset()):
         if isinstance(value, (list, tuple)):
             for item in value:
-                walk(item)
+                walk(item, comp_bound)
             return
         if isinstance(value, dict):
             for item in value.values():
-                walk(item)
+                walk(item, comp_bound)
             return
         if not isinstance(value, Node):
             return
         if value.kind in ("def", "lambda"):
             makes_functions.append(True)
-            captured.update(_free_names(value) & local_names)
+            # A lambda inside a comprehension captures the
+            # comprehension targets from that scope; only the
+            # rest can be cells of this function.
+            captured.update((_free_names(value) - comp_bound)
+                            & local_names)
             # Decorators and defaults run in this scope and may
             # hold lambdas of their own; the body is a new scope.
-            walk(getattr(value, "decorators", []))
-            walk(list(value.params["defaults"].values()))
-            walk(list(value.params["kwdefaults"].values()))
+            walk(getattr(value, "decorators", []), comp_bound)
+            walk(list(value.params["defaults"].values()), comp_bound)
+            walk(list(value.params["kwdefaults"].values()),
+                 comp_bound)
             return
         if value.kind == "class":
             # The class body runs over the cell Env and its
@@ -1926,12 +1933,30 @@ def _captured_names(body, local_names):
             # nested def's captures.  Decorators, bases and
             # keywords run in this scope and may hold lambdas.
             makes_functions.append(True)
-            captured.update(_class_free_names(value) & local_names)
-            walk(value.decorators)
-            walk(value.bases)
-            walk(list(getattr(value, "keywords", {}).values()))
+            captured.update((_class_free_names(value) - comp_bound)
+                            & local_names)
+            walk(value.decorators, comp_bound)
+            walk(value.bases, comp_bound)
+            walk(list(getattr(value, "keywords", {}).values()),
+                 comp_bound)
             return
-        walk(list(value.fields.values()))
+        if value.kind in ("listcomp", "setcomp", "dictcomp",
+                          "genexp"):
+            # Only the outermost iterable runs in this scope;
+            # the rest runs in the comprehension's own scope,
+            # whose targets shadow same-named locals here.
+            walk(value.generators[0].iter, comp_bound)
+            targets = set()
+            for gen in value.generators:
+                _target_names(gen.target, targets)
+            inner_bound = comp_bound | targets
+            for gen in value.generators[1:]:
+                walk(gen.iter, inner_bound)
+            for gen in value.generators:
+                walk(gen.ifs, inner_bound)
+            walk(value.elt, inner_bound)
+            return
+        walk(list(value.fields.values()), comp_bound)
 
     walk(body)
     return captured, bool(makes_functions)
@@ -1965,7 +1990,12 @@ def _captured_names(body, local_names):
 # instead of a slot, so the closure sees later writes and its
 # nonlocal writes are seen here, exactly like CPython; the nested
 # function's closure is that Env.  A lambda inside a comprehension
-# (capturing the iteration target) still falls back.
+# compiles too: when a lambda captures a comprehension target, the
+# comprehension gets its own Env (fresh per execution, one shared
+# cell per target for the whole comprehension, like CPython -- the
+# lambdas all see the last value), the target stores sync into it,
+# and the lambda's closure is that Env, chained to any enclosing
+# comprehension Env and then the function's cell Env.
 # Nested class statements compile too: decorators, bases and
 # keywords are bytecode, then MAKE_CLASS runs the class body
 # (the evaluator's build_class, shared with the tree-walker)
@@ -2055,6 +2085,8 @@ _OP_STORE_CELL = 69
 _OP_DEL_CELL = 70
 _OP_MAKE_FUNCTION = 71
 _OP_MAKE_CLASS = 72
+_OP_MAKE_COMP_ENV = 73
+_OP_STORE_COMP_CELL = 74
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2119,7 +2151,8 @@ class _BytecodeCompiler:
         self.simple_params = not params["kwonly"] and \
             not params["vararg"] and not params["kwarg"]
         # Comprehension scopes being compiled, innermost last; each
-        # maps every target name of that comprehension to its slot.
+        # is (target name -> slot, Env slot or None).  The Env slot
+        # is set only when a lambda inside captures a target.
         self.comp_scopes = []
         self.next_slot = len(self.slot_of)
         self.hidden_names = {}
@@ -2386,10 +2419,20 @@ class _BytecodeCompiler:
             return
         raise _VMUnsupported()
 
+    def comp_env_slot(self):
+        """Slot of the innermost enclosing comprehension Env, or
+        -1 when the closure is the function's own cell Env."""
+        for _targets, env_slot in reversed(self.comp_scopes):
+            if env_slot is not None:
+                return env_slot
+        return -1
+
     def make_function_code(self, node):
         """Compile a nested def/lambda creation: defaults are
         evaluated here (they may read any local), then
-        MAKE_FUNCTION builds the PyFunction over the cell Env."""
+        MAKE_FUNCTION builds the PyFunction over the cell Env --
+        or over the enclosing comprehension Env for a lambda
+        inside a comprehension, so it captures the targets."""
         default_names = list(node.params["defaults"])
         for name in default_names:
             self.expr(node.params["defaults"][name])
@@ -2398,7 +2441,8 @@ class _BytecodeCompiler:
             self.expr(node.params["kwdefaults"][name])
         self.emit(_OP_MAKE_FUNCTION,
                   (node, tuple(default_names),
-                   tuple(kwdefault_names)), node.line)
+                   tuple(kwdefault_names), self.comp_env_slot()),
+                  node.line)
 
     def stmt_def(self, node):
         line = node.line
@@ -2813,9 +2857,9 @@ class _BytecodeCompiler:
             self.emit(_OP_LOAD_CONST, node.value, line)
             return
         if kind == "name":
-            for scope in reversed(self.comp_scopes):
-                if node.id in scope:
-                    self.emit(_OP_LOAD_FAST, scope[node.id], line)
+            for targets, _env_slot in reversed(self.comp_scopes):
+                if node.id in targets:
+                    self.emit(_OP_LOAD_FAST, targets[node.id], line)
                     return
             self.load_name(node.id, line)
             return
@@ -2992,15 +3036,40 @@ class _BytecodeCompiler:
             self.comprehension(node)
             return
         if kind == "lambda":
-            if self.comp_scopes:
-                # Capturing a comprehension target needs a cell
-                # per iteration; the tree-walker handles it.
-                raise _VMUnsupported()
             self.make_function_code(node)
             return
         raise _VMUnsupported()
 
     # -- comprehensions -------------------------------------------------------
+    def comp_captures_target(self, node, targets):
+        """True if a lambda that runs inside this comprehension
+        captures one of its targets.  The outermost iterable runs
+        outside the comprehension scope, so it is not searched;
+        nested comprehensions are searched whole (their outermost
+        iterable runs in this scope, and a lambda deeper in can
+        still capture this comprehension's targets).  Searching a
+        lambda body whole can over-report when an inner lambda's
+        capture is really the outer lambda's parameter -- that
+        only costs an Env nobody reads wrongly, since the
+        parameter's own Env shadows it."""
+        parts = [gen.ifs for gen in node.generators]
+        parts += [gen.iter for gen in node.generators[1:]]
+        parts.append(node.elt)
+
+        def search(value):
+            if isinstance(value, (list, tuple)):
+                return any(search(item) for item in value)
+            if isinstance(value, dict):
+                return any(search(item) for item in value.values())
+            if not isinstance(value, Node):
+                return False
+            if value.kind == "lambda" and \
+                    _free_names(value) & targets:
+                return True
+            return search(list(value.fields.values()))
+
+        return search(parts)
+
     def comprehension(self, node):
         """Inline a list/set/dict comprehension as nested loops.
 
@@ -3008,8 +3077,13 @@ class _BytecodeCompiler:
         slots, so targets keep the comprehension's own scope: they
         shadow function locals of the same name inside it and never
         leak out.  A walrus inside still binds the function local,
-        exactly like the tree-walker.  Generator expressions stay
-        lazy on the tree-walker, as do async comprehensions.
+        exactly like the tree-walker.  When a lambda inside
+        captures a target, the comprehension also gets an Env
+        (fresh per execution) that target stores sync into and
+        the lambda closes over, so late binding matches CPython:
+        one shared cell per target, every lambda sees the last
+        value.  Generator expressions stay lazy on the
+        tree-walker, as do async comprehensions.
         """
         if any(getattr(gen, "is_async", False)
                for gen in node.generators):
@@ -3025,15 +3099,25 @@ class _BytecodeCompiler:
         scope = {}
         for gen in node.generators:
             self.comp_target_slots(gen.target, scope)
+        env_slot = None
+        if self.comp_captures_target(node, set(scope)):
+            env_slot = self.alloc_slot(".comp_env")
+            # The Env chains to the enclosing comprehension Env
+            # (if any), else to the function's cell Env.
+            self.emit(_OP_MAKE_COMP_ENV,
+                      (self.comp_env_slot(), tuple(sorted(scope))),
+                      line)
+            self.emit(_OP_STORE_FAST, env_slot, line)
         build_op = {"listcomp": _OP_BUILD_LIST,
                     "setcomp": _OP_BUILD_SET,
                     "dictcomp": _OP_BUILD_DICT}[node.kind]
         self.emit(build_op, 0, line)
         self.emit(_OP_STORE_FAST, acc_slot, line)
-        self.comp_generators(node, 0, acc_slot, scope)
+        self.comp_generators(node, 0, acc_slot, scope, env_slot)
         self.emit(_OP_LOAD_FAST, acc_slot, line)
 
-    def comp_generators(self, node, index, acc_slot, scope):
+    def comp_generators(self, node, index, acc_slot, scope,
+                        env_slot):
         line = node.line
         if index >= len(node.generators):
             self.emit(_OP_LOAD_FAST, acc_slot, line)
@@ -3060,16 +3144,17 @@ class _BytecodeCompiler:
         self.emit(_OP_GET_ITER, None, line)
         start = self.here()
         for_iter = self.emit(_OP_FOR_ITER, 0, line)
-        self.store_comp(gen.target, scope)
+        self.store_comp(gen.target, scope, env_slot)
         if index == 0:
-            self.comp_scopes.append(scope)
+            self.comp_scopes.append((scope, env_slot))
         try:
             skip_jumps = []
             for cond in gen.ifs:
                 self.expr(cond)
                 skip_jumps.append(
                     self.emit(_OP_POP_JUMP_IF_FALSE, 0, line))
-            self.comp_generators(node, index + 1, acc_slot, scope)
+            self.comp_generators(node, index + 1, acc_slot, scope,
+                                 env_slot)
         finally:
             if index == 0:
                 self.comp_scopes.pop()
@@ -3091,13 +3176,19 @@ class _BytecodeCompiler:
             return
         raise _VMUnsupported()
 
-    def store_comp(self, target, mapping):
+    def store_comp(self, target, mapping, env_slot):
         """Store the value on top of the stack into a comprehension
-        target (names and tuples of names only)."""
+        target (names and tuples of names only), syncing it into
+        the comprehension Env when a lambda captures it."""
         kind = target.kind
         line = target.line
         if kind == "name":
+            if env_slot is not None:
+                self.emit(_OP_DUP, None, line)
             self.emit(_OP_STORE_FAST, mapping[target.id], line)
+            if env_slot is not None:
+                self.emit(_OP_STORE_COMP_CELL,
+                          (env_slot, target.id), line)
             return
         if kind in ("tuple", "list"):
             starred = [i for i, elt in enumerate(target.elts)
@@ -3110,7 +3201,7 @@ class _BytecodeCompiler:
             for elt in target.elts:
                 self.store_comp(
                     elt.value if elt.kind == "starred" else elt,
-                    mapping)
+                    mapping, env_slot)
             return
         raise _VMUnsupported()
 
@@ -5384,20 +5475,38 @@ class Interpreter:
                                "variable %r where it is not associated "
                                "with a value" % arg, None)
                 del env.vars[arg]
+            elif op == _OP_MAKE_COMP_ENV:
+                parent_slot, target_names = arg
+                parent = slots[parent_slot] \
+                    if parent_slot >= 0 else env
+                comp_env = Env(parent)
+                comp_env.is_comprehension = True
+                comp_env.local_names = set(target_names)
+                comp_env.qualname_prefix = parent.qualname_prefix
+                push(comp_env)
+            elif op == _OP_STORE_COMP_CELL:
+                env_slot, name = arg
+                slots[env_slot].vars[name] = pop()
             elif op == _OP_MAKE_FUNCTION:
-                node, default_names, kwdefault_names = arg
+                node, default_names, kwdefault_names, \
+                    closure_slot = arg
                 kwdefaults = {}
                 for name in reversed(kwdefault_names):
                     kwdefaults[name] = pop()
                 defaults = {}
                 for name in reversed(default_names):
                     defaults[name] = pop()
+                # A lambda inside a comprehension closes over the
+                # comprehension Env (its targets are cells there);
+                # everything else closes over the cell Env.
+                closure = slots[closure_slot] \
+                    if closure_slot >= 0 else env
                 func = PyFunction(
                     self,
                     node.name if node.kind == "def" else "<lambda>",
-                    node.params, node.body, env, defaults,
+                    node.params, node.body, closure, defaults,
                     kwdefaults)
-                func.qualname = env.qualname_prefix + func.name
+                func.qualname = closure.qualname_prefix + func.name
                 func.is_async = bool(getattr(node, "is_async", False))
                 func.filename = frame[0]
                 func.line = node.line
