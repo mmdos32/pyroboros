@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 
 
 class PyroborosError(Exception):
@@ -1888,6 +1888,72 @@ def _class_free_names(node):
     return (refs - global_names) | nonlocal_names
 
 
+def _genexp_refs(node):
+    """Names a generator expression reads from the enclosing
+    scope, plus its target names.  The outermost iterable runs
+    in the enclosing scope itself, so it contributes nothing;
+    everything else (later iterables, conditions, the element)
+    runs in the genexp's own scope, whose targets shadow
+    same-named enclosing locals."""
+    targets = set()
+    for gen in node.generators:
+        _target_names(gen.target, targets)
+    refs = set()
+    for gen in node.generators[1:]:
+        _collect_refs(gen.iter, targets, (), refs)
+    for gen in node.generators:
+        _collect_refs(gen.ifs, targets, (), refs)
+    _collect_refs(node.elt, targets, (), refs)
+    return refs, targets
+
+
+def _walrus_targets(value, out):
+    """Walrus targets that bind the containing function scope.
+
+    A walrus inside a comprehension binds the containing scope
+    (PEP 572), even through nested comprehensions and generator
+    expressions, but a lambda/def/class body is its own scope --
+    only its defaults/decorators/bases run here.  A nested
+    comprehension's outermost iterable is not descended into:
+    CPython rejects a walrus there outright, and the compiler
+    falls back to the tree-walker for it."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _walrus_targets(item, out)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _walrus_targets(item, out)
+        return
+    if not isinstance(value, Node):
+        return
+    kind = value.kind
+    if kind in ("def", "lambda"):
+        _walrus_targets(getattr(value, "decorators", []), out)
+        _walrus_targets(list(value.params["defaults"].values()), out)
+        _walrus_targets(list(value.params["kwdefaults"].values()),
+                        out)
+        return
+    if kind == "class":
+        _walrus_targets(value.decorators, out)
+        _walrus_targets(value.bases, out)
+        _walrus_targets(
+            list(getattr(value, "keywords", {}).values()), out)
+        return
+    if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
+        _walrus_targets(value.elt, out)
+        for gen in value.generators:
+            _walrus_targets(gen.ifs, out)
+        for gen in value.generators[1:]:
+            _walrus_targets(gen.iter, out)
+        return
+    if kind == "namedexpr":
+        out.add(value.target)
+        _walrus_targets(value.value, out)
+        return
+    _walrus_targets(list(value.fields.values()), out)
+
+
 def _captured_names(body, local_names):
     """Locals of one function that a nested def/lambda/class
     captures, plus whether the body creates a function at all.
@@ -1940,8 +2006,22 @@ def _captured_names(body, local_names):
             walk(list(getattr(value, "keywords", {}).values()),
                  comp_bound)
             return
-        if value.kind in ("listcomp", "setcomp", "dictcomp",
-                          "genexp"):
+        if value.kind == "genexp":
+            # A genexp is a lazy nested scope like a lambda: the
+            # enclosing locals its element/conditions/later
+            # iterables read (and the walrus targets it binds in
+            # this scope) must be cells, so it sees later writes
+            # and its walrus writes are seen here.  Only the
+            # outermost iterable runs in this scope.
+            makes_functions.append(True)
+            refs, _targets = _genexp_refs(value)
+            walrus = set()
+            _walrus_targets(value, walrus)
+            captured.update(((refs | walrus) - comp_bound)
+                            & local_names)
+            walk(value.generators[0].iter, comp_bound)
+            return
+        if value.kind in ("listcomp", "setcomp", "dictcomp"):
             # Only the outermost iterable runs in this scope;
             # the rest runs in the comprehension's own scope,
             # whose targets shadow same-named locals here.
@@ -2003,8 +2083,18 @@ def _captured_names(body, local_names):
 # methods capture them with late binding, and metaclass
 # __prepare__/__init_subclass__ see the same namespace as on
 # the tree-walker.
-# Anything outside the subset -- generator
-# expressions, async comprehensions, star imports,
+# Generator expressions compile too: the outermost iterable is
+# evaluated (and iter() called) eagerly in the enclosing scope,
+# like CPython, then MAKE_GENEXP builds a lazy generator whose
+# body is its own bytecode code object -- the same inlined
+# comprehension loops, but the element YIELDs instead of
+# appending.  It closes over the cell Env (or the enclosing
+# comprehension Env), so enclosing locals are read late, a
+# walrus inside binds the containing function, and a lambda or
+# nested genexp capturing a target gets the comprehension Env
+# with one shared cell per target, exactly like a listcomp.
+# Anything outside the subset -- async comprehensions and
+# async generator expressions, star imports,
 # generators, async -- falls back to the tree-walking evaluator
 # unchanged, so semantics never depend on the VM being complete.
 # The VM reuses the evaluator's helpers
@@ -2087,6 +2177,8 @@ _OP_MAKE_FUNCTION = 71
 _OP_MAKE_CLASS = 72
 _OP_MAKE_COMP_ENV = 73
 _OP_STORE_COMP_CELL = 74
+_OP_MAKE_GENEXP = 75
+_OP_YIELD = 76
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -3035,6 +3127,20 @@ class _BytecodeCompiler:
         if kind in ("listcomp", "setcomp", "dictcomp"):
             self.comprehension(node)
             return
+        if kind == "genexp":
+            # The outermost iterable is evaluated and iter()-ed
+            # eagerly here, in the enclosing scope, like
+            # CPython; the rest is lazy bytecode in its own
+            # code object, closing over the cell Env (or the
+            # enclosing comprehension Env, when it captures a
+            # comprehension target).
+            code, targets, global_names = self.genexp_code(node)
+            self.expr(node.generators[0].iter)
+            self.emit(_OP_GET_ITER, None, line)
+            self.emit(_OP_MAKE_GENEXP,
+                      (code, self.comp_env_slot(), targets,
+                       global_names), line)
+            return
         if kind == "lambda":
             self.make_function_code(node)
             return
@@ -3066,9 +3172,68 @@ class _BytecodeCompiler:
             if value.kind == "lambda" and \
                     _free_names(value) & targets:
                 return True
+            if value.kind == "genexp":
+                # A nested genexp reads the targets late, when
+                # it is consumed, so they must be cells too.
+                # Its outermost iterable runs in this scope and
+                # reads the slots directly; only the rest needs
+                # the Env (a lambda in that iterable is found by
+                # the field search below).
+                refs, _own = _genexp_refs(value)
+                if refs & targets:
+                    return True
             return search(list(value.fields.values()))
 
         return search(parts)
+
+    def genexp_code(self, node):
+        """Compile a generator expression body to its own code
+        object, run lazily by MAKE_GENEXP.
+
+        The targets are the genexp scope's locals (hidden slots,
+        like a comprehension's); every other name reads through
+        the closure Env, so enclosing locals -- which
+        _captured_names turned into cells -- are seen late,
+        exactly like CPython.  A walrus inside binds the
+        containing function: it stores nonlocal (or global, when
+        the containing function declared it global), landing in
+        that function's cell.  Async generator expressions and
+        a yield/await in the element stay on the tree-walker,
+        as does a walrus rebinding a comprehension target
+        (a SyntaxError in CPython)."""
+        if any(getattr(gen, "is_async", False)
+               for gen in node.generators):
+            raise _VMUnsupported()
+        parts = [node.elt]
+        for gen in node.generators:
+            parts += gen.ifs
+        for gen in node.generators[1:]:
+            parts.append(gen.iter)
+        if _contains_kind(parts, ("await", "yield", "yieldfrom")):
+            raise _VMUnsupported()
+        refs, targets = _genexp_refs(node)
+        walrus = set()
+        _walrus_targets(node, walrus)
+        if walrus & targets:
+            raise _VMUnsupported()
+        for scope, _env_slot in self.comp_scopes:
+            if walrus & set(scope):
+                raise _VMUnsupported()
+        global_names = ((refs | walrus) & self.global_names) \
+            - targets
+        params = {"posonly": [], "args": [".0"], "defaults": {},
+                  "kwonly": [], "kwdefaults": {}, "vararg": None,
+                  "kwarg": None}
+        sub = _BytecodeCompiler(params, targets, global_names,
+                                walrus - global_names)
+        sub.comprehension(node)
+        sub.emit(_OP_LOAD_CONST, None, node.line)
+        sub.emit(_OP_RETURN, None, node.line)
+        code = _Code(sub.instrs, sub.slot_of, sub.param_slots,
+                     sub.simple_params, sub.next_slot,
+                     sub.hidden_names)
+        return code, tuple(sorted(targets)), \
+            tuple(sorted(global_names))
 
     def comprehension(self, node):
         """Inline a list/set/dict comprehension as nested loops.
@@ -3082,14 +3247,19 @@ class _BytecodeCompiler:
         (fresh per execution) that target stores sync into and
         the lambda closes over, so late binding matches CPython:
         one shared cell per target, every lambda sees the last
-        value.  Generator expressions stay lazy on the
-        tree-walker, as do async comprehensions.
+        value.  A generator expression compiles the same loops
+        in its own code object (see genexp_code), except the
+        element yields instead of appending and the outermost
+        iterator arrives in slot 0, already evaluated eagerly by
+        the enclosing scope.  Async comprehensions stay on the
+        tree-walker.
         """
         if any(getattr(gen, "is_async", False)
                for gen in node.generators):
             raise _VMUnsupported()
         line = node.line
-        acc_slot = self.alloc_slot(".comp_acc")
+        acc_slot = None if node.kind == "genexp" else \
+            self.alloc_slot(".comp_acc")
         # One hidden slot per target name for the whole
         # comprehension, like CPython's comprehension scope: every
         # target is a local of that scope from the start, so reading
@@ -3108,18 +3278,27 @@ class _BytecodeCompiler:
                       (self.comp_env_slot(), tuple(sorted(scope))),
                       line)
             self.emit(_OP_STORE_FAST, env_slot, line)
-        build_op = {"listcomp": _OP_BUILD_LIST,
-                    "setcomp": _OP_BUILD_SET,
-                    "dictcomp": _OP_BUILD_DICT}[node.kind]
-        self.emit(build_op, 0, line)
-        self.emit(_OP_STORE_FAST, acc_slot, line)
+        if node.kind != "genexp":
+            build_op = {"listcomp": _OP_BUILD_LIST,
+                        "setcomp": _OP_BUILD_SET,
+                        "dictcomp": _OP_BUILD_DICT}[node.kind]
+            self.emit(build_op, 0, line)
+            self.emit(_OP_STORE_FAST, acc_slot, line)
         self.comp_generators(node, 0, acc_slot, scope, env_slot)
-        self.emit(_OP_LOAD_FAST, acc_slot, line)
+        if node.kind != "genexp":
+            self.emit(_OP_LOAD_FAST, acc_slot, line)
 
     def comp_generators(self, node, index, acc_slot, scope,
                         env_slot):
         line = node.line
         if index >= len(node.generators):
+            if node.kind == "genexp":
+                self.expr(node.elt)
+                self.emit(_OP_YIELD, None, line)
+                # The sent value is the yield expression's
+                # value; a genexp discards it, like CPython.
+                self.emit(_OP_POP, None, line)
+                return
             self.emit(_OP_LOAD_FAST, acc_slot, line)
             if node.kind == "dictcomp":
                 self.expr(node.elt.key)
@@ -3139,9 +3318,14 @@ class _BytecodeCompiler:
         # still reads the enclosing scope (the function, an outer
         # comprehension, or a global), like CPython.  Everything
         # after it -- conditions, later iterables, the element --
-        # sees the comprehension scope.
-        self.expr(gen.iter)
-        self.emit(_OP_GET_ITER, None, line)
+        # sees the comprehension scope.  A genexp's outermost
+        # iterator was evaluated and iter()-ed eagerly by the
+        # enclosing scope and arrives in slot 0.
+        if index == 0 and node.kind == "genexp":
+            self.emit(_OP_LOAD_FAST, self.slot_of[".0"], line)
+        else:
+            self.expr(gen.iter)
+            self.emit(_OP_GET_ITER, None, line)
         start = self.here()
         for_iter = self.emit(_OP_FOR_ITER, 0, line)
         self.store_comp(gen.target, scope, env_slot)
@@ -5247,14 +5431,16 @@ class Interpreter:
             frames.pop()
             self._tls.in_async = outer_async
 
-    def _run_code(self, code, slots, env, super_func, frame):
+    def _run_code(self, code, slots, env, super_func, frame,
+                  yield_fn=None):
         stack = []
         handlers = []
         pc = 0
         while True:
             try:
                 return self._vm_dispatch(code, slots, env, super_func,
-                                         frame, stack, handlers, pc)
+                                         frame, stack, handlers, pc,
+                                         yield_fn)
             except BaseException as exc:
                 # Unwind to the innermost handler/finally/with entry
                 # (or re-raise out of the function if there is none).
@@ -5357,7 +5543,7 @@ class Interpreter:
         raise exc
 
     def _vm_dispatch(self, code, slots, env, super_func, frame,
-                     stack, handlers, pc):
+                     stack, handlers, pc, yield_fn=None):
         instrs = code.instrs
         push = stack.append
         pop = stack.pop
@@ -5487,6 +5673,56 @@ class Interpreter:
             elif op == _OP_STORE_COMP_CELL:
                 env_slot, name = arg
                 slots[env_slot].vars[name] = pop()
+            elif op == _OP_MAKE_GENEXP:
+                gen_code, closure_slot, targets, global_names = arg
+                iterator = pop()
+                # Close over the enclosing comprehension Env when
+                # the genexp captures a target, else the cell
+                # Env, so enclosing locals are read late.
+                closure = slots[closure_slot] \
+                    if closure_slot >= 0 else env
+                gen_env = Env(closure)
+                gen_env.is_comprehension = True
+                gen_env.local_names = set(targets)
+                gen_env.global_names = set(global_names)
+                gen_env.qualname_prefix = \
+                    closure.qualname_prefix + "<genexpr>."
+                filename = frame[0]
+                gen_line = line
+
+                def executor(yield_fn, _code=gen_code,
+                             _iterator=iterator, _env=gen_env,
+                             _filename=filename, _line=gen_line):
+                    # Runs on the generator thread, parked at
+                    # each YIELD, like a tree-walker genexp.
+                    self._tls.yield_fn = yield_fn
+                    self._tls.in_async = False
+                    gen_frame = [_filename, _line, "<genexpr>"]
+                    frames = self._frames()
+                    frames.append(gen_frame)
+                    gen_slots = [_UNBOUND] * _code.nlocals
+                    gen_slots[0] = _iterator
+                    try:
+                        return self._run_code(
+                            _code, gen_slots, _env, None,
+                            gen_frame, yield_fn)
+                    except (_Raise, PyroborosError) as exc:
+                        if getattr(exc, "pyro_frames",
+                                   None) is None:
+                            exc.pyro_frames = \
+                                self._snapshot_frames()
+                        raise
+                    finally:
+                        frames.pop()
+
+                gen = _ThreadGenerator(executor)
+                gen.interp = self
+                push(gen)
+            elif op == _OP_YIELD:
+                # Park this thread until the consumer sends,
+                # throws or closes; a throw raises here, at the
+                # yield point, like CPython.
+                push(yield_fn(pop()))
             elif op == _OP_MAKE_FUNCTION:
                 node, default_names, kwdefault_names, \
                     closure_slot = arg
@@ -6498,7 +6734,8 @@ class Interpreter:
     def eval_comprehension(self, node, env):
         comp_env = Env(env)
         comp_env.is_comprehension = True
-        comp_env.qualname_prefix = env.qualname_prefix
+        comp_env.qualname_prefix = env.qualname_prefix + \
+            ("<genexpr>." if node.kind == "genexp" else "")
         # Every target is a local of the comprehension scope from
         # the start (only the outermost iterable runs outside it),
         # so reading one before its generator binds it raises
@@ -6508,7 +6745,7 @@ class Interpreter:
             _target_names(gen.target, comp_env.local_names)
         results = []
 
-        def walk(index, emit):
+        def walk(index, emit, first=_UNBOUND):
             if index >= len(node.generators):
                 if node.kind == "dictcomp":
                     emit((self.evaluate(node.elt.key, comp_env),
@@ -6517,7 +6754,13 @@ class Interpreter:
                     emit(self.evaluate(node.elt, comp_env))
                 return
             gen = node.generators[index]
-            if index == 0:
+            if index == 0 and first is not _UNBOUND:
+                # A genexp's outermost iterable was already
+                # evaluated eagerly (see below); first is the
+                # iterable itself, or its iterator for a plain
+                # genexp, whose iter() also runs eagerly.
+                iterable = first
+            elif index == 0:
                 iterable = self.evaluate(gen.iter, env)
             else:
                 iterable = self.evaluate(gen.iter, comp_env)
@@ -6548,21 +6791,28 @@ class Interpreter:
                     walk(index + 1, emit)
 
         if node.kind == "genexp":
-            # Lazy, like CPython: nothing runs until the first next().
-            # An async clause (or await in the element) makes it an
+            # Lazy, like CPython: the element, conditions and
+            # later iterables run only as items are pulled.  The
+            # outermost iterable is the exception -- it is
+            # evaluated (and, for a plain genexp, iter() called)
+            # eagerly, in the enclosing scope, at creation.  An
+            # async clause (or await in the element) makes it an
             # async generator instead, also like CPython.
             is_async_gen = _contains_kind(node.elt, ("await",)) or \
                 any(getattr(gen, "is_async", False)
                     for gen in node.generators)
+            first = self.evaluate(node.generators[0].iter, env)
+            if not is_async_gen:
+                first = self.iterate(first, node)
             filename = getattr(self, "filename", None) or "<pyroboros>"
 
             def executor(yield_fn, _filename=filename, _line=node.line,
-                         _is_async=is_async_gen):
+                         _is_async=is_async_gen, _first=first):
                 self._tls.yield_fn = yield_fn
                 self._tls.in_async = _is_async
                 self._push_frame(_filename, _line, "<genexpr>")
                 try:
-                    walk(0, yield_fn)
+                    walk(0, yield_fn, _first)
                 except (_Raise, PyroborosError) as exc:
                     if getattr(exc, "pyro_frames", None) is None:
                         exc.pyro_frames = self._snapshot_frames()

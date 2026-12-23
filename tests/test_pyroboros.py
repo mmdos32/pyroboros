@@ -2488,6 +2488,202 @@ def g():
     return [h() for h in fs], [h() for h in seen], n
 print(g())
 """,
+    # generator expressions on the VM: the outermost iterable
+    # (and iter()) run eagerly at creation, the element stays
+    # lazy, enclosing locals are read late, and the target
+    # shadows a same-named local without leaking
+    """
+log = []
+def src():
+    log.append('src')
+    return [1, 2, 3]
+class It:
+    def __iter__(self):
+        log.append('iter')
+        return iter([10, 20])
+def f():
+    gen = (x * 2 for x in src())
+    print('created', log)
+    print(next(gen), list(gen))
+    gen2 = (x for x in It())
+    print('created2', log, list(gen2))
+f()
+gen = (x for x in src())
+print('module created', log, list(gen))
+def h():
+    x = 99
+    gen = (x + i for i in range(2))
+    x = 1
+    print(list(gen), x)
+    print(list(i for i in range(2)))
+    try:
+        print(i)
+    except NameError:
+        print('no leak')
+h()
+""",
+    # a walrus inside a genexp binds the containing function
+    # (even through a nested comprehension), a lambda capturing
+    # the target sees one shared cell, and a genexp inside a
+    # comprehension or another genexp reads its target late
+    """
+def w():
+    gen = ((y := i * 2) + y for i in range(3))
+    print(list(gen), y)
+    gen2 = ([(z := i) for i in range(2)] for _ in range(1))
+    print(list(gen2), z)
+w()
+def lam():
+    fns = list((lambda: i) for i in range(3))
+    early = list((lambda i=i: i) for i in range(3))
+    print([fn() for fn in fns], [fn() for fn in early])
+    print(fns[0].__qualname__)
+lam()
+def nest():
+    gs = [(j + i for j in range(2)) for i in range(3)]
+    print([list(x) for x in gs])
+    gs2 = list((j + i for j in range(2)) for i in range(3))
+    print([list(x) for x in gs2])
+nest()
+""",
+    # several generators with conditions, tuple targets, and
+    # the send/throw/close protocol with exception timing
+    """
+def multi():
+    print(list(a * b for a in range(3) for b in range(3)
+               if a < b))
+    print(list(x + y for x, y in [(1, 2), (3, 4)]))
+    print(sum(i for i in range(10) if i % 2))
+multi()
+def proto():
+    gen = (i for i in range(3))
+    print(next(gen), gen.send(99))
+    gen.close()
+    try:
+        next(gen)
+    except StopIteration:
+        print('closed')
+    gen2 = (1 // i for i in [1, 0])
+    print(next(gen2))
+    try:
+        next(gen2)
+    except ZeroDivisionError:
+        print('zde')
+    gen3 = (i for i in range(3))
+    print(next(gen3))
+    try:
+        gen3.throw(ValueError('x'))
+    except ValueError:
+        print('thrown')
+proto()
+""",
+    # global/nonlocal names through a genexp, __class__ in a
+    # method genexp, and a deleted local read late
+    """
+counter = 0
+def glob():
+    global counter
+    gen = ((counter := i) for i in range(3))
+    print(list(gen), counter)
+    gen2 = (counter + i for i in range(2))
+    counter = 100
+    print(list(gen2))
+glob()
+print('counter', counter)
+def outer():
+    n = 0
+    def inner():
+        nonlocal n
+        gen = ((n := i) for i in range(3))
+        print(list(gen))
+    inner()
+    print('n', n)
+outer()
+class C:
+    def name(self):
+        return list(__class__.__name__ for _ in range(1))
+    def m(self):
+        v = 1
+        gen = (v for _ in range(1))
+        v = 2
+        return list(gen)
+print(C().name(), C().m())
+def dele():
+    x = 1
+    gen = (x for _ in range(1))
+    del x
+    try:
+        print(list(gen))
+    except NameError as e:
+        print(type(e).__name__)
+dele()
+""",
+    # recursion gets fresh cells per activation, genexps in
+    # displays/calls, and reading a later target before its
+    # generator binds it
+    """
+def rec(n):
+    gens = [(n + i for i in range(2))]
+    if n:
+        gens += rec(n - 1)
+    return gens
+print([list(g) for g in rec(2)])
+def misc():
+    print(list({i: i * i for i in range(x)} for x in range(3)))
+    print([*(i for i in range(3))], sorted({i % 2
+                                             for i in range(5)}))
+    print(max(i * i for i in range(5)))
+misc()
+def unbound():
+    try:
+        print(list(i for i in range(1) if j for j in range(2)))
+    except NameError as e:
+        print(type(e).__name__)
+    try:
+        print(list((lambda: j)() for i in range(1)
+                   for j in range(2)))
+    except NameError as e:
+        print(type(e).__name__)
+unbound()
+""",
+    # a genexp in a class body sees the class namespace only
+    # in its outermost iterable, errors in that iterable
+    # raise at creation, and a custom iterable works
+    """
+class E:
+    xs = [1, 2]
+    a = list(x for x in xs)
+    try:
+        b = list(xs for _ in range(1))
+    except NameError:
+        b = 'NameError'
+print(E.a, E.b)
+def errs():
+    try:
+        gen = (x for x in 42)
+        print('no error')
+    except TypeError:
+        print('TypeError at create')
+    try:
+        gen = (x for x in undefined_name_xyz)
+        print('no error')
+    except NameError:
+        print('NameError at create')
+errs()
+class Countdown:
+    def __init__(self, n):
+        self.n = n
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.n <= 0:
+            raise StopIteration
+        self.n -= 1
+        return self.n
+def custom():
+    print(list(x * 10 for x in Countdown(3)))
+custom()
+""",
 ]
 
 
@@ -2661,7 +2857,7 @@ class BytecodeTests(unittest.TestCase):
             "print(run())\n")
         self.assertIsNotNone(env.vars["run"]._code)
 
-    def test_comprehensions_use_bytecode_genexp_falls_back(self):
+    def test_comprehensions_and_genexp_use_bytecode(self):
         env = pyroboros.run_source(
             "def f(xs):\n"
             "    return ([x * 2 for x in xs if x > 1],\n"
@@ -2671,9 +2867,21 @@ class BytecodeTests(unittest.TestCase):
             "    return list(x for x in xs)\n"
             "def h(xs):\n"
             "    return [lambda: x for x in xs]\n"
-            "print(f([1, 2, 3]), g([4]), [fn() for fn in h([9])])\n")
+            "def k():\n"
+            "    base = 1\n"
+            "    gen = (base + i for i in range(2))\n"
+            "    base = 10\n"
+            "    return list(gen)\n"
+            "print(f([1, 2, 3]), g([4]), [fn() for fn in h([9])],\n"
+            "      k())\n")
         self.assertIsNotNone(env.vars["f"]._code)
-        self.assertIsNone(env.vars["g"]._code)
+        # A genexp compiles too; xs is read only by the eager
+        # outermost iterable, so it stays a plain slot.
+        self.assertIsNotNone(env.vars["g"]._code)
+        self.assertEqual(env.vars["g"]._code.cell_names, ())
+        # A local the genexp element reads late is a cell.
+        self.assertIsNotNone(env.vars["k"]._code)
+        self.assertEqual(env.vars["k"]._code.cell_names, ("base",))
         # A lambda capturing the comprehension target compiles
         # too, and the target is not a cell of h itself.
         self.assertIsNotNone(env.vars["h"]._code)
@@ -2713,6 +2921,21 @@ class BytecodeTests(unittest.TestCase):
         self.assertIn('File "prog.py", line 5, in outer', text)
         self.assertIn('File "prog.py", line 3, in inner', text)
         self.assertTrue(text.endswith("ValueError: deep"))
+
+    def test_traceback_line_through_genexp(self):
+        source = ("def f():\n"
+                  "    gen = (1 // i for i in [1, 0])\n"
+                  "    return list(gen)\n"
+                  "f()\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn('File "prog.py", line 2, in <genexpr>', text)
+        self.assertIn('File "prog.py", line 3, in f', text)
+        self.assertTrue(
+            text.endswith("ZeroDivisionError: integer division "
+                          "or modulo by zero"))
 
 
 class SelfHostingTests(unittest.TestCase):

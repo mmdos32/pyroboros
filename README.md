@@ -29,13 +29,13 @@ Everything is hand-written in a single file, `pyroboros.py`:
 4. **Bytecode VM** — plain functions whose bodies fit a supported
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
-   comprehensions, `try`/`except`/`else`/`finally`, `with`, `del`,
+   comprehensions, generator expressions,
+   `try`/`except`/`else`/`finally`, `with`, `del`,
    imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`/`class`,
    attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (generator expressions,
-   generators, `async`, ...) falls back to
+   outside the subset (generators, `async`, ...) falls back to
    the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
@@ -52,7 +52,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.16.0
+## What works in v0.17.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -118,8 +118,16 @@ python3 pyroboros.py examples/demo.py
   targets shadow same-named locals, never leak, only the outermost
   iterable reads the enclosing scope, reading a target before its
   generator binds it is `UnboundLocalError`, and a walrus inside
-  still binds the containing function. Generator expressions stay
-  lazy on the tree-walker. `try`/`except`/`else`/`finally` and
+  still binds the containing function. Generator expressions run
+  on the VM too: the outermost iterable is evaluated (and
+  `iter()` called) eagerly in the enclosing scope like CPython
+  -- also fixed on the tree-walker, where module- and
+  class-level genexps still run -- then the body is its own
+  bytecode code object yielding lazily, closing over the cell
+  environment so enclosing locals are read late, a walrus inside
+  binds the containing function, and a lambda or nested genexp
+  capturing a target sees one shared cell per target, exactly
+  like a list comprehension. `try`/`except`/`else`/`finally` and
   `with` run on the VM too: a handler stack unwinds exceptions to
   the compiled handler/finally code (or calls `__exit__` and
   honours suppression), while `return`/`break`/`continue` compile
@@ -179,15 +187,15 @@ python3 pyroboros.py examples/demo.py
 
 - **Speed**: still much slower than CPython. The bytecode VM
   covers a subset of plain functions; module-level code,
-  generator expressions, generators and `async` bodies still
-  run on the tree-walker.
+  generators and `async` bodies still run on the tree-walker,
+  and each genexp item still crosses a thread handoff.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-195 differential tests: every snippet must print exactly what CPython
+201 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
