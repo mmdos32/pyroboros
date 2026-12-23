@@ -29,13 +29,14 @@ Everything is hand-written in a single file, `pyroboros.py`:
 4. **Bytecode VM** — plain functions whose bodies fit a supported
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
-   comprehensions, generator expressions,
+   comprehensions, generator expressions, generator
+   functions (`yield`/`yield from`),
    `try`/`except`/`else`/`finally`, `with`, `del`,
    imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`/`class`,
    attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (generators, `async`, ...) falls back to
+   outside the subset (`async`, ...) falls back to
    the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
@@ -52,7 +53,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.17.0
+## What works in v0.18.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -82,8 +83,8 @@ python3 pyroboros.py examples/demo.py
   `make_dataclass()`; host classes are delegated to the real
   module. `__class_getitem__` works too, and `hash()` honours
   interpreted `__hash__` (including `__hash__ = None`)
-- Generators: `yield`, `yield from`, `send()`, `close()`, lazy
-  generator expressions
+- Generators: `yield`, `yield from`, `send()`, `throw()`,
+  `close()`, lazy generator expressions
 - `async`/`await`: coroutines the real `asyncio` can drive
   (`asyncio.run`, `create_task`, `gather`, cancellation, locks,
   queues), `async for`, `async with`, async generators
@@ -181,21 +182,34 @@ python3 pyroboros.py examples/demo.py
   `__class__` cell works like CPython: methods and closures
   inside them see the defining class, a comprehension
   directly in the class body does not, and the cell is unbound
-  while the body still runs.
+  while the body still runs. Generator functions run on the
+  VM too: calling one binds the arguments (binding errors
+  raise at call time, like CPython) and returns a lazy
+  generator whose body is bytecode, parked at each `yield`;
+  `send()` resumes it with a value, `throw()` raises at the
+  yield point through the same handler stack (so
+  `try`/`finally`/`with` behave as on the tree-walker),
+  `close()` throws `GeneratorExit` in (a body that yields
+  again gets `RuntimeError: generator ignored
+  GeneratorExit`), and `yield from` delegates
+  send/throw/close to the sub-iterator exactly like CPython,
+  including passing the original `throw()` arguments on and
+  returning its return value. Async generators stay on the
+  tree-walker for now.
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
-  covers a subset of plain functions; module-level code,
-  generators and `async` bodies still run on the tree-walker,
-  and each genexp item still crosses a thread handoff.
+  covers a subset of functions; module-level code and
+  `async` bodies still run on the tree-walker, and each
+  generator/genexp item still crosses a thread handoff.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-201 differential tests: every snippet must print exactly what CPython
+207 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

@@ -2684,6 +2684,240 @@ def custom():
     print(list(x * 10 for x in Countdown(3)))
 custom()
 """,
+    # generator functions on the VM: laziness, send/return,
+    # throw of a class, close, ignored GeneratorExit,
+    # throw into a just-started generator
+"""
+log = []
+def gen(n):
+    log.append('started')
+    total = 0
+    for i in range(n):
+        sent = yield total
+        total += i + (sent or 0)
+    return total
+g = gen(4)
+print('lazy', log)
+print(next(g), log)
+print(g.send(10))
+print(list(g))
+try:
+    next(g)
+except StopIteration as e:
+    print('stop value', e.value)
+def plain():
+    try:
+        yield 1
+    except KeyError as e:
+        yield ('caught', type(e).__name__)
+    finally:
+        print('plain finally')
+g = plain()
+print(next(g), g.throw(KeyError), list(g))
+def bad():
+    try:
+        yield 1
+    finally:
+        yield 2
+g = bad()
+print(next(g))
+try:
+    g.close()
+except RuntimeError as e:
+    print('RuntimeError', e)
+fresh = plain()
+try:
+    fresh.throw(ValueError('early'))
+except ValueError as e:
+    print('early throw', e)
+try:
+    next(fresh)
+except StopIteration:
+    print('closed after early throw')
+""",
+    # yield from delegation: send, throw, close and the
+    # return value all reach the sub-iterator; sending to
+    # a delegate without send is AttributeError
+"""
+def inner():
+    received = yield 'ready'
+    yield 'got ' + received
+    return 99
+def outer():
+    result = yield from inner()
+    yield ('result', result)
+g = outer()
+print(next(g), g.send('hi'), list(g))
+def catching():
+    try:
+        yield 1
+        yield 2
+    except ValueError:
+        yield 99
+    finally:
+        print('catching finally')
+def delegating():
+    result = yield from catching()
+    yield ('ret', result)
+g = delegating()
+print(next(g), g.throw(ValueError('x')), list(g))
+def closable():
+    try:
+        yield 1
+    finally:
+        print('closable finally')
+def outer_close():
+    yield from closable()
+    yield 5
+g = outer_close()
+print(next(g))
+g.close()
+print('closed')
+def from_list():
+    yield from [10, 20]
+g = from_list()
+print(next(g))
+try:
+    g.send('hi')
+except AttributeError as e:
+    print('AttributeError', e)
+""",
+    # recursion via yield from, with/match/closure inside a
+    # generator, yield in a finally on the return path,
+    # genexps inside a generator function
+"""
+import contextlib
+def walk(n):
+    if n == 0:
+        return
+    yield n
+    yield from walk(n - 1)
+print(list(walk(4)))
+def fancy(items):
+    count = 0
+    def bump():
+        nonlocal count
+        count += 1
+        return count
+    with contextlib.nullcontext('ctx') as tag:
+        for item in items:
+            match item:
+                case int() as value if value > 1:
+                    yield (tag, value, bump())
+                case _:
+                    yield (tag, 'small', bump())
+    yield ('total', count)
+print(list(fancy([1, 2, 3])))
+def returning():
+    try:
+        return 5
+    finally:
+        yield 'from finally'
+g = returning()
+print(next(g))
+try:
+    next(g)
+except StopIteration as e:
+    print('returned', e.value)
+def with_genexp(n):
+    yield from (i * i for i in range(n))
+    yield sum(i for i in range(n))
+print(list(with_genexp(4)))
+""",
+    # generator argument binding errors raise at call time,
+    # defaults/*args/kwonly, zero-argument super() in a
+    # generator method, throwing a custom exception class
+"""
+def gen(a, b=2, *rest, scale=1):
+    yield (a + b) * scale
+    yield rest
+print(list(gen(1, 3, 4, 5, scale=10)))
+try:
+    gen()
+    print('no error')
+except TypeError:
+    print('TypeError at call')
+try:
+    gen(1, unknown=2)
+    print('no error')
+except TypeError:
+    print('TypeError kwarg at call')
+class Base:
+    def items(self):
+        yield 'base'
+class Child(Base):
+    def items(self):
+        yield from super().items()
+        yield 'child'
+print(list(Child().items()))
+class Boom(Exception):
+    pass
+def raiser():
+    try:
+        yield 1
+    except Boom:
+        yield 'boom caught'
+g = raiser()
+print(next(g), g.throw(Boom), list(g))
+""",
+    # yield from a hand-written iterator: its send/throw/
+    # close are used and its StopIteration value returns
+"""
+class Delegate:
+    def __init__(self):
+        self.n = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        self.n += 1
+        if self.n > 2:
+            raise StopIteration('done-value')
+        return self.n
+    def send(self, value):
+        return ('sent', value)
+    def throw(self, exc):
+        return ('thrown', type(exc).__name__)
+    def close(self):
+        print('delegate closed')
+def outer():
+    result = yield from Delegate()
+    yield ('result', result)
+g = outer()
+print(next(g), g.send('x'), g.throw(ValueError), list(g))
+g = outer()
+print(next(g))
+g.close()
+print('outer closed')
+""",
+    # yield in a lambda default and in a genexp's outermost
+    # iterable, yield in an except handler, independent
+    # activations of one generator function
+"""
+def defaults():
+    fn = lambda value=(yield 'ask'): value * 2
+    yield fn()
+g = defaults()
+print(next(g), g.send(21), list(g))
+def outer_iter():
+    yield from (x * 2 for x in (yield 'give list'))
+g = outer_iter()
+print(next(g))
+print(g.send([1, 2, 3]), list(g))
+def handler():
+    try:
+        raise ValueError('bad')
+    except ValueError as e:
+        yield str(e)
+    yield 'after'
+print(list(handler()))
+def counter(start):
+    value = start
+    while True:
+        value += 1
+        yield value
+a, b = counter(0), counter(100)
+print(next(a), next(b), next(a), next(b))
+""",
 ]
 
 
@@ -2886,6 +3120,29 @@ class BytecodeTests(unittest.TestCase):
         # too, and the target is not a cell of h itself.
         self.assertIsNotNone(env.vars["h"]._code)
         self.assertEqual(env.vars["h"]._code.cell_names, ())
+
+    def test_generator_functions_use_bytecode(self):
+        env = pyroboros.run_source(
+            "def gen(n):\n"
+            "    total = 0\n"
+            "    for i in range(n):\n"
+            "        total += i\n"
+            "        sent = yield total\n"
+            "        total += sent or 0\n"
+            "    return total\n"
+            "def delegating():\n"
+            "    result = yield from gen(3)\n"
+            "    yield result\n"
+            "async def agen():\n"
+            "    yield 1\n"
+            "g = gen(3)\n"
+            "print(next(g), g.send(10), list(g))\n"
+            "print(list(delegating()))\n")
+        self.assertIsNotNone(env.vars["gen"]._code)
+        self.assertIsNotNone(env.vars["delegating"]._code)
+        # Async generators stay on the tree-walker for now; the
+        # code slot is only filled when the function is called.
+        self.assertIs(env.vars["agen"]._code, pyroboros._CODE_UNSET)
 
     def test_nested_class_uses_bytecode(self):
         env = pyroboros.run_source(

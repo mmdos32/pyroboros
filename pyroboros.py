@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 
 
 class PyroborosError(Exception):
@@ -55,6 +55,10 @@ class _Raise(Exception):
     def __init__(self, value):
         self.value = value
         self.pyro_frames = None
+        # Original throw() arguments when this came from a
+        # generator throw(), so `yield from` can pass them to
+        # the sub-iterator unchanged, like CPython.
+        self.throw_args = None
 
 
 # --------------------------------------------------------------------------
@@ -2093,10 +2097,19 @@ def _captured_names(body, local_names):
 # walrus inside binds the containing function, and a lambda or
 # nested genexp capturing a target gets the comprehension Env
 # with one shared cell per target, exactly like a listcomp.
-# Anything outside the subset -- async comprehensions and
-# async generator expressions, star imports,
-# generators, async -- falls back to the tree-walking evaluator
-# unchanged, so semantics never depend on the VM being complete.
+# Generator functions compile too: calling one binds the
+# arguments (so binding errors raise at call time, like
+# CPython) and returns a lazy generator whose body is the
+# bytecode, parked at each YIELD on its own thread; send()
+# resumes it with a value, throw() raises at the yield point
+# (unwinding through the handler stack, so try/finally/with
+# behave as on the tree-walker), close() throws GeneratorExit
+# in, and YIELD_FROM delegates send/throw/close to the
+# sub-iterator exactly like CPython.  Anything outside the
+# subset -- async comprehensions and async generator
+# expressions, star imports, async -- falls back to the
+# tree-walking evaluator unchanged, so semantics never depend
+# on the VM being complete.
 # The VM reuses the evaluator's helpers
 # (binary/compare/get_attr/call_value/...) for everything that is not
 # a plain int operation, which keeps dunder behaviour identical.
@@ -2179,6 +2192,7 @@ _OP_MAKE_COMP_ENV = 73
 _OP_STORE_COMP_CELL = 74
 _OP_MAKE_GENEXP = 75
 _OP_YIELD = 76
+_OP_YIELD_FROM = 77
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -3144,6 +3158,24 @@ class _BytecodeCompiler:
         if kind == "lambda":
             self.make_function_code(node)
             return
+        if kind == "yield":
+            # Park the generator thread until the consumer
+            # sends, throws or closes; the sent value is the
+            # yield expression's value, a throw raises here.
+            if node.value is not None:
+                self.expr(node.value)
+            else:
+                self.emit(_OP_LOAD_CONST, None, line)
+            self.emit(_OP_YIELD, None, line)
+            return
+        if kind == "yieldfrom":
+            # iter() runs now, like CPython; YIELD_FROM then
+            # delegates send/throw/close to the sub-iterator
+            # and leaves its return value on the stack.
+            self.expr(node.value)
+            self.emit(_OP_GET_ITER, None, line)
+            self.emit(_OP_YIELD_FROM, None, line)
+            return
         raise _VMUnsupported()
 
     # -- comprehensions -------------------------------------------------------
@@ -3391,9 +3423,10 @@ class _BytecodeCompiler:
 
 
 def _build_bytecode(func):
-    """Bytecode for a plain function, or None to stay on the
-    tree-walking evaluator."""
-    if func.is_generator or func.is_async:
+    """Bytecode for a plain or generator function, or None to
+    stay on the tree-walking evaluator.  Async functions and
+    async generators stay on the tree-walker for now."""
+    if func.is_async:
         return None
     if func.local_names is None:
         return None
@@ -3423,7 +3456,6 @@ class _ThreadGenerator:
         self._to_caller = queue.Queue()
         self._started = False
         self._finished = False
-        self._return_value = None
         self.interp = None
         self._loop = None
 
@@ -3465,7 +3497,10 @@ class _ThreadGenerator:
         kind, payload = self._to_generator.get()
         self._lend_loop()
         if kind == "throw":
-            raise _Raise(payload)
+            exc, throw_args = payload
+            raised = _Raise(exc)
+            raised.throw_args = throw_args
+            raise raised
         return payload
 
     def _run(self):
@@ -3483,7 +3518,10 @@ class _ThreadGenerator:
     def send(self, value):
         self._capture_loop()
         if self._finished:
-            raise StopIteration(self._return_value)
+            # The return value rides only on the StopIteration
+            # that ends the generator; later ones carry None,
+            # like CPython.
+            raise StopIteration(None)
         if not self._started:
             if value is not None:
                 raise TypeError("can't send non-None value to a "
@@ -3498,21 +3536,37 @@ class _ThreadGenerator:
             return payload
         self._finished = True
         if kind == "return":
-            self._return_value = payload
             raise StopIteration(payload)
         self._reraise(payload)
 
-    def throw(self, exc):
+    def throw(self, *args):
+        # throw(exc), throw(type) and throw(type, exc, tb) all
+        # work, like CPython; a class is instantiated first.
+        if not args:
+            raise TypeError("throw() takes at least 1 argument "
+                            "(0 given)")
+        if self.interp is not None:
+            exc = _normalize_throw(self.interp, args)
+        elif len(args) >= 2 and args[1] is not None:
+            exc = args[1]
+        elif isinstance(args[0], type) and \
+                issubclass(args[0], BaseException):
+            exc = args[0]()
+        else:
+            exc = args[0]
         self._capture_loop()
         if self._finished or not self._started:
+            # Throwing into a just-started (or finished)
+            # generator raises at once and closes it; the body
+            # never runs, like CPython.
+            self._finished = True
             raise _Raise(exc)
-        self._to_generator.put(("throw", exc))
+        self._to_generator.put(("throw", (exc, args)))
         kind, payload = self._to_caller.get()
         if kind == "yield":
             return payload
         self._finished = True
         if kind == "return":
-            self._return_value = payload
             raise StopIteration(payload)
         self._reraise(payload)
 
@@ -3522,8 +3576,22 @@ class _ThreadGenerator:
             return
         try:
             self.throw(GeneratorExit())
-        except (_Raise, StopIteration):
+        except StopIteration:
             pass
+        except _Raise as exc:
+            # GeneratorExit propagating out (or being caught and
+            # turned into a return) is a clean close; anything
+            # else the body raises on the way out propagates,
+            # like CPython.
+            if not isinstance(exc.value, GeneratorExit):
+                self._finished = True
+                raise
+        except GeneratorExit:
+            pass
+        else:
+            # The body yielded again instead of exiting.
+            self._finished = True
+            raise RuntimeError("generator ignored GeneratorExit")
         self._finished = True
 
     def __repr__(self):
@@ -3682,6 +3750,8 @@ class _AsyncDriver:
 
     def _throw_into(self, pending, exc):
         throw = getattr(pending, "throw", None)
+        if throw is None and isinstance(pending, _PyIterator):
+            throw = self.interp._delegate_method(pending, "throw")
         if throw is None:
             _raise_value(exc)
         if isinstance(exc, PyInstance) and not isinstance(
@@ -5398,9 +5468,28 @@ class Interpreter:
             func._vm_env = env
         return env
 
-    def _execute_vm(self, func, code, slots, super_func):
+    def _make_vm_generator(self, func, code, slots, super_func):
+        """A lazy generator whose body is bytecode.  Arguments
+        are already bound into slots by the caller, so binding
+        errors raised at call time like CPython; the body runs
+        on the generator thread, parked at each YIELD."""
+        def executor(yield_fn, _func=func, _code=code,
+                     _slots=slots, _super=super_func):
+            return self._execute_vm(_func, _code, _slots, _super,
+                                    yield_fn)
+
+        gen = _ThreadGenerator(executor)
+        gen.interp = self
+        return gen
+
+    def _execute_vm(self, func, code, slots, super_func,
+                    yield_fn=None):
         outer_async = getattr(self._tls, "in_async", False)
+        outer_yield = getattr(self._tls, "yield_fn", None)
         self._tls.in_async = False
+        # A plain function called from a generator body must not
+        # inherit its yield point; a generator body gets its own.
+        self._tls.yield_fn = yield_fn
         frames = self._frames()
         frame = [func.filename, func.line, func.name]
         frames.append(frame)
@@ -5422,7 +5511,7 @@ class Interpreter:
             env = self._vm_env_for(func)
         try:
             return self._run_code(code, slots, env,
-                                  super_func, frame)
+                                  super_func, frame, yield_fn)
         except (_Raise, PyroborosError) as exc:
             if getattr(exc, "pyro_frames", None) is None:
                 exc.pyro_frames = self._snapshot_frames()
@@ -5430,6 +5519,7 @@ class Interpreter:
         finally:
             frames.pop()
             self._tls.in_async = outer_async
+            self._tls.yield_fn = outer_yield
 
     def _run_code(self, code, slots, env, super_func, frame,
                   yield_fn=None):
@@ -5722,7 +5812,15 @@ class Interpreter:
                 # Park this thread until the consumer sends,
                 # throws or closes; a throw raises here, at the
                 # yield point, like CPython.
+                if yield_fn is None:
+                    self.error("SyntaxError: 'yield' outside "
+                               "function", None)
                 push(yield_fn(pop()))
+            elif op == _OP_YIELD_FROM:
+                if yield_fn is None:
+                    self.error("SyntaxError: 'yield' outside "
+                               "function", None)
+                push(self.yield_from(pop(), yield_fn))
             elif op == _OP_MAKE_FUNCTION:
                 node, default_names, kwdefault_names, \
                     closure_slot = arg
@@ -6133,6 +6231,104 @@ class Interpreter:
             else:
                 self.error("unsupported bytecode %r" % (op,), None)
 
+    def _delegate_method(self, iterator, name):
+        """A sub-iterator's send/throw/close as a callable, or
+        None when it has none.  Interpreted iterators arrive
+        wrapped in _PyIterator, which hides the underlying
+        object's own methods, so look through it."""
+        if isinstance(iterator, _PyIterator):
+            inner = iterator.iterator
+            if isinstance(inner, PyInstance):
+                method = inner.cls.lookup(name)
+                if method is None:
+                    return None
+                bound = self.bind_maybe(method, inner)
+
+                def call_delegate(*args, _bound=bound):
+                    try:
+                        return self.call_value(_bound, list(args),
+                                               {}, None)
+                    except _Raise as exc:
+                        if isinstance(exc.value, StopIteration):
+                            raise StopIteration(exc.value.value)
+                        raise
+
+                return call_delegate
+            return getattr(inner, name, None)
+        if isinstance(iterator, PyInstance):
+            method = iterator.cls.lookup(name)
+            if method is None:
+                return None
+            bound = self.bind_maybe(method, iterator)
+            return lambda *args: self.call_value(
+                bound, list(args), {}, None)
+        return getattr(iterator, name, None)
+
+    def yield_from(self, iterator, yield_fn):
+        """Drive a `yield from` sub-iterator, delegating
+        send/throw/close exactly like CPython (PEP 380): a sent
+        value goes to the sub-iterator's send() (AttributeError
+        when it has none), an exception thrown into us goes to
+        its throw() and whatever it yields next is yielded on,
+        GeneratorExit closes it first, and its return value
+        (StopIteration's value) is the yield-from's value."""
+        send_value = None
+        have_item = False
+        item = None
+        while True:
+            if not have_item:
+                try:
+                    if send_value is None:
+                        item = next(iterator)
+                    else:
+                        send = self._delegate_method(iterator,
+                                                      "send")
+                        if send is None:
+                            inner = iterator.iterator \
+                                if isinstance(iterator,
+                                              _PyIterator) \
+                                else iterator
+                            name = inner.cls.name \
+                                if isinstance(inner, PyInstance) \
+                                else type(inner).__name__
+                            self.error(
+                                "AttributeError: %r object has no "
+                                "attribute 'send'" % name, None)
+                        item = send(send_value)
+                except StopIteration as stop:
+                    return stop.value
+            have_item = False
+            try:
+                send_value = yield_fn(item)
+            except BaseException as exc:
+                value = exc.value if isinstance(exc, _Raise) \
+                    else exc
+                if isinstance(value, GeneratorExit):
+                    close = self._delegate_method(iterator,
+                                                   "close")
+                    if close is not None:
+                        close()
+                    raise
+                throw = self._delegate_method(iterator, "throw")
+                if throw is None:
+                    raise
+                # Pass the original throw() arguments on, like
+                # CPython: throw(ValueError) reaches a
+                # hand-written sub-iterator as the class itself.
+                throw_args = getattr(exc, "throw_args", None) \
+                    or (value,)
+                if isinstance(value, PyInstance) and not \
+                        isinstance(iterator, (_ThreadGenerator,
+                                              _PyIterator)):
+                    # A host sub-iterator cannot raise an
+                    # interpreted exception instance; wrap it
+                    # the way _AsyncDriver._throw_into does.
+                    throw_args = (_PyroRaised(value),)
+                try:
+                    item = throw(*throw_args)
+                except StopIteration as stop:
+                    return stop.value
+                have_item = True
 
     def call_function(self, func, args, kwargs, node):
         params = func.params
@@ -6162,6 +6358,10 @@ class Interpreter:
 
                 if "super" not in func.local_names:
                     super_func = _super
+            if func.is_generator:
+                # Arguments are bound; the body stays lazy.
+                return self._make_vm_generator(func, code, slots,
+                                               super_func)
             return self._execute_vm(func, code, slots, super_func)
         positional = params["posonly"] + params["args"]
         local = Env(func.closure)
@@ -6218,6 +6418,23 @@ class Interpreter:
 
             if "super" not in func.local_names:
                 local.vars.setdefault("super", _super)
+        if code is not None:
+            # Bytecode body (plain or generator; async functions
+            # never get code).  Binding above already raised any
+            # argument error at call time, like CPython.
+            slots = [_UNBOUND] * code.nlocals
+            for name, value in bound.items():
+                slots[code.slot_of[name]] = value
+            super_func = None
+            if "super" in local.vars and "super" not in bound:
+                if "super" in code.slot_of:
+                    slots[code.slot_of["super"]] = local.vars["super"]
+                else:
+                    super_func = local.vars["super"]
+            if func.is_generator:
+                return self._make_vm_generator(func, code, slots,
+                                               super_func)
+            return self._execute_vm(func, code, slots, super_func)
         if func.is_generator or func.is_async:
             def executor(yield_fn, _func=func, _local=local):
                 self._tls.yield_fn = yield_fn
@@ -6238,17 +6455,6 @@ class Interpreter:
             gen = _ThreadGenerator(executor)
             gen.interp = self
             return gen
-        if code is not None:
-            slots = [_UNBOUND] * code.nlocals
-            for name, value in bound.items():
-                slots[code.slot_of[name]] = value
-            super_func = None
-            if "super" in local.vars and "super" not in bound:
-                if "super" in code.slot_of:
-                    slots[code.slot_of["super"]] = local.vars["super"]
-                else:
-                    super_func = local.vars["super"]
-            return self._execute_vm(func, code, slots, super_func)
         # A plain function called from inside an async body is not
         # itself async: await in it is an error, like CPython.
         outer_async = getattr(self._tls, "in_async", False)
@@ -6708,16 +6914,7 @@ class Interpreter:
                 self.error("SyntaxError: 'yield' outside function", node)
             delegate = self.evaluate(node.value, env)
             iterator = self.iterate(delegate, node)
-            send_value = None
-            while True:
-                try:
-                    if send_value is not None and hasattr(iterator, "send"):
-                        item = iterator.send(send_value)
-                    else:
-                        item = next(iterator)
-                except StopIteration as stop:
-                    return stop.value
-                send_value = yield_fn(item)
+            return self.yield_from(iterator, yield_fn)
         if kind == "starred":
             return self.evaluate(node.value, env)
         self.error("unsupported expression %r" % kind, node)
@@ -8223,7 +8420,8 @@ class _PyIterator:
                     self.node)
             except _Raise as exc:
                 if isinstance(exc.value, StopIteration):
-                    raise StopIteration()
+                    # Keep the value: `yield from` returns it.
+                    raise StopIteration(exc.value.value)
                 raise
         return next(self.iterator)
 
