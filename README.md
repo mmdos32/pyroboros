@@ -30,13 +30,15 @@ Everything is hand-written in a single file, `pyroboros.py`:
    subset (arithmetic, calls including `*args`/`**kwargs`
    unpacking, loops, unpacking displays, list/set/dict
    comprehensions, generator expressions, generator
-   functions (`yield`/`yield from`),
+   functions (`yield`/`yield from`), `async`/`await`
+   (async functions and generators, `async for`/`async with`,
+   async comprehensions and generator expressions),
    `try`/`except`/`else`/`finally`, `with`, `del`,
    imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`/`class`,
    attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (`async`, ...) falls back to
+   outside the subset (star imports, ...) falls back to
    the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
@@ -53,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.18.0
+## What works in v0.19.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -194,22 +196,34 @@ python3 pyroboros.py examples/demo.py
   GeneratorExit`), and `yield from` delegates
   send/throw/close to the sub-iterator exactly like CPython,
   including passing the original `throw()` arguments on and
-  returning its return value. Async generators stay on the
-  tree-walker for now.
+  returning its return value. Async functions and async
+  generators run on the VM too: `await` parks the body on
+  the same driver the tree-walker uses, so the real
+  `asyncio` drives the bytecode (`run`, `create_task`,
+  `gather`, cancellation, locks, queues); `async for` and
+  `async with` compile too, with `__aexit__` awaited on
+  every exit path including exception unwinding and
+  cancellation, and suppression honoured. Async
+  comprehensions inline like plain ones with awaited
+  elements and conditions, and an async generator
+  expression is a lazy bytecode body whose outermost
+  iterable and `iter()`/`__aiter__()` run eagerly like
+  CPython (also fixed on the tree-walker, where
+  module-level genexps still run).
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
-  covers a subset of functions; module-level code and
-  `async` bodies still run on the tree-walker, and each
-  generator/genexp item still crosses a thread handoff.
+  covers a subset of functions; module-level code still runs
+  on the tree-walker, and each generator/async item still
+  crosses a thread handoff.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-207 differential tests: every snippet must print exactly what CPython
+213 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

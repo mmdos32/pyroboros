@@ -2918,6 +2918,216 @@ def counter(start):
 a, b = counter(0), counter(100)
 print(next(a), next(b), next(a), next(b))
 """,
+    # async functions and async generators on the VM (v0.19.0):
+    # AWAIT parks the body thread like the tree-walker, so the
+    # real asyncio drives the bytecode
+"""
+import asyncio
+async def fib(n):
+    if n < 2:
+        return n
+    await asyncio.sleep(0)
+    return await fib(n - 1) + await fib(n - 2)
+async def with_defaults(a, b=2, *rest, kw=3):
+    await asyncio.sleep(0)
+    return a, b, rest, kw
+async def main():
+    print(await fib(10))
+    print(await asyncio.gather(fib(5), fib(6)))
+    print(await with_defaults(1, 5, 6, 7, kw=8))
+    try:
+        with_defaults()
+        print('no error')
+    except TypeError:
+        print('TypeError at call')
+    total = 0
+    try:
+        for i in range(4):
+            await asyncio.sleep(0)
+            total += i
+    finally:
+        print('finally', total)
+    return total
+print(asyncio.run(main()))
+""",
+    # async with (suppression, return/break/continue through
+    # __aexit__) and async for with else on the VM
+"""
+import asyncio
+class CM:
+    def __init__(self, suppress=False):
+        self.suppress = suppress
+    async def __aenter__(self):
+        await asyncio.sleep(0)
+        print('enter')
+        return 'val'
+    async def __aexit__(self, *args):
+        await asyncio.sleep(0)
+        print('exit', args[0].__name__ if args[0] else None)
+        return self.suppress
+async def agen(n):
+    for i in range(n):
+        yield i
+async def early():
+    async with CM():
+        return 'early'
+async def main():
+    async with CM() as v:
+        print('inside', v)
+    async with CM(suppress=True):
+        raise ValueError('x')
+    print('suppressed')
+    try:
+        async with CM():
+            raise KeyError('y')
+    except KeyError:
+        print('propagated')
+    print(await early())
+    for trial in range(2):
+        async with CM():
+            if trial == 0:
+                continue
+            break
+    print('loop done')
+    total = 0
+    async for x in agen(4):
+        total += x
+    else:
+        print('for else', total)
+asyncio.run(main())
+""",
+    # async generator functions on the VM: yield + await,
+    # asend/athrow/aclose, finally on close
+"""
+import asyncio
+async def agen(n):
+    try:
+        for i in range(n):
+            await asyncio.sleep(0)
+            sent = yield i
+            print('sent', sent)
+    except ValueError:
+        print('agen caught')
+        yield 99
+    finally:
+        print('agen finally')
+async def main():
+    g = agen(3)
+    print(await g.__anext__())
+    print(await g.asend('hi'))
+    print(await g.athrow(ValueError))
+    try:
+        await g.__anext__()
+    except StopAsyncIteration:
+        print('agen done')
+    g2 = agen(5)
+    print(await g2.__anext__())
+    await g2.aclose()
+    print('closed')
+    print([x async for x in agen(3)])
+asyncio.run(main())
+""",
+    # async comprehensions inlined on the VM: async for
+    # clauses, awaited conditions, walrus, lambda capture
+"""
+import asyncio
+async def agen(n):
+    for i in range(n):
+        yield i
+async def double(x):
+    await asyncio.sleep(0)
+    return x * 2
+async def main():
+    print([x async for x in agen(4) if x % 2 == 0])
+    print({x: await double(x) async for x in agen(3)})
+    print(sorted({x % 2 async for x in agen(5)}))
+    print([await double(x) for x in range(3)])
+    print([x async for x in agen(5)
+           if await asyncio.sleep(0, result=x % 2 == 0)])
+    print([y async for x in agen(3) if (y := x * 10)])
+    print('walrus y', y)
+    fns = [lambda: x async for x in agen(3)]
+    print([f() for f in fns])
+    print([[z async for z in agen(2)] async for x in agen(2)])
+asyncio.run(main())
+""",
+    # async generator expressions on the VM: async clause,
+    # await in the element/condition, late binding of
+    # enclosing locals, eager outermost iterable
+"""
+import asyncio
+async def agen(n):
+    for i in range(n):
+        yield i
+async def main():
+    base = 100
+    gen = (base + i async for i in agen(2))
+    base = 200
+    print([x async for x in gen])
+    gen = (await asyncio.sleep(0, result=x * 2)
+           for x in range(3))
+    print([x async for x in gen])
+    gen = (x * 2 for x in range(4)
+           if await asyncio.sleep(0, result=x % 2 == 0))
+    print([x async for x in gen])
+    calls = []
+    def probe(v):
+        calls.append(v)
+        return agen(2)
+    gen = (x async for x in probe('outer'))
+    print('eager', calls)
+    print([x async for x in gen], calls)
+asyncio.run(main())
+""",
+    # cancellation through an async with on the VM, custom
+    # __await__, nested async closure, async super() method
+"""
+import asyncio
+class CM:
+    async def __aenter__(self):
+        print('enter')
+        return self
+    async def __aexit__(self, *args):
+        await asyncio.sleep(0)
+        print('exit', args[0].__name__ if args[0] else None)
+        return False
+class Later:
+    def __await__(self):
+        yield from asyncio.sleep(0).__await__()
+        return 7
+async def cancellable():
+    try:
+        async with CM():
+            await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        print('cancelled inside')
+        raise
+async def main():
+    print(await Later())
+    count = 0
+    async def inc():
+        nonlocal count
+        await asyncio.sleep(0)
+        count += 1
+        return count
+    print(await inc(), await inc())
+    class Base:
+        async def fetch(self, x):
+            await asyncio.sleep(0)
+            return x + 1
+    class Child(Base):
+        async def fetch(self, x):
+            return await super().fetch(x) * 10
+    print(await Child().fetch(4))
+    task = asyncio.create_task(cancellable())
+    await asyncio.sleep(0)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        print('main saw cancel')
+asyncio.run(main())
+""",
 ]
 
 
@@ -3140,9 +3350,29 @@ class BytecodeTests(unittest.TestCase):
             "print(list(delegating()))\n")
         self.assertIsNotNone(env.vars["gen"]._code)
         self.assertIsNotNone(env.vars["delegating"]._code)
-        # Async generators stay on the tree-walker for now; the
-        # code slot is only filled when the function is called.
+        # The code slot is only filled when the function is
+        # called, async generators included (see below).
         self.assertIs(env.vars["agen"]._code, pyroboros._CODE_UNSET)
+
+    def test_async_uses_bytecode(self):
+        env = pyroboros.run_source(
+            "import asyncio\n"
+            "async def add(a, b):\n"
+            "    await asyncio.sleep(0)\n"
+            "    return a + b\n"
+            "async def agen(n):\n"
+            "    for i in range(n):\n"
+            "        await asyncio.sleep(0)\n"
+            "        yield i\n"
+            "async def main():\n"
+            "    total = await add(2, 3)\n"
+            "    async for value in agen(3):\n"
+            "        total += value\n"
+            "    return total\n"
+            "print(asyncio.run(main()))\n")
+        self.assertIsNotNone(env.vars["add"]._code)
+        self.assertIsNotNone(env.vars["agen"]._code)
+        self.assertIsNotNone(env.vars["main"]._code)
 
     def test_nested_class_uses_bytecode(self):
         env = pyroboros.run_source(

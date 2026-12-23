@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 
 
 class PyroborosError(Exception):
@@ -2105,11 +2105,21 @@ def _captured_names(body, local_names):
 # (unwinding through the handler stack, so try/finally/with
 # behave as on the tree-walker), close() throws GeneratorExit
 # in, and YIELD_FROM delegates send/throw/close to the
-# sub-iterator exactly like CPython.  Anything outside the
-# subset -- async comprehensions and async generator
-# expressions, star imports, async -- falls back to the
-# tree-walking evaluator unchanged, so semantics never depend
-# on the VM being complete.
+# sub-iterator exactly like CPython.
+# Async functions and async generators compile too: AWAIT
+# parks the body thread on an _AwaitRequest exactly like the
+# tree-walker's await_value, so the same _AsyncDriver (and
+# therefore the real asyncio) drives the bytecode; async for
+# is an ASYNC_FOR_ITER loop, async with awaits __aenter__ /
+# __aexit__ (including on the exception-unwind path), async
+# comprehensions inline like plain ones with awaited
+# elements, and an async generator expression is a lazy
+# bytecode body driven as an async generator, its outermost
+# iterable and __aiter__/iter() evaluated eagerly like
+# CPython.  Anything outside the subset -- star imports,
+# await/async-for/async-with outside an async body -- falls
+# back to the tree-walking evaluator unchanged, so semantics
+# never depend on the VM being complete.
 # The VM reuses the evaluator's helpers
 # (binary/compare/get_attr/call_value/...) for everything that is not
 # a plain int operation, which keeps dunder behaviour identical.
@@ -2193,6 +2203,9 @@ _OP_STORE_COMP_CELL = 74
 _OP_MAKE_GENEXP = 75
 _OP_YIELD = 76
 _OP_YIELD_FROM = 77
+_OP_AWAIT = 78
+_OP_GET_AITER = 79
+_OP_ASYNC_FOR_ITER = 80
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2231,7 +2244,8 @@ class _Code:
 class _BytecodeCompiler:
     def __init__(self, params, local_names, global_names=(),
                  nonlocal_names=(), cell_names=(),
-                 makes_functions=False):
+                 makes_functions=False, is_async=False):
+        self.is_async = is_async
         self.global_names = set(global_names)
         self.nonlocal_names = set(nonlocal_names)
         self.cell_names = set(cell_names)
@@ -2435,11 +2449,18 @@ class _BytecodeCompiler:
             for index in loop["breaks"]:
                 self.patch(index, self.here())
             return
-        if kind == "for":
+        if kind in ("for", "asyncfor"):
+            if kind == "asyncfor" and not self.is_async:
+                # Outside an async body this is a SyntaxError in
+                # CPython; the tree-walker reports it as before.
+                raise _VMUnsupported()
             self.expr(node.iter)
-            self.emit(_OP_GET_ITER, None, line)
+            self.emit(_OP_GET_AITER if kind == "asyncfor"
+                      else _OP_GET_ITER, None, line)
             start = self.here()
-            for_iter = self.emit(_OP_FOR_ITER, 0, line)
+            for_iter = self.emit(
+                _OP_ASYNC_FOR_ITER if kind == "asyncfor"
+                else _OP_FOR_ITER, 0, line)
             self.store(node.target)
             loop = {"breaks": [], "continues": [], "is_for": True,
                     "continue_target": start,
@@ -2486,7 +2507,8 @@ class _BytecodeCompiler:
             self.stmt_try(node)
             return
         if kind == "with":
-            if getattr(node, "is_async", False):
+            if getattr(node, "is_async", False) and \
+                    not self.is_async:
                 raise _VMUnsupported()
             self.stmt_with(node, 0)
             return
@@ -2687,7 +2709,7 @@ class _BytecodeCompiler:
                 self.emit(_OP_POP_HANDLER, None, frame[1])
             elif kind == "with":
                 self.emit(_OP_POP_HANDLER, None, frame[2])
-                self.emit_with_exit(frame[1], frame[2])
+                self.emit_with_exit(frame[1], frame[2], frame[3])
             elif kind == "handler":
                 self.emit(_OP_POP_EXC, frame[1], frame[2])
             elif kind == "exc_stack":
@@ -2709,12 +2731,16 @@ class _BytecodeCompiler:
                     self.loops = saved_loops
             index -= 1
 
-    def emit_with_exit(self, exit_slot, line):
+    def emit_with_exit(self, exit_slot, line, is_async=False):
         self.emit(_OP_LOAD_FAST, exit_slot, line)
         self.emit(_OP_LOAD_CONST, None, line)
         self.emit(_OP_LOAD_CONST, None, line)
         self.emit(_OP_LOAD_CONST, None, line)
         self.emit(_OP_CALL, (3, ()), line)
+        if is_async:
+            # __aexit__ returns an awaitable; park on it like
+            # any other await in this body.
+            self.emit(_OP_AWAIT, None, line)
         self.emit(_OP_POP, None, line)
 
     def stmt_try(self, node):
@@ -2834,11 +2860,15 @@ class _BytecodeCompiler:
                 self.stmt(stmt)
             return
         line = node.line
+        is_async = bool(getattr(node, "is_async", False))
         context_node, target = node.items[index]
         self.expr(context_node)
         self.emit(_OP_DUP, None, line)
-        self.emit(_OP_LOAD_ATTR, "__enter__", line)
+        self.emit(_OP_LOAD_ATTR,
+                  "__aenter__" if is_async else "__enter__", line)
         self.emit(_OP_CALL, (0, ()), line)
+        if is_async:
+            self.emit(_OP_AWAIT, None, line)
         if target is not None:
             self.store(target)
         else:
@@ -2846,16 +2876,18 @@ class _BytecodeCompiler:
         # __exit__ is fetched after __enter__ and the target
         # assignment, and only then is the body protected: if any
         # of those raise, __exit__ is not called (like CPython).
-        self.emit(_OP_LOAD_ATTR, "__exit__", line)
+        self.emit(_OP_LOAD_ATTR,
+                  "__aexit__" if is_async else "__exit__", line)
         exit_slot = self.alloc_slot(".exit")
         self.emit(_OP_STORE_FAST, exit_slot, line)
-        setup = self.emit(_OP_SETUP_WITH, (exit_slot, 0), line)
-        self.cleanups.append(("with", exit_slot, line))
+        setup = self.emit(_OP_SETUP_WITH,
+                          (exit_slot, 0, is_async), line)
+        self.cleanups.append(("with", exit_slot, line, is_async))
         self.stmt_with(node, index + 1)
         self.cleanups.pop()
         self.emit(_OP_POP_HANDLER, None, line)
-        self.emit_with_exit(exit_slot, line)
-        self.patch(setup, (exit_slot, self.here()))
+        self.emit_with_exit(exit_slot, line, is_async)
+        self.patch(setup, (exit_slot, self.here(), is_async))
 
     def delete_target(self, target):
         kind = target.kind
@@ -3142,18 +3174,23 @@ class _BytecodeCompiler:
             self.comprehension(node)
             return
         if kind == "genexp":
-            # The outermost iterable is evaluated and iter()-ed
-            # eagerly here, in the enclosing scope, like
-            # CPython; the rest is lazy bytecode in its own
-            # code object, closing over the cell Env (or the
-            # enclosing comprehension Env, when it captures a
-            # comprehension target).
-            code, targets, global_names = self.genexp_code(node)
+            # The outermost iterable is evaluated and
+            # iter()-ed (or __aiter__()-ed, for an async first
+            # clause) eagerly here, in the enclosing scope,
+            # like CPython; the rest is lazy bytecode in its
+            # own code object, closing over the cell Env (or
+            # the enclosing comprehension Env, when it captures
+            # a comprehension target).
+            code, targets, global_names, is_async = \
+                self.genexp_code(node)
             self.expr(node.generators[0].iter)
-            self.emit(_OP_GET_ITER, None, line)
+            self.emit(_OP_GET_AITER
+                      if getattr(node.generators[0], "is_async",
+                                 False) else _OP_GET_ITER,
+                      None, line)
             self.emit(_OP_MAKE_GENEXP,
                       (code, self.comp_env_slot(), targets,
-                       global_names), line)
+                       global_names, is_async), line)
             return
         if kind == "lambda":
             self.make_function_code(node)
@@ -3168,7 +3205,20 @@ class _BytecodeCompiler:
                 self.emit(_OP_LOAD_CONST, None, line)
             self.emit(_OP_YIELD, None, line)
             return
+        if kind == "await":
+            if not self.is_async:
+                # 'await' outside an async body: let the
+                # tree-walker report it as before.
+                raise _VMUnsupported()
+            self.expr(node.value)
+            self.emit(_OP_AWAIT, None, line)
+            return
         if kind == "yieldfrom":
+            if self.is_async:
+                # 'yield from' inside an async function is a
+                # SyntaxError in CPython; keep the tree-walker's
+                # behaviour for it.
+                raise _VMUnsupported()
             # iter() runs now, like CPython; YIELD_FROM then
             # delegates send/throw/close to the sub-iterator
             # and leaves its return value on the stack.
@@ -3229,20 +3279,25 @@ class _BytecodeCompiler:
         exactly like CPython.  A walrus inside binds the
         containing function: it stores nonlocal (or global, when
         the containing function declared it global), landing in
-        that function's cell.  Async generator expressions and
-        a yield/await in the element stay on the tree-walker,
-        as does a walrus rebinding a comprehension target
-        (a SyntaxError in CPython)."""
-        if any(getattr(gen, "is_async", False)
-               for gen in node.generators):
-            raise _VMUnsupported()
+        that function's cell.  An async clause or an await
+        past the outermost iterable makes it an async
+        generator expression, driven the same way.  A yield in
+        the element and a walrus rebinding a comprehension
+        target (a SyntaxError in CPython) stay on the
+        tree-walker."""
         parts = [node.elt]
         for gen in node.generators:
             parts += gen.ifs
         for gen in node.generators[1:]:
             parts.append(gen.iter)
-        if _contains_kind(parts, ("await", "yield", "yieldfrom")):
+        if _contains_kind(parts, ("yield", "yieldfrom")):
             raise _VMUnsupported()
+        # An async clause, or an await anywhere past the
+        # outermost iterable, makes this an async generator
+        # expression, exactly like CPython.
+        is_async = any(getattr(gen, "is_async", False)
+                       for gen in node.generators) or \
+            _contains_kind(parts, ("await",))
         refs, targets = _genexp_refs(node)
         walrus = set()
         _walrus_targets(node, walrus)
@@ -3257,7 +3312,8 @@ class _BytecodeCompiler:
                   "kwonly": [], "kwdefaults": {}, "vararg": None,
                   "kwarg": None}
         sub = _BytecodeCompiler(params, targets, global_names,
-                                walrus - global_names)
+                                walrus - global_names,
+                                is_async=is_async)
         sub.comprehension(node)
         sub.emit(_OP_LOAD_CONST, None, node.line)
         sub.emit(_OP_RETURN, None, node.line)
@@ -3265,7 +3321,7 @@ class _BytecodeCompiler:
                      sub.simple_params, sub.next_slot,
                      sub.hidden_names)
         return code, tuple(sorted(targets)), \
-            tuple(sorted(global_names))
+            tuple(sorted(global_names)), is_async
 
     def comprehension(self, node):
         """Inline a list/set/dict comprehension as nested loops.
@@ -3283,11 +3339,14 @@ class _BytecodeCompiler:
         in its own code object (see genexp_code), except the
         element yields instead of appending and the outermost
         iterator arrives in slot 0, already evaluated eagerly by
-        the enclosing scope.  Async comprehensions stay on the
-        tree-walker.
+        the enclosing scope.  Async comprehensions inline the
+        same way, with ASYNC_FOR_ITER loops and awaited
+        elements; they only compile inside an async body (a
+        genexp body counts).
         """
-        if any(getattr(gen, "is_async", False)
-               for gen in node.generators):
+        if node.kind != "genexp" and not self.is_async and \
+                any(getattr(gen, "is_async", False)
+                    for gen in node.generators):
             raise _VMUnsupported()
         line = node.line
         acc_slot = None if node.kind == "genexp" else \
@@ -3357,9 +3416,14 @@ class _BytecodeCompiler:
             self.emit(_OP_LOAD_FAST, self.slot_of[".0"], line)
         else:
             self.expr(gen.iter)
-            self.emit(_OP_GET_ITER, None, line)
+            self.emit(_OP_GET_AITER
+                      if getattr(gen, "is_async", False)
+                      else _OP_GET_ITER, None, line)
         start = self.here()
-        for_iter = self.emit(_OP_FOR_ITER, 0, line)
+        for_iter = self.emit(
+            _OP_ASYNC_FOR_ITER
+            if getattr(gen, "is_async", False) else _OP_FOR_ITER,
+            0, line)
         self.store_comp(gen.target, scope, env_slot)
         if index == 0:
             self.comp_scopes.append((scope, env_slot))
@@ -3423,11 +3487,9 @@ class _BytecodeCompiler:
 
 
 def _build_bytecode(func):
-    """Bytecode for a plain or generator function, or None to
-    stay on the tree-walking evaluator.  Async functions and
-    async generators stay on the tree-walker for now."""
-    if func.is_async:
-        return None
+    """Bytecode for a plain, generator, async or async
+    generator function, or None to stay on the tree-walking
+    evaluator."""
     if func.local_names is None:
         return None
     cell_names, makes_functions = _captured_names(
@@ -3435,7 +3497,8 @@ def _build_bytecode(func):
     compiler = _BytecodeCompiler(func.params, func.local_names,
                                  func.global_names,
                                  func.nonlocal_names,
-                                 cell_names, makes_functions)
+                                 cell_names, makes_functions,
+                                 is_async=func.is_async)
     try:
         return compiler.build(func.body)
     except _VMUnsupported:
@@ -5482,11 +5545,29 @@ class Interpreter:
         gen.interp = self
         return gen
 
+    def _make_vm_async(self, func, code, slots, super_func):
+        """A coroutine (or async generator) whose body is
+        bytecode.  Arguments are already bound into slots by
+        the caller, so binding errors raised at call time like
+        CPython; the body runs on the _AsyncDriver thread,
+        parked at each AWAIT (and each YIELD, for an async
+        generator), exactly like a tree-walker async body."""
+        def executor(yield_fn, _func=func, _code=code,
+                     _slots=slots, _super=super_func):
+            return self._execute_vm(_func, _code, _slots, _super,
+                                    yield_fn)
+
+        if func.is_generator:
+            return PyroAsyncGenerator(self, func.name, executor)
+        return PyroCoroutine(self, func.name, executor)
+
     def _execute_vm(self, func, code, slots, super_func,
                     yield_fn=None):
         outer_async = getattr(self._tls, "in_async", False)
         outer_yield = getattr(self._tls, "yield_fn", None)
-        self._tls.in_async = False
+        # Only an async body may await; a plain function called
+        # from inside one is not itself async, like CPython.
+        self._tls.in_async = func.is_async
         # A plain function called from a generator body must not
         # inherit its yield point; a generator body gets its own.
         self._tls.yield_fn = yield_fn
@@ -5535,7 +5616,7 @@ class Interpreter:
                 # Unwind to the innermost handler/finally/with entry
                 # (or re-raise out of the function if there is none).
                 pc = self._vm_unwind(exc, handlers, stack, slots,
-                                     env, frame)
+                                     env, frame, yield_fn)
 
     def _delete_handler_binding(self, binding, slots, env):
         """Delete an except-handler name from the namespace it was
@@ -5552,7 +5633,8 @@ class Interpreter:
             if outer is not None:
                 outer.vars.pop(name, None)
 
-    def _vm_unwind(self, exc, handlers, stack, slots, env, frame):
+    def _vm_unwind(self, exc, handlers, stack, slots, env, frame,
+                   yield_fn=None):
         """Route an exception through the VM handler stack.
 
         Returns the pc to resume at (handler dispatch, finally body,
@@ -5618,12 +5700,20 @@ class Interpreter:
                 frame[1] = entry[4]
                 try:
                     if isinstance(exc, (_Return, _Break, _Continue)):
-                        self.call_value(slots[entry[1]],
-                                        [None, None, None], {}, None)
-                    elif self.truthy(self.call_value(
+                        result = self.call_value(
                             slots[entry[1]],
-                            [type(value), value, None], {}, None)):
-                        return entry[2]
+                            [None, None, None], {}, None)
+                        if entry[5]:
+                            yield_fn(_AwaitRequest(result))
+                    else:
+                        result = self.call_value(
+                            slots[entry[1]],
+                            [type(value), value, None], {}, None)
+                        if entry[5]:
+                            result = yield_fn(
+                                _AwaitRequest(result))
+                        if self.truthy(result):
+                            return entry[2]
                 except BaseException as new_exc:
                     exc = new_exc
                     if isinstance(exc, (_Raise, PyroborosError)) and \
@@ -5764,7 +5854,8 @@ class Interpreter:
                 env_slot, name = arg
                 slots[env_slot].vars[name] = pop()
             elif op == _OP_MAKE_GENEXP:
-                gen_code, closure_slot, targets, global_names = arg
+                gen_code, closure_slot, targets, global_names, \
+                    gen_is_async = arg
                 iterator = pop()
                 # Close over the enclosing comprehension Env when
                 # the genexp captures a target, else the cell
@@ -5782,11 +5873,13 @@ class Interpreter:
 
                 def executor(yield_fn, _code=gen_code,
                              _iterator=iterator, _env=gen_env,
-                             _filename=filename, _line=gen_line):
+                             _filename=filename, _line=gen_line,
+                             _is_async=gen_is_async):
                     # Runs on the generator thread, parked at
-                    # each YIELD, like a tree-walker genexp.
+                    # each YIELD (and each AWAIT, for an async
+                    # genexp), like a tree-walker genexp.
                     self._tls.yield_fn = yield_fn
-                    self._tls.in_async = False
+                    self._tls.in_async = _is_async
                     gen_frame = [_filename, _line, "<genexpr>"]
                     frames = self._frames()
                     frames.append(gen_frame)
@@ -5805,9 +5898,13 @@ class Interpreter:
                     finally:
                         frames.pop()
 
-                gen = _ThreadGenerator(executor)
-                gen.interp = self
-                push(gen)
+                if gen_is_async:
+                    push(PyroAsyncGenerator(self, "<genexpr>",
+                                            executor))
+                else:
+                    gen = _ThreadGenerator(executor)
+                    gen.interp = self
+                    push(gen)
             elif op == _OP_YIELD:
                 # Park this thread until the consumer sends,
                 # throws or closes; a throw raises here, at the
@@ -5821,6 +5918,44 @@ class Interpreter:
                     self.error("SyntaxError: 'yield' outside "
                                "function", None)
                 push(self.yield_from(pop(), yield_fn))
+            elif op == _OP_AWAIT:
+                # Park this thread on an _AwaitRequest, exactly
+                # like the tree-walker's await_value: whoever
+                # drives this body (usually asyncio) runs the
+                # awaited object and sends the result back, or
+                # throws its exception in here.
+                if yield_fn is None:
+                    self.error("SyntaxError: 'await' outside "
+                               "async function", None)
+                push(yield_fn(_AwaitRequest(pop())))
+            elif op == _OP_GET_AITER:
+                iterable = pop()
+                aiter = self.get_attr(iterable, "__aiter__", None)
+                push(self.call_value(aiter, [], {}, None))
+            elif op == _OP_ASYNC_FOR_ITER:
+                # The async iterator stays on the stack, like a
+                # for loop's iterator; each step calls
+                # __anext__ and awaits it, and
+                # StopAsyncIteration ends the loop.
+                iterator = stack[-1]
+                anext_method = self.get_attr(iterator, "__anext__",
+                                             None)
+                awaitable = self.call_value(anext_method, [], {},
+                                            None)
+                if yield_fn is None:
+                    self.error("SyntaxError: 'async for' outside "
+                               "async function", None)
+                try:
+                    item = yield_fn(_AwaitRequest(awaitable))
+                except _Raise as exc:
+                    if self.exception_matches(
+                            exc.value, StopAsyncIteration):
+                        pop()
+                        pc = arg
+                    else:
+                        raise
+                else:
+                    push(item)
             elif op == _OP_MAKE_FUNCTION:
                 node, default_names, kwdefault_names, \
                     closure_slot = arg
@@ -6081,7 +6216,7 @@ class Interpreter:
                                  arg[1]))
             elif op == _OP_SETUP_WITH:
                 handlers.append(("with", arg[0], arg[1], len(stack),
-                                 line))
+                                 line, arg[2]))
             elif op == _OP_POP_HANDLER:
                 handlers.pop()
             elif op == _OP_MATCH_EXC:
@@ -6358,6 +6493,10 @@ class Interpreter:
 
                 if "super" not in func.local_names:
                     super_func = _super
+            if func.is_async:
+                # Arguments are bound; the body stays lazy.
+                return self._make_vm_async(func, code, slots,
+                                           super_func)
             if func.is_generator:
                 # Arguments are bound; the body stays lazy.
                 return self._make_vm_generator(func, code, slots,
@@ -6419,8 +6558,8 @@ class Interpreter:
             if "super" not in func.local_names:
                 local.vars.setdefault("super", _super)
         if code is not None:
-            # Bytecode body (plain or generator; async functions
-            # never get code).  Binding above already raised any
+            # Bytecode body (plain, generator, async or async
+            # generator).  Binding above already raised any
             # argument error at call time, like CPython.
             slots = [_UNBOUND] * code.nlocals
             for name, value in bound.items():
@@ -6431,6 +6570,9 @@ class Interpreter:
                     slots[code.slot_of["super"]] = local.vars["super"]
                 else:
                     super_func = local.vars["super"]
+            if func.is_async:
+                return self._make_vm_async(func, code, slots,
+                                           super_func)
             if func.is_generator:
                 return self._make_vm_generator(func, code, slots,
                                                super_func)
@@ -6953,17 +7095,23 @@ class Interpreter:
             gen = node.generators[index]
             if index == 0 and first is not _UNBOUND:
                 # A genexp's outermost iterable was already
-                # evaluated eagerly (see below); first is the
-                # iterable itself, or its iterator for a plain
-                # genexp, whose iter() also runs eagerly.
+                # evaluated eagerly (see below); first is its
+                # iterator, iter()/__aiter__() included.
                 iterable = first
             elif index == 0:
                 iterable = self.evaluate(gen.iter, env)
             else:
                 iterable = self.evaluate(gen.iter, comp_env)
             if getattr(gen, "is_async", False):
-                aiter = self.get_attr(iterable, "__aiter__", node)
-                iterator = self.call_value(aiter, [], {}, node)
+                if index == 0 and first is not _UNBOUND:
+                    # __aiter__() already ran eagerly at
+                    # creation, like CPython.
+                    iterator = iterable
+                else:
+                    aiter = self.get_attr(iterable, "__aiter__",
+                                          node)
+                    iterator = self.call_value(aiter, [], {},
+                                               node)
                 while True:
                     anext_method = self.get_attr(iterator, "__anext__",
                                                  node)
@@ -6991,15 +7139,25 @@ class Interpreter:
             # Lazy, like CPython: the element, conditions and
             # later iterables run only as items are pulled.  The
             # outermost iterable is the exception -- it is
-            # evaluated (and, for a plain genexp, iter() called)
-            # eagerly, in the enclosing scope, at creation.  An
-            # async clause (or await in the element) makes it an
-            # async generator instead, also like CPython.
-            is_async_gen = _contains_kind(node.elt, ("await",)) or \
+            # evaluated and iter()-ed (or __aiter__()-ed, for an
+            # async first clause) eagerly, in the enclosing
+            # scope, at creation.  An
+            # async clause (or await in the element, a
+            # condition or a later iterable) makes it an async
+            # generator instead, also like CPython.
+            parts = [node.elt]
+            for gen in node.generators:
+                parts += gen.ifs
+            for gen in node.generators[1:]:
+                parts.append(gen.iter)
+            is_async_gen = _contains_kind(parts, ("await",)) or \
                 any(getattr(gen, "is_async", False)
                     for gen in node.generators)
             first = self.evaluate(node.generators[0].iter, env)
-            if not is_async_gen:
+            if getattr(node.generators[0], "is_async", False):
+                aiter = self.get_attr(first, "__aiter__", node)
+                first = self.call_value(aiter, [], {}, node)
+            else:
                 first = self.iterate(first, node)
             filename = getattr(self, "filename", None) or "<pyroboros>"
 
