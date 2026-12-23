@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.19.0
+## What works in v0.20.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -86,7 +86,16 @@ python3 pyroboros.py examples/demo.py
   module. `__class_getitem__` works too, and `hash()` honours
   interpreted `__hash__` (including `__hash__ = None`)
 - Generators: `yield`, `yield from`, `send()`, `throw()`,
-  `close()`, lazy generator expressions
+  `close()`, lazy generator expressions; PEP 479 like
+  CPython -- a `StopIteration` (or subclass, or `next()` on
+  an empty iterator) escaping a generator, genexp, coroutine
+  or async generator body becomes a `RuntimeError`
+  (`generator`/`coroutine`/`async generator raised
+  StopIteration`, plus `StopAsyncIteration` for async
+  generators) chained from the original, while one caught
+  inside the body, thrown into a just-started body, or
+  signalling a hand-written sub-iterator's `yield from`
+  return value keeps its CPython meaning
 - `async`/`await`: coroutines the real `asyncio` can drive
   (`asyncio.run`, `create_task`, `gather`, cancellation, locks,
   queues), `async for`, `async with`, async generators
@@ -223,7 +232,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-213 differential tests: every snippet must print exactly what CPython
+219 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

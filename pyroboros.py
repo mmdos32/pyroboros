@@ -22,7 +22,7 @@ import sys
 import threading
 import types
 
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 
 
 class PyroborosError(Exception):
@@ -3506,15 +3506,81 @@ def _build_bytecode(func):
 
 
 
+def _matches_exception(interp, value, exc_type):
+    """exception_matches() when an interpreter is at hand (it
+    knows interpreted subclasses), plain isinstance otherwise."""
+    if interp is not None:
+        return interp.exception_matches(value, exc_type)
+    return isinstance(value, exc_type)
+
+
+def _stop_value(value):
+    """The return value a StopIteration carries: host instances
+    keep it in .value, interpreted subclasses in args[0]."""
+    if isinstance(value, PyInstance):
+        if "value" in value.dict:
+            return value.dict["value"]
+        args = value.dict.get("args") or ()
+        return args[0] if args else None
+    return getattr(value, "value", None)
+
+
+def _set_cause(value, cause, context=False):
+    """Record `raise ... from cause` / PEP 479 chaining.  A host
+    exception refuses an interpreted instance as __cause__, so
+    that case is parked in a side attribute _get_attr reads."""
+    if isinstance(value, PyInstance):
+        value.dict["__cause__"] = cause
+        if context:
+            value.dict["__context__"] = cause
+        value.dict["__suppress_context__"] = True
+        return
+    try:
+        value.__cause__ = cause
+        if context:
+            value.__context__ = cause
+    except Exception:
+        value._pyro_cause = cause
+        if context:
+            value._pyro_context = cause
+    try:
+        value.__suppress_context__ = True
+    except Exception:
+        pass
+
+
+def _pep479_error(kind, exc_name, original):
+    """PEP 479: a StopIteration (or, for an async generator,
+    StopAsyncIteration) escaping the body becomes a
+    RuntimeError chained from the original, like CPython."""
+    error = RuntimeError("%s raised %s" % (kind, exc_name))
+    _set_cause(error, original, context=True)
+    return error
+
+
+def _return_stop_iteration(value):
+    """The StopIteration that ends a generator/coroutine: the
+    return value rides on it, and a None return carries no
+    argument at all, like CPython."""
+    if value is None:
+        return StopIteration()
+    return StopIteration(value)
+
+
 class _ThreadGenerator:
     """A generator backed by a thread that parks at each yield.
 
     The caller and the generator thread hand control back and forth
-    through queues, so only one of them runs at a time.
+    through queues, so only one of them runs at a time.  With
+    kind="generator" (a plain generator or genexp) a StopIteration
+    escaping the body is turned into a RuntimeError at this
+    boundary (PEP 479); the async driver passes kind=None and
+    does its own conversion with its own label.
     """
 
-    def __init__(self, executor):
+    def __init__(self, executor, kind="generator"):
         self._executor = executor
+        self._kind = kind
         self._to_generator = queue.Queue()
         self._to_caller = queue.Queue()
         self._started = False
@@ -3545,6 +3611,19 @@ class _ThreadGenerator:
         return self.send(None)
 
     def _reraise(self, payload):
+        value = payload.value if isinstance(payload, _Raise) \
+            else payload
+        if self._kind is not None and _matches_exception(
+                self.interp, value, StopIteration):
+            # PEP 479: the body raised StopIteration (or a
+            # subclass, or next() on an empty iterator inside
+            # it did); the consumer sees a RuntimeError instead,
+            # with the original as its cause.  Frames stay.
+            error = _Raise(_pep479_error(self._kind,
+                                         "StopIteration", value))
+            if isinstance(payload, _Raise):
+                error.pyro_frames = payload.pyro_frames
+            payload = error
         if isinstance(payload, _Raise):
             # Prepend the consuming thread's frames: the generator ran
             # on its own thread, so its snapshot lacks the caller.
@@ -3582,9 +3661,9 @@ class _ThreadGenerator:
         self._capture_loop()
         if self._finished:
             # The return value rides only on the StopIteration
-            # that ends the generator; later ones carry None,
-            # like CPython.
-            raise StopIteration(None)
+            # that ends the generator; later ones carry no
+            # argument at all, like CPython.
+            raise StopIteration()
         if not self._started:
             if value is not None:
                 raise TypeError("can't send non-None value to a "
@@ -3599,7 +3678,7 @@ class _ThreadGenerator:
             return payload
         self._finished = True
         if kind == "return":
-            raise StopIteration(payload)
+            raise _return_stop_iteration(payload)
         self._reraise(payload)
 
     def throw(self, *args):
@@ -3630,7 +3709,7 @@ class _ThreadGenerator:
             return payload
         self._finished = True
         if kind == "return":
-            raise StopIteration(payload)
+            raise _return_stop_iteration(payload)
         self._reraise(payload)
 
     def close(self):
@@ -3722,18 +3801,51 @@ class _AsyncDriver:
     travel as _PyroRaised).
     """
 
-    def __init__(self, interp, executor):
+    def __init__(self, interp, executor, kind="coroutine"):
         self.interp = interp
-        self._gen = _ThreadGenerator(executor)
+        # kind labels the PEP 479 conversion at this boundary:
+        # "coroutine" or "async generator".  The thread
+        # generator underneath must not convert on its own.
+        self.kind = kind
+        self._gen = _ThreadGenerator(executor, kind=None)
         self._gen.interp = interp
         self._pending = None
         self.finished = False
+
+    def _pep479(self, value):
+        """The RuntimeError a StopIteration escaping this body
+        becomes (PEP 479), or None when it may pass through.
+        An async generator body may not raise
+        StopAsyncIteration out of itself either; a coroutine
+        may."""
+        if _matches_exception(self.interp, value, StopIteration):
+            return _pep479_error(self.kind, "StopIteration", value)
+        if self.kind == "async generator" and \
+                _matches_exception(self.interp, value,
+                                   StopAsyncIteration):
+            return _pep479_error(self.kind,
+                                 "StopAsyncIteration", value)
+        return None
 
     @property
     def started(self):
         return self._gen._started
 
     def resume(self, value=None, throw_exc=None, yield_is_item=False):
+        try:
+            return self._resume(value, throw_exc, yield_is_item)
+        except BaseException as exc:
+            # Raising the body's exception out of an
+            # `except _Raise` block would leave the wrapper as
+            # its __context__; interpreted code must not see
+            # interpreter internals there.
+            if isinstance(getattr(exc, "__context__", None),
+                          (_Raise, _PyroRaised)):
+                exc.__context__ = None
+            raise
+
+    def _resume(self, value=None, throw_exc=None,
+                yield_is_item=False):
         inner_value = None
         inner_frames = None
         while True:
@@ -3751,6 +3863,13 @@ class _AsyncDriver:
                     continue
                 except _Raise as exc:
                     self._pending = None
+                    if _matches_exception(self.interp, exc.value,
+                                          StopIteration):
+                        # An awaited iterator signalling its
+                        # return value, not an error.
+                        value = _stop_value(exc.value)
+                        throw_exc = None
+                        continue
                     value = None
                     throw_exc = exc.value
                     inner_value = exc.value
@@ -3758,6 +3877,11 @@ class _AsyncDriver:
                     continue
                 except _PyroRaised as exc:
                     self._pending = None
+                    if _matches_exception(self.interp, exc.value,
+                                          StopIteration):
+                        value = _stop_value(exc.value)
+                        throw_exc = None
+                        continue
                     value = None
                     throw_exc = exc.value
                     inner_value = exc.value
@@ -3771,6 +3895,11 @@ class _AsyncDriver:
                     inner_frames = getattr(exc, "pyro_frames", None)
                     continue
                 return ("future", yielded)
+            # Throwing into a body that never started raises at
+            # once without running it, so no PEP 479 conversion
+            # applies to that throw, like CPython.
+            unstarted_throw = throw_exc is not None and \
+                not self._gen._started
             try:
                 if throw_exc is not None:
                     item = self._gen.throw(throw_exc)
@@ -3781,6 +3910,12 @@ class _AsyncDriver:
                 return ("return", stop.value)
             except _Raise as exc:
                 self.finished = True
+                if not unstarted_throw:
+                    error = self._pep479(exc.value)
+                    if error is not None:
+                        converted = _Raise(error)
+                        converted.pyro_frames = exc.pyro_frames
+                        raise self._convert(converted)
                 if inner_frames and exc.value is inner_value:
                     # The exception came from the awaited coroutine on
                     # its own thread; stitch its frames after this
@@ -3791,8 +3926,12 @@ class _AsyncDriver:
                             merged.append(frame)
                     exc.pyro_frames = merged
                 raise self._convert(exc)
-            except BaseException:
+            except BaseException as exc:
                 self.finished = True
+                if not unstarted_throw:
+                    error = self._pep479(exc)
+                    if error is not None:
+                        raise error
                 raise
             value = None
             throw_exc = None
@@ -3896,7 +4035,8 @@ class PyroCoroutine(collections.abc.Coroutine):
     """
 
     def __init__(self, interp, name, executor):
-        self._driver = _AsyncDriver(interp, executor)
+        self._driver = _AsyncDriver(interp, executor,
+                                    kind="coroutine")
         self.__name__ = name
         self.__qualname__ = name
 
@@ -3905,7 +4045,7 @@ class PyroCoroutine(collections.abc.Coroutine):
             raise StopIteration()
         kind, result = self._driver.resume(value)
         if kind == "return":
-            raise StopIteration(result)
+            raise _return_stop_iteration(result)
         return result
 
     def throw(self, *args):
@@ -3914,7 +4054,7 @@ class PyroCoroutine(collections.abc.Coroutine):
             _raise_value(exc)
         kind, result = self._driver.resume(throw_exc=exc)
         if kind == "return":
-            raise StopIteration(result)
+            raise _return_stop_iteration(result)
         return result
 
     def close(self):
@@ -3958,11 +4098,10 @@ class _AsyncGenStep:
     def send(self, value):
         driver = self._agen._driver
         if driver.finished:
-            if self._action == "close":
+            if self._action in ("close", "throw"):
+                # aclose()/athrow() on a finished async
+                # generator complete with None, like CPython.
                 raise StopIteration(None)
-            if self._action == "throw":
-                exc = _normalize_throw(driver.interp, self._throw_args)
-                _raise_value(exc)
             raise StopAsyncIteration()
         try:
             if not self._started:
@@ -3996,11 +4135,11 @@ class _AsyncGenStep:
             if self._action == "close":
                 raise StopIteration(None)
             raise
-        except StopAsyncIteration:
-            # An async generator body may not raise StopAsyncIteration
-            # out of itself; CPython turns it into RuntimeError.
-            raise RuntimeError(
-                "async generator raised StopAsyncIteration")
+        # No StopAsyncIteration conversion here: the driver
+        # already turns one escaping the body into a
+        # RuntimeError (PEP 479), and one thrown into a
+        # just-started async generator raises raw, like
+        # CPython.
         return self._map(kind, result)
 
     def throw(self, *args):
@@ -4032,7 +4171,8 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
     """What calling an async def with yield returns."""
 
     def __init__(self, interp, name, executor):
-        self._driver = _AsyncDriver(interp, executor)
+        self._driver = _AsyncDriver(interp, executor,
+                                    kind="async generator")
         self.__name__ = name
 
     def __aiter__(self):
@@ -5034,16 +5174,7 @@ class Interpreter:
                 value = value()
             cause = getattr(node, "cause", None)
             if cause is not None:
-                cause_value = self.evaluate(cause, env)
-                if isinstance(value, PyInstance):
-                    value.dict["__cause__"] = cause
-                    value.dict["__suppress_context__"] = True_value
-                    value.dict["__suppress_context__"] = True
-                else:
-                    try:
-                        value.__cause__ = cause_value
-                    except Exception:
-                        pass
+                _set_cause(value, self.evaluate(cause, env))
             raise _Raise(value)
         if kind == "assert":
             if not self.truthy(self.evaluate(node.test, env)):
@@ -6262,14 +6393,7 @@ class Interpreter:
             elif op == _OP_RAISE_FROM:
                 cause = pop()
                 value = pop()
-                if isinstance(value, PyInstance):
-                    value.dict["__cause__"] = cause
-                    value.dict["__suppress_context__"] = True
-                else:
-                    try:
-                        value.__cause__ = cause
-                    except Exception:
-                        pass
+                _set_cause(value, cause)
                 raise _Raise(value)
             elif op == _OP_IMPORT:
                 dotted, bind_top = arg
@@ -6384,8 +6508,13 @@ class Interpreter:
                         return self.call_value(_bound, list(args),
                                                {}, None)
                     except _Raise as exc:
-                        if isinstance(exc.value, StopIteration):
-                            raise StopIteration(exc.value.value)
+                        if self.exception_matches(exc.value,
+                                                  StopIteration):
+                            # A hand-written sub-iterator
+                            # signalling its return value,
+                            # subclass included, like CPython.
+                            raise _return_stop_iteration(
+                                _stop_value(exc.value))
                         raise
 
                 return call_delegate
@@ -6395,8 +6524,19 @@ class Interpreter:
             if method is None:
                 return None
             bound = self.bind_maybe(method, iterator)
-            return lambda *args: self.call_value(
-                bound, list(args), {}, None)
+
+            def call_delegate(*args, _bound=bound):
+                try:
+                    return self.call_value(_bound, list(args),
+                                           {}, None)
+                except _Raise as exc:
+                    if self.exception_matches(exc.value,
+                                              StopIteration):
+                        raise _return_stop_iteration(
+                            _stop_value(exc.value))
+                    raise
+
+            return call_delegate
         return getattr(iterator, name, None)
 
     def yield_from(self, iterator, yield_fn):
@@ -6698,13 +6838,21 @@ class Interpreter:
                 return instance
         else:
             instance = PyInstance(cls)
-        # Exception subclasses keep their args like real exceptions.
-        for base in cls.bases:
-            if isinstance(base, type) and issubclass(base, BaseException):
+        # Exception subclasses keep their args like real
+        # exceptions, indirect subclasses included; a
+        # StopIteration subclass also keeps .value.
+        for base in cls._full_mro:
+            if isinstance(base, type) and \
+                    issubclass(base, BaseException):
                 instance.dict.setdefault("args", tuple(args))
                 instance.dict.setdefault("__cause__", None)
                 instance.dict.setdefault("__context__", None)
-                instance.dict.setdefault("__suppress_context__", False)
+                instance.dict.setdefault("__suppress_context__",
+                                         False)
+                if issubclass(base, StopIteration):
+                    instance.dict.setdefault(
+                        "value", args[0] if args else None)
+                break
         init = instance.cls.lookup("__init__")
         if init is not None:
             result = self.call_value(self.bind_maybe(init, instance), args,
@@ -7484,6 +7632,12 @@ class Interpreter:
                 return special
             if name == "__name__":
                 return "type"
+        if name in ("__cause__", "__context__"):
+            # An interpreted cause/context cannot live on a host
+            # exception; _set_cause parks it in a side attribute.
+            parked = getattr(obj, "_pyro_" + name[2:-2], None)
+            if parked is not None:
+                return parked
         try:
             return getattr(obj, name)
         except AttributeError:
@@ -8577,9 +8731,12 @@ class _PyIterator:
                     self.interp.bind_maybe(method, self.iterator), [], {},
                     self.node)
             except _Raise as exc:
-                if isinstance(exc.value, StopIteration):
+                if self.interp.exception_matches(exc.value,
+                                                 StopIteration):
                     # Keep the value: `yield from` returns it.
-                    raise StopIteration(exc.value.value)
+                    # A subclass counts too, like CPython.
+                    raise _return_stop_iteration(
+                        _stop_value(exc.value))
                 raise
         return next(self.iterator)
 
@@ -8594,8 +8751,10 @@ class _PyIterator:
                         self.interp.bind_maybe(method, self.iterator),
                         [value], {}, self.node)
                 except _Raise as exc:
-                    if isinstance(exc.value, StopIteration):
-                        raise StopIteration(exc.value.value)
+                    if self.interp.exception_matches(
+                            exc.value, StopIteration):
+                        raise _return_stop_iteration(
+                            _stop_value(exc.value))
                     raise
         if value is not None:
             raise TypeError("can't send non-None value to this iterator")
@@ -8605,9 +8764,17 @@ class _PyIterator:
         if isinstance(self.iterator, PyInstance):
             method = self.iterator.cls.lookup("throw")
             if method is not None:
-                return self.interp.call_value(
-                    self.interp.bind_maybe(method, self.iterator),
-                    [exc], {}, self.node)
+                try:
+                    return self.interp.call_value(
+                        self.interp.bind_maybe(method,
+                                               self.iterator),
+                        [exc], {}, self.node)
+                except _Raise as raised:
+                    if self.interp.exception_matches(
+                            raised.value, StopIteration):
+                        raise _return_stop_iteration(
+                            _stop_value(raised.value))
+                    raise
         _raise_value(exc)
 
 

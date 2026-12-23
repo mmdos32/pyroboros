@@ -3128,6 +3128,281 @@ async def main():
         print('main saw cancel')
 asyncio.run(main())
 """,
+    # PEP 479: StopIteration escaping a generator body becomes
+    # RuntimeError (subclass and next() on an empty iterator
+    # included), chained from the original; caught inside it
+    # stays catchable, and a finished generator's StopIteration
+    # carries no argument
+    """
+class MyStop(StopIteration):
+    pass
+def gen():
+    yield 1
+    raise StopIteration(42)
+it = gen()
+print(next(it))
+try:
+    next(it)
+except RuntimeError as e:
+    print(e, type(e.__cause__).__name__, e.__cause__.value,
+          e.__suppress_context__)
+try:
+    next(it)
+except StopIteration as e:
+    print('finished', e.args, e.value)
+def sub():
+    yield 1
+    raise MyStop(7)
+it = sub()
+print(next(it))
+try:
+    next(it)
+except RuntimeError as e:
+    print(e, type(e.__cause__).__name__, e.__cause__.value)
+def empty():
+    yield next(iter([]))
+try:
+    next(empty())
+except RuntimeError as e:
+    print(e)
+def caught():
+    try:
+        raise StopIteration(1)
+    except StopIteration:
+        yield 'caught'
+    yield 'after'
+print(list(caught()))
+def thrown():
+    yield 1
+    yield 2
+it = thrown()
+print(next(it))
+try:
+    it.throw(StopIteration(5))
+except RuntimeError as e:
+    print('throw', e)
+it = thrown()
+try:
+    it.throw(StopIteration(5))
+except StopIteration as e:
+    print('unstarted throw', e.value)
+def closing():
+    try:
+        yield 1
+    finally:
+        raise StopIteration(3)
+it = closing()
+print(next(it))
+try:
+    it.close()
+except RuntimeError as e:
+    print('close', e)
+def returns_none():
+    yield 1
+    return None
+it = returns_none()
+print(next(it))
+try:
+    next(it)
+except StopIteration as e:
+    print('return None', e.args, e.value)
+""",
+    # PEP 479 through yield from, and a hand-written
+    # sub-iterator whose send/throw/__next__ raise a
+    # StopIteration subclass still supplies the return value
+    """
+class MyStop(StopIteration):
+    pass
+def inner():
+    yield 1
+    raise StopIteration(42)
+def outer():
+    yield from inner()
+it = outer()
+print(next(it))
+try:
+    next(it)
+except RuntimeError as e:
+    print(e)
+class It:
+    def __init__(self, mode):
+        self.mode = mode
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if self.mode == 'next':
+            raise MyStop(77)
+        return 1
+    def send(self, value):
+        raise MyStop(78)
+    def throw(self, *args):
+        raise MyStop(79)
+def delegating(mode):
+    result = yield from It(mode)
+    yield ('ret', result)
+print(list(delegating('next')))
+it = delegating('send')
+print(next(it), it.send(5))
+it = delegating('throw')
+print(next(it), it.throw(ValueError))
+""",
+    # PEP 479 in generator expressions, including one at
+    # module level and a helper raising inside the element
+    """
+def helper():
+    raise StopIteration(11)
+try:
+    print(list(helper() for _ in [1]))
+except RuntimeError as e:
+    print('module genexp', e, e.__cause__.value)
+def run():
+    try:
+        return list(helper() for _ in [1])
+    except RuntimeError as e:
+        return ('function genexp', str(e))
+print(run())
+def gen():
+    yield 1
+    helper()
+it = gen()
+print(next(it))
+try:
+    next(it)
+except RuntimeError as e:
+    print('helper in gen', e)
+""",
+    # PEP 479 for coroutines: asyncio.run and a nested await
+    # see RuntimeError, cancellation through a finally raising
+    # StopIteration too, but throwing into a just-started
+    # coroutine raises raw
+    """
+import asyncio
+async def bad():
+    raise StopIteration(1)
+try:
+    asyncio.run(bad())
+except RuntimeError as e:
+    print(e, e.__cause__.value)
+async def outer():
+    try:
+        await bad()
+    except RuntimeError as e:
+        return ('outer caught', str(e))
+print(asyncio.run(outer()))
+async def sleeper():
+    await asyncio.sleep(0)
+    return 1
+coro = sleeper()
+try:
+    coro.throw(StopIteration(3))
+except StopIteration as e:
+    print('unstarted throw', e.value)
+async def cancellable():
+    try:
+        await asyncio.sleep(10)
+    finally:
+        raise StopIteration(4)
+async def main():
+    task = asyncio.create_task(cancellable())
+    await asyncio.sleep(0)
+    task.cancel()
+    try:
+        await task
+    except RuntimeError as e:
+        print('cancel', e)
+asyncio.run(main())
+""",
+    # PEP 479 for async generators: StopIteration and
+    # StopAsyncIteration (subclasses included) escaping the
+    # body, athrow into a started one, aclose through a
+    # finally, and athrow on just-started/finished ones
+    """
+import asyncio
+class MyStop(StopIteration):
+    pass
+class MyAsyncStop(StopAsyncIteration):
+    pass
+async def agen(exc):
+    yield 1
+    raise exc
+async def main():
+    for exc in (StopIteration(2), StopAsyncIteration(2),
+                MyStop(2), MyAsyncStop(2)):
+        it = agen(exc)
+        print(await it.__anext__())
+        try:
+            await it.__anext__()
+        except RuntimeError as e:
+            print(e, type(e.__cause__).__name__)
+    async def two():
+        yield 1
+        yield 2
+    it = two()
+    print(await it.__anext__())
+    try:
+        await it.athrow(StopAsyncIteration(8))
+    except RuntimeError as e:
+        print('athrow', e)
+    async def closing():
+        try:
+            yield 1
+        finally:
+            raise MyStop(6)
+    it = closing()
+    print(await it.__anext__())
+    try:
+        await it.aclose()
+    except RuntimeError as e:
+        print('aclose', e, type(e.__cause__).__name__)
+    it = two()
+    print('unstarted athrow', await it.athrow(StopIteration(5)))
+    it = two()
+    try:
+        await it.athrow(StopAsyncIteration(6))
+    except StopAsyncIteration as e:
+        print('unstarted athrow async', e.args)
+    it = agen(StopIteration(1))
+    print(await it.__anext__())
+    try:
+        await it.__anext__()
+    except RuntimeError:
+        print('finished athrow', await it.athrow(ValueError(7)))
+asyncio.run(main())
+""",
+    # PEP 479 in async generator expressions and through an
+    # async generator awaiting a coroutine; a coroutine
+    # raising StopAsyncIteration still raises it raw
+    """
+import asyncio
+def helper():
+    raise StopIteration(2)
+async def inner():
+    raise StopIteration(9)
+async def main():
+    async def src():
+        yield 1
+    try:
+        print([x async for x in (helper() async for _ in src())])
+    except RuntimeError as e:
+        print('async genexp', e)
+    async def agen():
+        yield 1
+        await inner()
+        yield 2
+    it = agen()
+    print(await it.__anext__())
+    try:
+        await it.__anext__()
+    except RuntimeError as e:
+        print('agen await', e)
+    async def raw():
+        raise StopAsyncIteration(1)
+    try:
+        await raw()
+    except StopAsyncIteration as e:
+        print('coro raw', e.args)
+asyncio.run(main())
+""",
 ]
 
 
@@ -3198,6 +3473,28 @@ class ErrorTests(unittest.TestCase):
         self.assertIn('File "prog.py", line 4, in <module>', text)
         self.assertIn('File "prog.py", line 3, in gen', text)
         self.assertTrue(text.endswith("RuntimeError: gen boom"))
+
+    def test_pep479_traceback_through_generator(self):
+        # The RuntimeError a StopIteration escaping a generator
+        # becomes (PEP 479) keeps the generator's frames.
+        source = ("def gen():\n"
+                  "    yield 1\n"
+                  "    raise StopIteration(42)\n"
+                  "for value in gen():\n"
+                  "    print(value)\n")
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            with self.assertRaises(pyroboros._Raise) as caught:
+                pyroboros.run_source(source, "prog.py")
+        self.assertEqual(buffer.getvalue(), "1\n")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn('File "prog.py", line 3, in gen', text)
+        self.assertTrue(text.endswith(
+            "RuntimeError: generator raised StopIteration"))
+        cause = caught.exception.value.__cause__
+        self.assertIsInstance(cause, StopIteration)
+        self.assertEqual(cause.value, 42)
 
     def test_await_outside_async(self):
         with self.assertRaises(pyroboros.PyroborosError):
