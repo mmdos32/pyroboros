@@ -21,8 +21,10 @@ import queue
 import sys
 import threading
 import types
+import warnings
+import weakref
 
-VERSION = "0.20.0"
+VERSION = "0.21.0"
 
 
 class PyroborosError(Exception):
@@ -3936,9 +3938,15 @@ class _AsyncDriver:
             value = None
             throw_exc = None
             if isinstance(item, _AwaitRequest):
+                awaitable = item.awaitable
+                # The parked body thread's frame may retain the
+                # request; do not let it retain the awaitable
+                # (and, through a finished step, an async
+                # generator awaiting its finalizer).
+                item.awaitable = None
                 try:
                     self._pending = _await_iterator(self.interp,
-                                                    item.awaitable)
+                                                    awaitable)
                 except _Raise as exc:
                     throw_exc = exc.value
                 except _PyroRaised as exc:
@@ -4042,16 +4050,24 @@ class PyroCoroutine(collections.abc.Coroutine):
 
     def send(self, value):
         if self._driver.finished:
-            raise StopIteration()
+            # A finished (or closed) coroutine cannot be driven
+            # again, like CPython; only the send that finishes
+            # it raises StopIteration with the return value.
+            raise RuntimeError("cannot reuse already awaited "
+                               "coroutine")
+        if value is not None and not self._driver.started:
+            raise TypeError("can't send non-None value to a "
+                            "just-started coroutine")
         kind, result = self._driver.resume(value)
         if kind == "return":
             raise _return_stop_iteration(result)
         return result
 
     def throw(self, *args):
-        exc = _normalize_throw(self._driver.interp, args)
         if self._driver.finished:
-            _raise_value(exc)
+            raise RuntimeError("cannot reuse already awaited "
+                               "coroutine")
+        exc = _normalize_throw(self._driver.interp, args)
         kind, result = self._driver.resume(throw_exc=exc)
         if kind == "return":
             raise _return_stop_iteration(result)
@@ -4073,8 +4089,12 @@ class PyroCoroutine(collections.abc.Coroutine):
         return "<coroutine %s>" % self.__name__
 
 
-class _AsyncGenStep:
-    """The awaitable __anext__() returns: one step of an async gen."""
+class _AsyncGenStep(collections.abc.Coroutine):
+    """The awaitable __anext__() returns: one step of an async gen.
+
+    A Coroutine subclass so asyncio can drive it directly
+    (create_task(anext(...)), gather(agen.aclose()) in
+    loop.shutdown_asyncgens())."""
 
     def __init__(self, agen, action="next", send_value=None,
                  throw_args=None):
@@ -4083,6 +4103,33 @@ class _AsyncGenStep:
         self._send_value = send_value
         self._throw_args = throw_args
         self._started = False
+        self._done = False
+
+    def _op_name(self):
+        return {"close": "aclose", "throw": "athrow"}.get(
+            self._action, "anext")
+
+    def _check_driveable(self):
+        if self._done:
+            pair = "aclose()/athrow()" if self._action in (
+                "close", "throw") else "__anext__()/asend()"
+            raise RuntimeError("cannot reuse already awaited "
+                               + pair)
+        running = self._agen._running_step
+        if running is not None and running is not self:
+            raise RuntimeError(
+                "%s(): asynchronous generator is already running"
+                % self._op_name())
+
+    def _finish_step(self):
+        self._done = True
+        if self._agen is not None:
+            if self._agen._running_step is self:
+                self._agen._running_step = None
+            # A completed step must not keep the generator
+            # alive: frames and queues may retain the step
+            # itself long after it finished.
+            self._agen = None
 
     def _map(self, kind, result):
         if kind == "future":
@@ -4096,13 +4143,16 @@ class _AsyncGenStep:
         raise StopAsyncIteration()
 
     def send(self, value):
+        self._check_driveable()
         driver = self._agen._driver
         if driver.finished:
+            self._finish_step()
             if self._action in ("close", "throw"):
                 # aclose()/athrow() on a finished async
                 # generator complete with None, like CPython.
                 raise StopIteration(None)
             raise StopAsyncIteration()
+        self._agen._running_step = self
         try:
             if not self._started:
                 self._started = True
@@ -4132,28 +4182,57 @@ class _AsyncGenStep:
             else:
                 kind, result = driver.resume(value, yield_is_item=True)
         except GeneratorExit:
+            self._finish_step()
             if self._action == "close":
                 raise StopIteration(None)
+            raise
+        except BaseException:
+            self._finish_step()
             raise
         # No StopAsyncIteration conversion here: the driver
         # already turns one escaping the body into a
         # RuntimeError (PEP 479), and one thrown into a
         # just-started async generator raises raw, like
-        # CPython.
+        # CPython.  A future means the body is suspended at
+        # an await and this step is still the running one;
+        # anything else completes the step.
+        if kind == "future":
+            return result
+        self._finish_step()
         return self._map(kind, result)
 
     def throw(self, *args):
+        self._check_driveable()
         driver = self._agen._driver
         exc = _normalize_throw(driver.interp, args)
         if driver.finished:
+            self._finish_step()
             _raise_value(exc)
         self._started = True
-        kind, result = driver.resume(throw_exc=exc, yield_is_item=True)
+        self._agen._running_step = self
+        try:
+            kind, result = driver.resume(throw_exc=exc,
+                                         yield_is_item=True)
+        except BaseException:
+            self._finish_step()
+            raise
+        if kind == "future":
+            return result
+        self._finish_step()
         return self._map(kind, result)
 
     def close(self):
+        if self._done:
+            return
+        was_started = self._started
+        driver = self._agen._driver
+        self._finish_step()
+        if not was_started:
+            # Closing a step that never ran leaves the async
+            # generator itself open, like CPython.
+            return
         try:
-            self._agen._driver.close()
+            driver.close()
         except Exception:
             pass
 
@@ -4167,6 +4246,49 @@ class _AsyncGenStep:
             value = yield yielded
 
 
+async def _aclose_agen(agen):
+    await agen.aclose()
+
+
+async def _aclose_nothing():
+    return None
+
+
+def _make_loop_proxy(agen):
+    """Registered in a loop's _asyncgens set in place of the
+    async generator itself, so loop.shutdown_asyncgens() can
+    aclose it even when the generator is an interpreted object
+    (Pyroboros running Pyroboros) with no host aclose().  A
+    plain function with an aclose attribute pointing at
+    itself, so the host loop can call aclose() on it at any
+    nesting level (functions accept weak references, unlike
+    SimpleNamespace); the reference back to the generator is
+    weak, so the generator (which holds the proxy) is not
+    kept alive by a cycle and its finalizer fires on
+    refcount drop, like CPython's WeakSet."""
+    agen_ref = weakref.ref(agen)
+
+    def proxy():
+        target = agen_ref()
+        if target is None:
+            return _aclose_nothing()
+        return _aclose_agen(target)
+
+    proxy.aclose = proxy
+    return proxy
+
+
+def _asyncio_hook_loop(hook, name):
+    """The event loop when `hook` is asyncio's own asyncgen
+    hook (installed while a loop runs), else None."""
+    if getattr(hook, "__name__", None) != name:
+        return None
+    loop = getattr(hook, "__self__", None)
+    if loop is None or not hasattr(loop, "_asyncgens"):
+        return None
+    return loop
+
+
 class PyroAsyncGenerator(collections.abc.AsyncGenerator):
     """What calling an async def with yield returns."""
 
@@ -4174,24 +4296,214 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
         self._driver = _AsyncDriver(interp, executor,
                                     kind="async generator")
         self.__name__ = name
+        self._iterated = False
+        self._running_step = None
+        self._finalized = False
+        self._loop_proxy = None
+        self._loop = None
+
+    def _register_with_loop(self, loop):
+        if loop._asyncgens_shutdown_called:
+            warnings.warn(
+                "asynchronous generator %r was scheduled after "
+                "loop.shutdown_asyncgens() call" % (self,),
+                ResourceWarning, source=loop)
+        self._loop = loop
+        self._loop_proxy = _make_loop_proxy(self)
+        loop._asyncgens.add(self._loop_proxy)
+
+    def _firstiter(self):
+        # The first __anext__/asend/athrow/aclose call (not the
+        # first await of it) fires the firstiter hook, like
+        # CPython.  asyncio's hook registers the generator for
+        # shutdown_asyncgens(); a proxy is registered instead
+        # so shutdown can aclose interpreted generators too.
+        if self._iterated:
+            return
+        self._iterated = True
+        hook = sys.get_asyncgen_hooks().firstiter
+        if hook is None:
+            # Asyncgen hooks are per-thread, and an async body
+            # runs on its own thread with the driving loop
+            # lent to it, so asyncio's hook (installed in the
+            # loop thread) is invisible here.  Registering
+            # with the running loop is what that hook does.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            if hasattr(loop, "_asyncgens"):
+                self._register_with_loop(loop)
+            return
+        loop = _asyncio_hook_loop(hook,
+                                  "_asyncgen_firstiter_hook")
+        if loop is None:
+            hook(self)
+            return
+        self._register_with_loop(loop)
 
     def __aiter__(self):
         return self
 
     def __anext__(self):
+        self._firstiter()
         return _AsyncGenStep(self)
 
     def aclose(self):
+        self._firstiter()
         return _AsyncGenStep(self, action="close")
 
     def asend(self, value):
+        self._firstiter()
         return _AsyncGenStep(self, action="send", send_value=value)
 
     def athrow(self, *args):
+        self._firstiter()
         return _AsyncGenStep(self, action="throw", throw_args=args)
+
+    def __del__(self):
+        # Finalizer, like CPython: only a generator that was
+        # iterated and has not finished is finalized.  A
+        # custom finalizer hook decides what happens (it is
+        # responsible for aclose()); asyncio's hook schedules
+        # aclose() on its loop; with no hook the default
+        # schedules on a running loop, or drives aclose()
+        # synchronously when there is none.
+        try:
+            if not self._iterated or self._finalized or \
+                    self._driver.finished:
+                return
+        except Exception:
+            return
+        self._finalized = True
+        hook = sys.get_asyncgen_hooks().finalizer
+        if hook is not None:
+            loop = _asyncio_hook_loop(
+                hook, "_asyncgen_finalizer_hook")
+            if loop is None:
+                hook(self)
+                return
+            if self._loop_proxy is not None:
+                loop._asyncgens.discard(self._loop_proxy)
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(
+                    loop.create_task, _aclose_agen(self))
+            return
+        if self._loop is not None and self._loop_proxy is not None:
+            # The default finalizer takes over from
+            # shutdown_asyncgens(), like asyncio's hook does.
+            try:
+                self._loop._asyncgens.discard(self._loop_proxy)
+            except Exception:
+                pass
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and not loop.is_closed():
+            loop.create_task(_aclose_agen(self))
+            return
+        captured = self._driver._gen._loop
+        if captured is not None and not captured.is_closed() \
+                and captured.is_running():
+            captured.call_soon_threadsafe(
+                captured.create_task, _aclose_agen(self))
+            return
+        step = self.aclose()
+        while True:
+            try:
+                step.send(None)
+            except StopIteration:
+                return
+            # The body awaited something with no loop to drive
+            # it; it cannot finish synchronously.
+            step.close()
+            raise RuntimeError(
+                "async generator ignored GeneratorExit")
 
     def __repr__(self):
         return "<async_generator %s>" % self.__name__
+
+
+class _AnextDefault(collections.abc.Coroutine):
+    """The awaitable anext(iterator, default) returns: awaiting
+    it yields the next item, or the default when the async
+    iterator raises StopAsyncIteration, like CPython."""
+
+    def __init__(self, interp, awaitable, default):
+        self._interp = interp
+        self._awaitable = awaitable
+        self._default = default
+        self._iterator = None
+        self._done = False
+
+    def _drive(self, value=None, throw_exc=None):
+        if self._done:
+            raise RuntimeError("cannot reuse already awaited "
+                               "anext()")
+        if self._iterator is None:
+            if throw_exc is None and value is not None:
+                raise TypeError("can't send non-None value to a "
+                                "just-started anext()")
+            try:
+                self._iterator = _await_iterator(self._interp,
+                                                 self._awaitable)
+            except BaseException:
+                self._done = True
+                raise
+        try:
+            if throw_exc is not None:
+                throw = getattr(self._iterator, "throw", None)
+                if throw is None and isinstance(self._iterator,
+                                                _PyIterator):
+                    throw = self._interp._delegate_method(
+                        self._iterator, "throw")
+                if throw is None:
+                    _raise_value(throw_exc)
+                return throw(throw_exc)
+            return self._iterator.send(value)
+        except StopIteration as stop:
+            self._done = True
+            raise StopIteration(stop.value)
+        except StopAsyncIteration:
+            self._done = True
+            raise StopIteration(self._default)
+        except (_Raise, _PyroRaised) as exc:
+            self._done = True
+            if self._interp.exception_matches(exc.value,
+                                              StopAsyncIteration):
+                raise StopIteration(self._default)
+            raise
+        except BaseException:
+            self._done = True
+            raise
+
+    def send(self, value):
+        return self._drive(value)
+
+    def throw(self, *args):
+        exc = _normalize_throw(self._interp, args)
+        return self._drive(throw_exc=exc)
+
+    def close(self):
+        self._done = True
+        target = self._iterator if self._iterator is not None \
+            else self._awaitable
+        close = getattr(target, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+
+    def __await__(self):
+        value = None
+        while True:
+            try:
+                yielded = self.send(value)
+            except StopIteration as stop:
+                return stop.value
+            value = yield yielded
 
 
 class PyFunction:
@@ -4515,6 +4827,35 @@ class PyInstance:
         self.cls = cls
         self.dict = {}
         self.slot_values = {}
+
+    def __del__(self):
+        # An interpreted __del__ runs when the host collects
+        # the instance (refcount or gc), like CPython.  This
+        # is also what finalizes an async generator when
+        # Pyroboros runs Pyroboros: the inner generator is a
+        # PyInstance whose class defines __del__.
+        try:
+            method = self.cls.lookup("__del__")
+        except Exception:
+            return
+        if method is None or isinstance(method, member_descriptor):
+            return
+        if isinstance(method, PyFunction):
+            interp = method.interp
+            try:
+                interp.call_value(interp.bind_maybe(method, self),
+                                  [], {}, None)
+            except _Raise as exc:
+                print("Exception ignored in: %r" % (self,),
+                      file=sys.stderr)
+                print(format_error(exc, interp), file=sys.stderr)
+            return
+        if isinstance(method, _StaticMethod):
+            method.func()
+        elif isinstance(method, _ClassMethod):
+            method.func(self.cls)
+        elif callable(method):
+            method(self)
 
     def __repr__(self):
         return "<%s object>" % self.cls.name
@@ -5860,19 +6201,36 @@ class Interpreter:
         pop = stack.pop
         last_line = -1
         while True:
+            # Branch temporaries must not retain the last
+            # operand values while this body is parked at a
+            # yield/await (or simply running on): CPython's
+            # frame stack drops them, and __del__/async-gen
+            # finalizers depend on that timing.
             op, arg, line = instrs[pc]
+            if op >= _OP_YIELD:
+                # Parking (yield/await/async-for): drop every
+                # branch temporary.  The hot branches below
+                # clear their own temporaries after use.
+                value = left = right = obj = key = func = None
+                call_args = kwargs = item = iterator = None
+                awaitable = items = result = method = None
+                subject = pending = None
+                cause = module = bases = keywords = defaults = None
+                kwdefaults = parts = pieces = outer = inner = None
+                bound = snapshot = parent = comp_env = None
+                gen_env = closure = iterable = aiter = None
+                anext_method = None
             pc += 1
             if line != last_line:
                 last_line = line
                 frame[1] = line
             if op == _OP_LOAD_FAST:
-                value = slots[arg]
-                if value is _UNBOUND:
+                if slots[arg] is _UNBOUND:
                     self.error("UnboundLocalError: cannot access local "
                                "variable %r where it is not associated "
                                "with a value" % code.slot_names[arg],
                                None)
-                push(value)
+                push(slots[arg])
             elif op == _OP_LOAD_CONST:
                 push(arg)
             elif op == _OP_BINARY:
@@ -5904,6 +6262,7 @@ class Interpreter:
                         push(left ^ right)
                 else:
                     push(self.binary(arg, left, right, None))
+                left = right = None
             elif op == _OP_COMPARE:
                 right = pop()
                 left = pop()
@@ -5923,6 +6282,7 @@ class Interpreter:
                         push(left >= right)
                 else:
                     push(self.compare(arg, left, right, None))
+                left = right = None
             elif op == _OP_CALL:
                 argc, kw_names = arg
                 total = argc + len(kw_names)
@@ -5943,12 +6303,14 @@ class Interpreter:
                 else:
                     push(self.call_value(func, call_args,
                                                  kwargs, None))
+                func = call_args = kwargs = None
             elif op == _OP_POP_JUMP_IF_FALSE:
                 value = pop()
                 if type(value) is PyInstance:
                     value = self.truthy(value)
                 if not value:
                     pc = arg
+                value = None
             elif op == _OP_JUMP:
                 pc = arg
             elif op == _OP_STORE_FAST:
@@ -6063,6 +6425,9 @@ class Interpreter:
                 iterable = pop()
                 aiter = self.get_attr(iterable, "__aiter__", None)
                 push(self.call_value(aiter, [], {}, None))
+                # Host locals of this frame must not keep the
+                # iterable alive past the loop (finalizers).
+                iterable = aiter = None
             elif op == _OP_ASYNC_FOR_ITER:
                 # The async iterator stays on the stack, like a
                 # for loop's iterator; each step calls
@@ -6073,12 +6438,14 @@ class Interpreter:
                                              None)
                 awaitable = self.call_value(anext_method, [], {},
                                             None)
+                iterator = anext_method = None
                 if yield_fn is None:
                     self.error("SyntaxError: 'async for' outside "
                                "async function", None)
                 try:
                     item = yield_fn(_AwaitRequest(awaitable))
                 except _Raise as exc:
+                    awaitable = None
                     if self.exception_matches(
                             exc.value, StopAsyncIteration):
                         pop()
@@ -6086,7 +6453,9 @@ class Interpreter:
                     else:
                         raise
                 else:
+                    awaitable = None
                     push(item)
+                    item = None
             elif op == _OP_MAKE_FUNCTION:
                 node, default_names, kwdefault_names, \
                     closure_slot = arg
@@ -6147,6 +6516,7 @@ class Interpreter:
                         push(left * right)
                 else:
                     push(self.augmented(arg, left, right, None))
+                left = right = None
             elif op == _OP_FOR_ITER:
                 item = self._next_or_done(stack[-1])
                 if item is _ITER_DONE:
@@ -6154,6 +6524,7 @@ class Interpreter:
                     pc = arg
                 else:
                     push(item)
+                item = None
             elif op == _OP_POP:
                 pop()
             elif op == _OP_POP_JUMP_IF_TRUE:
@@ -6162,6 +6533,7 @@ class Interpreter:
                     value = self.truthy(value)
                 if value:
                     pc = arg
+                value = None
             elif op == _OP_JUMP_IF_FALSE_OR_POP:
                 value = stack[-1]
                 if type(value) is PyInstance:
@@ -6170,6 +6542,7 @@ class Interpreter:
                     pc = arg
                 else:
                     pop()
+                value = None
             elif op == _OP_JUMP_IF_TRUE_OR_POP:
                 value = stack[-1]
                 if type(value) is PyInstance:
@@ -6178,6 +6551,7 @@ class Interpreter:
                     pc = arg
                 else:
                     pop()
+                value = None
             elif op == _OP_CHAIN_JUMP_IF_FALSE:
                 value = stack[-1]
                 if type(value) is PyInstance:
@@ -6189,6 +6563,7 @@ class Interpreter:
                     pc = arg
                 else:
                     pop()
+                value = result = None
             elif op == _OP_UNARY:
                 value = pop()
                 if arg == "not":
@@ -6201,6 +6576,7 @@ class Interpreter:
                     push(value)
                 else:
                     push(self.unary(arg, value, None))
+                value = None
             elif op == _OP_DUP:
                 push(stack[-1])
             elif op == _OP_ROT_TWO:
@@ -8886,6 +9262,47 @@ def make_builtins(interp):
                 return default[0]
             raise
 
+    def _aiter(*args):
+        if len(args) != 1:
+            raise TypeError("aiter expected 1 argument, got %d"
+                            % len(args))
+        value = args[0]
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__aiter__")
+            if method is None:
+                raise TypeError("'%s' object is not an async "
+                                "iterable" % value.cls.name)
+            return interp.call_value(
+                interp.bind_maybe(method, value), [], {}, None)
+        method = getattr(value, "__aiter__", None)
+        if method is None:
+            raise TypeError("'%s' object is not an async iterable"
+                            % type(value).__name__)
+        return method()
+
+    def _anext(*args):
+        if not 1 <= len(args) <= 2:
+            raise TypeError("anext expected at most 2 arguments, "
+                            "got %d" % len(args))
+        iterator = args[0]
+        if isinstance(iterator, PyInstance):
+            method = iterator.cls.lookup("__anext__")
+            if method is None:
+                raise TypeError("'%s' object is not an async "
+                                "iterator" % iterator.cls.name)
+            awaitable = interp.call_value(
+                interp.bind_maybe(method, iterator), [], {}, None)
+        else:
+            method = getattr(iterator, "__anext__", None)
+            if method is None:
+                raise TypeError("'%s' object is not an async "
+                                "iterator"
+                                % type(iterator).__name__)
+            awaitable = method()
+        if len(args) == 2:
+            return _AnextDefault(interp, awaitable, args[1])
+        return awaitable
+
     def _sorted(iterable, key=None, reverse=False):
         items = list(interp.iterate(iterable, None)) \
             if isinstance(iterable, PyInstance) else list(iterable)
@@ -9111,6 +9528,7 @@ def make_builtins(interp):
         "print": _print, "len": _len, "str": _str, "repr": _repr,
         "type": _type, "isinstance": _isinstance, "issubclass": _issubclass,
         "iter": _iter, "next": _next, "sorted": _sorted,
+        "aiter": _aiter, "anext": _anext,
         "getattr": _getattr, "hasattr": _hasattr, "callable": _callable,
         "super": _super, "object": OBJECT_CLASS,
         "staticmethod": lambda f: _StaticMethod(f),

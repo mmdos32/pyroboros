@@ -3403,6 +3403,233 @@ async def main():
         print('coro raw', e.args)
 asyncio.run(main())
 """,
+    # async generator finalizer: dropping an iterated async
+    # generator (or breaking out of async for) schedules its
+    # aclose() on the loop, and one still held when
+    # asyncio.run ends is closed by shutdown_asyncgens()
+    """
+import asyncio, gc
+log = []
+async def agen(tag):
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append(tag + "-start")
+        await asyncio.sleep(0)
+        log.append(tag + "-done")
+async def main():
+    a = agen("a")
+    print(await anext(a))
+    del a
+    gc.collect()
+    await asyncio.sleep(0.05)
+    print(log)
+    async for x in agen("b"):
+        print(x)
+        break
+    await asyncio.sleep(0.05)
+    print(log)
+    c = agen("c")
+    print(await anext(c))
+    return c
+c = asyncio.run(main())
+print("held", log)
+""",
+    # sys.set_asyncgen_hooks: firstiter fires on the first
+    # __anext__/aclose call, finalizer replaces the default
+    # aclose, a never-iterated or finished generator is not
+    # finalized, and setting only firstiter keeps the default
+    # finalizer
+    """
+import asyncio, gc, sys
+log = []
+seen = []
+async def agen(tag):
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append(tag)
+async def main():
+    sys.set_asyncgen_hooks(
+        firstiter=lambda g: seen.append("first"),
+        finalizer=lambda g: seen.append("final"))
+    a = agen("a")
+    print(await anext(a), seen)
+    del a
+    gc.collect()
+    await asyncio.sleep(0.05)
+    print(seen, log)
+    b = agen("b")
+    del b
+    gc.collect()
+    await asyncio.sleep(0.05)
+    print("never iterated", seen, log)
+    c = agen("c")
+    await c.aclose()
+    del c
+    gc.collect()
+    await asyncio.sleep(0.05)
+    print("aclose first", seen, log)
+    sys.set_asyncgen_hooks(firstiter=lambda g: seen.append("f2"),
+                           finalizer=None)
+    d = agen("d")
+    print(await anext(d))
+    del d
+    gc.collect()
+    await asyncio.sleep(0.05)
+    print("only firstiter", seen, log)
+    sys.set_asyncgen_hooks(firstiter=None, finalizer=None)
+asyncio.run(main())
+""",
+    # aiter()/anext() builtins, with default and error messages
+    """
+import asyncio
+async def agen():
+    yield 1
+    yield 2
+class AI:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        raise StopAsyncIteration
+async def main():
+    it = aiter(agen())
+    print(await anext(it), await anext(it), await anext(it, 99))
+    print(await anext(AI(), "done"))
+    try:
+        await anext(AI())
+    except StopAsyncIteration:
+        print("stop")
+    for bad in (3, iter([1])):
+        try:
+            aiter(bad)
+        except TypeError as e:
+            print(e)
+        try:
+            anext(bad)
+        except TypeError as e:
+            print(e)
+asyncio.run(main())
+""",
+    # an async generator step while another is running, and
+    # reusing a finished step/coroutine, raise RuntimeError
+    # like CPython
+    """
+import asyncio
+async def agen():
+    await asyncio.sleep(0.05)
+    yield 1
+    yield 2
+async def coro():
+    return 3
+async def main():
+    b = agen()
+    task = asyncio.create_task(b.__anext__())
+    await asyncio.sleep(0.01)
+    for make in (lambda: b.__anext__(), lambda: b.aclose(),
+                 lambda: b.asend(None),
+                 lambda: b.athrow(ValueError)):
+        try:
+            await make()
+        except RuntimeError as e:
+            print(e)
+    print(await task)
+    step = b.aclose()
+    print(await step)
+    try:
+        await step
+    except RuntimeError as e:
+        print(e)
+    co = coro()
+    print(await co)
+    try:
+        await co
+    except RuntimeError as e:
+        print(e)
+    co = coro()
+    co.close()
+    try:
+        await co
+    except RuntimeError as e:
+        print(e)
+    co = coro()
+    try:
+        co.send(1)
+    except TypeError as e:
+        print(e)
+    co.close()
+asyncio.run(main())
+""",
+    # __del__ runs on refcount drop (and gc for cycles), is
+    # inherited, and a temporary is freed after its statement
+    """
+import gc
+log = []
+class C:
+    def __init__(self, n):
+        self.n = n
+    def __del__(self):
+        log.append(self.n)
+c = C("a")
+print(c.n)
+del c
+print(log)
+class D(C):
+    pass
+d = D("b")
+del d
+print(log)
+x = C("cycle")
+x.self = x
+del x
+print(log)
+gc.collect()
+print(log)
+def make():
+    C("temp")
+    print(log)
+make()
+print(log)
+""",
+    # finalizer with no running loop drives aclose()
+    # synchronously; closing an unstarted step and asend()
+    # with a value on an unstarted generator leave it usable
+    """
+import asyncio, gc
+log = []
+async def agen():
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append("fin")
+b = agen()
+step = b.__anext__()
+try:
+    step.send(None)
+except StopIteration as e:
+    print(e.value)
+del b, step
+gc.collect()
+print(log)
+async def main():
+    a = agen()
+    step = a.__anext__()
+    step.close()
+    print(await anext(a))
+    await a.aclose()
+    c = agen()
+    try:
+        await c.asend(5)
+    except TypeError as e:
+        print(e)
+    print(await anext(c))
+    await c.aclose()
+asyncio.run(main())
+print(log)
+""",
 ]
 
 

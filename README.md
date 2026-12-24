@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.20.0
+## What works in v0.21.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -100,7 +100,18 @@ python3 pyroboros.py examples/demo.py
   (`asyncio.run`, `create_task`, `gather`, cancellation, locks,
   queues), `async for`, `async with`, async generators
   (including `asend()`/`athrow()`/`aclose()`),
-  async comprehensions, custom `__await__`
+  async comprehensions, custom `__await__`, and the
+  `aiter()`/`anext()` builtins (with default). Async
+  generators are finalized like CPython: dropping an iterated
+  one (or breaking out of `async for`) schedules its
+  `aclose()` on the loop, one still held when `asyncio.run`
+  ends is closed by `shutdown_asyncgens()`, and
+  `sys.set_asyncgen_hooks()` firstiter/finalizer hooks are
+  honoured (a never-iterated or finished generator is not
+  finalized). Driving an async generator while another step
+  is running, or reusing a finished step/coroutine, raises
+  `RuntimeError` like CPython, and `__del__` runs on
+  refcount drop (gc for cycles)
 - Comprehensions (list/set/dict/generator), slicing, unpacking,
   starred assignment, chained comparisons, ternary expressions,
   walrus operator (`:=`)
@@ -232,7 +243,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-219 differential tests: every snippet must print exactly what CPython
+225 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
