@@ -3913,6 +3913,188 @@ except ValueError:
     except Done as e:
         print(type(e.__context__).__name__)
 """,
+    # exception groups and except* (PEP 654): each handler
+    # splits the remaining group, nesting preserved, the
+    # unhandled remainder is re-raised
+    """
+inner = ExceptionGroup("inner", [ValueError(1), TypeError(2)])
+try:
+    try:
+        raise ExceptionGroup("outer", [inner, ValueError(3),
+                                       KeyError(4)])
+    except* ValueError as e:
+        print("V", e.message, e.exceptions)
+    except* TypeError as e:
+        print("T", e.message, e.exceptions)
+except BaseExceptionGroup as e:
+    print("remainder", e.message, e.exceptions)
+""",
+    # a non-group exception is wrapped, subclass and tuple
+    # handlers match, else/finally and handler-name deletion
+    # behave like a plain except
+    """
+class MyErr(ValueError):
+    pass
+try:
+    raise MyErr(1)
+except* (TypeError, ValueError) as e:
+    print(type(e).__name__, repr(e.message), e.exceptions)
+else:
+    print("else")
+finally:
+    print("finally")
+try:
+    print(e)
+except NameError:
+    print("name deleted")
+try:
+    try:
+        raise ValueError(2)
+    except* TypeError:
+        print("no")
+except ValueError as e:
+    print("plain reraised", e)
+""",
+    # exceptions raised in handlers are collected with the
+    # remainder into a group with an empty message; a single
+    # one propagates plain; a bare raise merges its subgroup
+    # back into the remainder
+    """
+try:
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2),
+                                   KeyError(3)])
+    except* ValueError:
+        raise RuntimeError("r1")
+    except* TypeError:
+        raise OSError("o1")
+except BaseExceptionGroup as e:
+    print(repr(e.message), e.exceptions)
+try:
+    try:
+        raise ExceptionGroup("g", [ValueError(1)])
+    except* ValueError:
+        raise RuntimeError("only")
+except RuntimeError as e:
+    print("single plain", e, type(e.__context__).__name__)
+try:
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        raise
+    except* TypeError:
+        print("T handled")
+except BaseExceptionGroup as e:
+    print("bare merged", e.message, e.exceptions)
+""",
+    # group attributes and methods, BaseExceptionGroup with a
+    # KeyboardInterrupt, validation errors, isinstance checks
+    """
+g = ExceptionGroup("msg", [ValueError(1),
+                           ExceptionGroup("sub", [TypeError(2)])])
+print(g.message, g.exceptions, g.args)
+print(str(g), repr(g))
+print(g.subgroup(ValueError), g.split(ValueError))
+print(g.derive([KeyError(3)]),
+      g.subgroup(lambda e: isinstance(e, TypeError)))
+beg = BaseExceptionGroup("b", [KeyboardInterrupt(), ValueError(1)])
+print(type(beg).__name__, beg.split(Exception))
+print(type(BaseExceptionGroup("x", [ValueError(1)])).__name__)
+print(isinstance(g, Exception), isinstance(g, BaseExceptionGroup),
+      issubclass(ExceptionGroup, BaseExceptionGroup),
+      issubclass(BaseExceptionGroup, Exception))
+for make in (lambda: ExceptionGroup("x", []),
+             lambda: ExceptionGroup("x", [KeyboardInterrupt()]),
+             lambda: ExceptionGroup(1, [ValueError()]),
+             lambda: ExceptionGroup("x", [1])):
+    try:
+        make()
+    except Exception as e:
+        print(type(e).__name__, e)
+""",
+    # interpreted exceptions inside groups, a group subclass,
+    # plain except catching the whole group, and the TypeErrors
+    # for catching a group type (or a non-exception) with except*
+    """
+class MyErr(ValueError):
+    pass
+class MyGroup(ExceptionGroup):
+    pass
+g = MyGroup("m", [MyErr(1), TypeError(2)])
+print(type(g).__name__, repr(g))
+try:
+    raise g
+except* ValueError as e:
+    print("V", e.exceptions)
+except* TypeError as e:
+    print("T", e.exceptions)
+try:
+    raise ExceptionGroup("g", [ValueError(1)])
+except ExceptionGroup as e:
+    print("whole group", e.exceptions)
+for cond in (ExceptionGroup, 42):
+    try:
+        try:
+            raise ExceptionGroup("g", [ValueError(1)])
+        except* cond:
+            print("no")
+    except TypeError as e:
+        print("te", e, type(e.__context__).__name__)
+""",
+    # except* inside a function, a generator (yield in the
+    # handler) and an async function (await in the handler);
+    # sys.exception() is the matched subgroup
+    """
+import sys
+def f(n):
+    try:
+        raise ExceptionGroup("g", [ValueError(n), TypeError(n + 1)])
+    except* ValueError as e:
+        print("V", e.exceptions, sys.exception() is e)
+    except* TypeError as e:
+        print("T", e.exceptions)
+    return "ret"
+print(f(1))
+def gen():
+    try:
+        raise ExceptionGroup("g", [ValueError(1)])
+    except* ValueError:
+        yield "from handler"
+print(list(gen()))
+import asyncio
+async def main():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        await asyncio.sleep(0)
+        print("awaited")
+    except* TypeError:
+        print("T")
+asyncio.run(main())
+""",
+    # chaining: the matched subgroup and the remainder keep
+    # the original cause; a handler-raised exception chains
+    # from its matched subgroup; handler types are evaluated
+    # in order, interleaved with the handlers
+    """
+try:
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)]) \
+            from RuntimeError("cause")
+    except* ValueError as e:
+        print("matched cause", e.__cause__)
+except BaseExceptionGroup as e:
+    print("remainder cause", e.__cause__, e.exceptions)
+def make(n, exc_type):
+    print("eval", n)
+    return exc_type
+try:
+    raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+except* make(1, ValueError):
+    print("V handler")
+except* make(2, TypeError):
+    print("T handler")
+""",
 ]
 
 
@@ -4056,6 +4238,30 @@ class ErrorTests(unittest.TestCase):
         self.assertLess(module_at, main_at)
         self.assertLess(main_at, boom_at)
         self.assertTrue(text.endswith("ValueError: kaboom"))
+
+    def test_traceback_shows_exception_group(self):
+        source = ("raise ExceptionGroup('g', [ValueError('a'), "
+                  "ExceptionGroup('sub', [TypeError('b')])])\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn("ExceptionGroup: g (2 sub-exceptions)", text)
+        self.assertIn("ValueError: a", text)
+        self.assertIn("ExceptionGroup: sub (1 sub-exception)", text)
+        self.assertIn("TypeError: b", text)
+
+    def test_except_star_syntax_errors(self):
+        for source in (
+                "try:\n    pass\nexcept*:\n    pass\n",
+                "try:\n    pass\nexcept ValueError:\n    pass\n"
+                "except* TypeError:\n    pass\n",
+                "def f():\n    try:\n        pass\n"
+                "    except* ValueError:\n        return 1\n",
+                "while True:\n    try:\n        pass\n"
+                "    except* ValueError:\n        break\n"):
+            with self.assertRaises(pyroboros.PyroborosError):
+                pyroboros.run_source(source)
 
     def test_no_cheating(self):
         # The interpreter itself must not lean on CPython's parser/evaluator.

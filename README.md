@@ -38,8 +38,8 @@ Everything is hand-written in a single file, `pyroboros.py`:
    attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (star imports, ...) falls back to
-   the tree-walking evaluator unchanged.
+   outside the subset (star imports, `except*`, ...) falls back
+   to the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
 Python — a test enforces this. The host only provides primitive values
@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.22.0
+## What works in v0.23.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -138,6 +138,29 @@ python3 pyroboros.py examples/demo.py
   annotations are stored in `__annotations__`
 - `try`/`except`/`else`/`finally`, custom exceptions, `with`,
   `assert`, `del`
+- Exception groups and `except*` (PEP 654) like CPython:
+  `ExceptionGroup`/`BaseExceptionGroup` (implemented in
+  Pyroboros itself, since a host group cannot hold interpreted
+  sub-exceptions; a host group from library code such as
+  `asyncio.TaskGroup` splits too) with `message`/`exceptions`
+  (read-only), `subgroup()`/`split()`/`derive()` (type, tuple
+  or callable conditions), CPython's construction validation,
+  and group tracebacks with the sub-exception tree. Each
+  `except*` handler splits the remaining group -- nesting and
+  messages preserved, a non-group exception wrapped first and
+  re-raised plain when nothing matches -- handler types are
+  evaluated in order interleaved with the handlers,
+  `sys.exception()` is the matched subgroup, exceptions raised
+  in handlers are collected with the unhandled remainder (a
+  single one propagates plain, several form a group with an
+  empty message, a bare `raise` merges its subgroup back into
+  the remainder), matched/remainder parts keep the original
+  `__cause__`/`__context__`, and the syntax rules match too
+  (no bare `except*`, no mixing `except` and `except*`, no
+  `break`/`continue`/`return` in an `except*` block, catching
+  a group type with `except*` is a `TypeError`). Interpreted
+  exception instances now also `repr` like CPython
+  (`MyErr(1)`, not `<MyErr object>`)
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
 - A bytecode compiler + stack VM for plain functions in the
@@ -245,16 +268,17 @@ python3 pyroboros.py examples/demo.py
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
-  covers a subset of functions; module-level code still runs
-  on the tree-walker, and each generator/async item still
-  crosses a thread handoff.
+  covers a subset of functions; module-level code and
+  functions using `except*` or star imports still run on the
+  tree-walker, and each generator/async item still crosses a
+  thread handoff.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
 
 ## Tests
 
-231 differential tests: every snippet must print exactly what CPython
+238 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

@@ -24,7 +24,14 @@ import types
 import warnings
 import weakref
 
-VERSION = "0.22.0"
+VERSION = "0.23.0"
+
+# The host group types, named through the host builtins module
+# so they still mean the host types when Pyroboros runs
+# Pyroboros (where the plain names resolve to the interpreted
+# group classes below).
+_HOST_EXCEPTION_GROUP = _host_builtins.ExceptionGroup
+_HOST_BASE_EXCEPTION_GROUP = _host_builtins.BaseExceptionGroup
 
 
 class PyroborosError(Exception):
@@ -61,6 +68,11 @@ class _Raise(Exception):
         # generator throw(), so `yield from` can pass them to
         # the sub-iterator unchanged, like CPython.
         self.throw_args = None
+        # True when a bare `raise` re-raised the handled
+        # exception: inside an except* handler that merges the
+        # matched subgroup back into the remainder instead of
+        # counting as a new exception, like CPython.
+        self.bare = False
 
 
 # --------------------------------------------------------------------------
@@ -809,15 +821,26 @@ class Parser:
         finalbody = []
         while self.at_name("except"):
             htok = self.advance()
+            star = bool(self.accept_op("*"))
             exc_type = None
             exc_name = None
             if not self.at_op(":"):
                 exc_type = self.parse_expression()
                 if self.accept_name("as"):
                     exc_name = self.expect_name().value
+            elif star:
+                self.error("expected one or more exception types")
             self.expect_op(":")
+            handler_body = self.parse_suite()
+            if star:
+                self._check_except_star_body(handler_body)
             handlers.append(Node("handler", htok.line, type=exc_type,
-                                 name=exc_name, body=self.parse_suite()))
+                                 name=exc_name, body=handler_body,
+                                 star=star))
+        if handlers and any(h.star for h in handlers) and \
+                not all(h.star for h in handlers):
+            self.error("cannot have both 'except' and 'except*' "
+                       "on the same 'try'")
         if self.accept_name("else"):
             self.expect_op(":")
             orelse = self.parse_suite()
@@ -828,6 +851,53 @@ class Parser:
             self.error("try needs except or finally")
         return Node("try", tok.line, body=body, handlers=handlers,
                     orelse=orelse, finalbody=finalbody)
+
+    def _check_except_star_body(self, body):
+        """'break', 'continue' and 'return' cannot appear in an
+        except* block, like CPython -- not even inside a nested
+        try/with/if, though a loop of their own (for break and
+        continue) or a nested def/class makes them legal again.
+        A loop's else clause still belongs to the outer loop."""
+        def walk(value, in_loop):
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    walk(item, in_loop)
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    walk(item, in_loop)
+                return
+            if not isinstance(value, Node):
+                return
+            kind = value.kind
+            if kind == "return" or \
+                    (kind in ("break", "continue") and not in_loop):
+                raise PyroborosError(
+                    "SyntaxError: 'break', 'continue' and 'return' "
+                    "cannot appear in an except* block",
+                    value.line, self.filename)
+            if kind in ("def", "class", "lambda"):
+                # Their bodies are a new scope; decorators,
+                # defaults and bases still run in this one (a
+                # return cannot syntactically appear there, but
+                # walk them anyway for completeness).
+                walk(getattr(value, "decorators", []), in_loop)
+                params = getattr(value, "params", None)
+                if params:
+                    walk(list(params["defaults"].values()), in_loop)
+                    walk(list(params["kwdefaults"].values()),
+                         in_loop)
+                walk(getattr(value, "bases", []), in_loop)
+                return
+            if kind in ("for", "while", "asyncfor"):
+                walk(value.iter if kind != "while" else value.test,
+                     in_loop)
+                walk(value.body, True)
+                walk(value.orelse, in_loop)
+                return
+            walk(list(value.fields.values()), in_loop)
+
+        walk(body, False)
 
     def parse_with(self, is_async=False):
         tok = self.advance()
@@ -2747,6 +2817,11 @@ class _BytecodeCompiler:
         self.emit(_OP_POP, None, line)
 
     def stmt_try(self, node):
+        if any(getattr(handler, "star", False)
+               for handler in node.handlers):
+            # except* splits the group across several handlers;
+            # the tree-walker runs it for now (like star imports).
+            raise _VMUnsupported()
         line = node.line
         has_finally = bool(node.finalbody)
         pending_slot = self.alloc_slot(".pending") \
@@ -4869,6 +4944,7 @@ class PyClass:
                     "class must be a (non-strict) subclass of the "
                     "metaclasses of all its bases")
             if isinstance(base, type) and \
+                    not isinstance(base, PyClass) and \
                     not base.__flags__ & (1 << 10):
                 # Py_TPFLAGS_BASETYPE unset: bool, range, ...
                 raise TypeError(
@@ -5213,6 +5289,55 @@ class _DataclassParams:
 
 OBJECT_CLASS = PyClass("object", [], {})
 OBJECT_CLASS.has_dict = False
+
+# ExceptionGroup / BaseExceptionGroup (PEP 654) as interpreted
+# classes: a host group cannot hold an interpreted exception
+# instance, so groups are PyInstances of these classes, with
+# message/exceptions in the instance dict.  isinstance/except
+# checks recognise the host group types in both directions,
+# and a host group arriving from library code (asyncio
+# TaskGroup) is split by except* too.
+BASE_EXCEPTION_GROUP_CLASS = PyClass(
+    "BaseExceptionGroup", [BaseException],
+    {"__qualname__": "BaseExceptionGroup",
+     "__module__": "builtins"})
+# CPython: BaseExceptionGroup.__bases__ is (BaseException,)
+# and ExceptionGroup.__bases__ is (BaseExceptionGroup,
+# Exception); the MROs are patched to match, with the host
+# group types recognised by the isinstance/except checks
+# instead of sitting in the MRO twice under the same name.
+BASE_EXCEPTION_GROUP_CLASS.bases = [BaseException]
+BASE_EXCEPTION_GROUP_CLASS._full_mro = [
+    BASE_EXCEPTION_GROUP_CLASS, BaseException, OBJECT_CLASS]
+EXCEPTION_GROUP_CLASS = PyClass(
+    "ExceptionGroup", [BASE_EXCEPTION_GROUP_CLASS],
+    {"__qualname__": "ExceptionGroup", "__module__": "builtins"})
+EXCEPTION_GROUP_CLASS.bases = [BASE_EXCEPTION_GROUP_CLASS,
+                               Exception]
+EXCEPTION_GROUP_CLASS._full_mro = [
+    EXCEPTION_GROUP_CLASS, BASE_EXCEPTION_GROUP_CLASS,
+    Exception, BaseException, OBJECT_CLASS]
+
+
+def _is_group_value(value):
+    """True for a host exception group or an interpreted
+    instance of (a subclass of) BaseExceptionGroup."""
+    if isinstance(value, _HOST_BASE_EXCEPTION_GROUP):
+        return True
+    return isinstance(value, PyInstance) and \
+        value.cls.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS)
+
+
+def _group_message(value):
+    if isinstance(value, PyInstance):
+        return value.dict.get("message", "")
+    return value.message
+
+
+def _group_exceptions(value):
+    if isinstance(value, PyInstance):
+        return tuple(value.dict.get("exceptions", ()))
+    return tuple(value.exceptions)
 
 _BINOP_DUNDERS = {
     "+": "__add__", "-": "__sub__", "*": "__mul__", "@": "__matmul__",
@@ -5771,7 +5896,9 @@ class Interpreter:
                                "re-raise", node)
                 value = self.exception_stack[-1]
                 self._note_context(value, force=True)
-                raise _Raise(value)
+                wrapper = _Raise(value)
+                wrapper.bare = True
+                raise wrapper
             value = self._instantiate_exception(
                 self.evaluate(node.value, env), node)
             cause = getattr(node, "cause", None)
@@ -5941,6 +6068,16 @@ class Interpreter:
             return isinstance(value, (PyClass, type))
         if cls is OBJECT_CLASS:
             return True
+        if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
+                cls in (EXCEPTION_GROUP_CLASS,
+                        BASE_EXCEPTION_GROUP_CLASS):
+            return cls is BASE_EXCEPTION_GROUP_CLASS or \
+                isinstance(value, _HOST_EXCEPTION_GROUP)
+        if _is_group_value(value) and \
+                cls in (_HOST_EXCEPTION_GROUP,
+                        _HOST_BASE_EXCEPTION_GROUP):
+            return cls is _HOST_BASE_EXCEPTION_GROUP or \
+                value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         cls = _resolve_type(cls)
         if isinstance(value, PyClass) and isinstance(cls, PyClass):
             metaclass = value.metaclass
@@ -6029,7 +6166,7 @@ class Interpreter:
                     except Exception:
                         pass
                 try:
-                    self.handle_exception(node, env, exc.value)
+                    self._handle_exception(node, env, exc.value)
                 except _Raise as reraised:
                     # An unmatched handler re-raises the same exception;
                     # keep the traceback captured where it was raised.
@@ -6051,7 +6188,7 @@ class Interpreter:
             except Exception as exc:  # host exception from primitives
                 self._note_raised(exc)
                 try:
-                    self.handle_exception(node, env, exc)
+                    self._handle_exception(node, env, exc)
                 except _Raise as reraised:
                     propagating = reraised.value
                     raise
@@ -6095,6 +6232,12 @@ class Interpreter:
                         self._note_raised(new_exc)
                         raise
         return None
+
+    def _handle_exception(self, node, env, value):
+        if node.handlers and getattr(node.handlers[0], "star",
+                                     False):
+            return self.handle_exception_star(node, env, value)
+        return self.handle_exception(node, env, value)
 
     def handle_exception(self, node, env, value):
         for handler in node.handlers:
@@ -6147,6 +6290,18 @@ class Interpreter:
             return any(self.exception_matches(value, t) for t in exc_type)
         if isinstance(value, PyInstance) and isinstance(exc_type, PyClass):
             return value.cls.is_subclass_of(exc_type)
+        if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
+                exc_type in (EXCEPTION_GROUP_CLASS,
+                             BASE_EXCEPTION_GROUP_CLASS):
+            # A host group caught by the interpreted group class.
+            return exc_type is BASE_EXCEPTION_GROUP_CLASS or \
+                isinstance(value, _HOST_EXCEPTION_GROUP)
+        if _is_group_value(value) and \
+                exc_type in (_HOST_EXCEPTION_GROUP,
+                             _HOST_BASE_EXCEPTION_GROUP):
+            # An interpreted group caught by the host group type.
+            return exc_type is _HOST_BASE_EXCEPTION_GROUP or \
+                value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None and isinstance(exc_type, PyClass):
             return pyro_class.is_subclass_of(exc_type)
@@ -6159,6 +6314,375 @@ class Interpreter:
         if isinstance(exc_type, type):
             return isinstance(value, exc_type)
         return False
+
+    # -- exception groups (PEP 654) -----------------------------------------
+    def _is_exception_class(self, value):
+        if isinstance(value, PyClass):
+            return any(isinstance(klass, type) and
+                       issubclass(klass, BaseException)
+                       for klass in value._full_mro)
+        return isinstance(value, type) and \
+            issubclass(value, BaseException)
+
+    def _is_group_class(self, value):
+        if isinstance(value, PyClass):
+            return value.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS)
+        return isinstance(value, type) and \
+            issubclass(value, _HOST_BASE_EXCEPTION_GROUP)
+
+    def _exception_is_exception(self, value):
+        """True when the exception derives from Exception (not
+        only BaseException), which decides ExceptionGroup vs
+        BaseExceptionGroup, like CPython."""
+        if isinstance(value, PyInstance):
+            return any(isinstance(klass, type) and
+                       issubclass(klass, Exception)
+                       for klass in value.cls._full_mro)
+        return isinstance(value, Exception)
+
+    def _group_error(self, error):
+        self._note_context(error)
+        raise _Raise(error)
+
+    def _validate_group_exceptions(self, value):
+        if isinstance(value, (list, tuple, str, bytes, range)):
+            items = list(value)
+        elif isinstance(value, PyInstance) and \
+                value.cls.lookup("__len__") is not None and \
+                value.cls.lookup("__getitem__") is not None:
+            items = list(self.iterate(value, None))
+        else:
+            self._group_error(TypeError(
+                "second argument (exceptions) must be a sequence"))
+        if not items:
+            self._group_error(ValueError(
+                "second argument (exceptions) must be a "
+                "non-empty sequence"))
+        for index, item in enumerate(items):
+            if not _is_exception_value(item):
+                self._group_error(ValueError(
+                    "Item %d of second argument (exceptions) is "
+                    "not an exception" % index))
+        return tuple(items)
+
+    def _make_group(self, message, exceptions, cls=None):
+        """A group instance; with no class (or plain
+        BaseExceptionGroup) the class follows the contents --
+        ExceptionGroup when every sub-exception derives from
+        Exception, like CPython.  A subclass keeps its class."""
+        exceptions = tuple(exceptions)
+        all_exception = all(self._exception_is_exception(item)
+                            for item in exceptions)
+        if cls is None or cls is BASE_EXCEPTION_GROUP_CLASS:
+            cls = EXCEPTION_GROUP_CLASS if all_exception \
+                else BASE_EXCEPTION_GROUP_CLASS
+        elif cls is EXCEPTION_GROUP_CLASS and not all_exception:
+            self._group_error(TypeError(
+                "Cannot nest BaseExceptions in an ExceptionGroup"))
+        elif cls is not EXCEPTION_GROUP_CLASS and \
+                cls.is_subclass_of(EXCEPTION_GROUP_CLASS) and \
+                not all_exception:
+            self._group_error(TypeError(
+                "Cannot nest BaseExceptions in %r" % cls.name))
+        instance = PyInstance(cls)
+        instance.dict["message"] = message
+        instance.dict["exceptions"] = exceptions
+        instance.dict["args"] = (message, list(exceptions))
+        instance.dict["__cause__"] = None
+        instance.dict["__context__"] = None
+        instance.dict["__suppress_context__"] = False
+        return instance
+
+    def _make_group_from_call(self, cls, args, kwargs):
+        if kwargs and len(args) == 2:
+            self._group_error(TypeError(
+                "%s() takes no keyword arguments" % cls.name))
+        if len(args) != 2:
+            self._group_error(TypeError(
+                "BaseExceptionGroup.__new__() takes exactly 2 "
+                "arguments (%d given)" % len(args)))
+        message, exceptions = args
+        if not isinstance(message, str):
+            type_name = "None" if message is None else \
+                message.cls.name if isinstance(message, PyInstance) \
+                else type(message).__name__
+            self._group_error(TypeError(
+                "BaseExceptionGroup.__new__() argument 1 must "
+                "be str, not %s" % type_name))
+        return self._make_group(
+            message, self._validate_group_exceptions(exceptions),
+            cls)
+
+    def _copy_group_chain(self, source, target):
+        # A split-off part keeps the original's chaining, like
+        # CPython: __cause__/__context__/__suppress_context__
+        # carry over, and travelling further must not re-note
+        # a different context over them.
+        _set_chain(target, "__cause__",
+                   _get_chain(source, "__cause__"))
+        _set_chain(target, "__context__",
+                   _get_chain(source, "__context__"))
+        _set_suppress_context(
+            target, _get_suppress_context(source))
+        _mark_context_noted(target)
+
+    def _derive_group(self, original, exceptions):
+        derived = self._make_group(_group_message(original),
+                                   exceptions)
+        self._copy_group_chain(original, derived)
+        return derived
+
+    def _validate_split_condition(self, condition):
+        """subgroup()/split() condition: an exception type, a
+        tuple of them, or a callable; anything else is the
+        TypeError CPython raises."""
+        def is_type(value):
+            return self._is_exception_class(value)
+
+        if isinstance(condition, tuple):
+            if all(is_type(item) for item in condition):
+                return ("type", condition)
+        elif is_type(condition):
+            return ("type", condition)
+        elif not isinstance(condition, (PyClass, type)) and \
+                (isinstance(condition, PyFunction) or
+                 (isinstance(condition, PyInstance) and
+                  condition.cls.lookup("__call__") is not None) or
+                 callable(condition)):
+            return ("callable", condition)
+        self._group_error(TypeError(
+            "expected a function, exception type or tuple of "
+            "exception types"))
+
+    def _split_group(self, group, kind, condition):
+        """(matched, rest) for a group, preserving nesting and
+        messages; either side may be None.  A callable is
+        consulted on each group first (a true result takes the
+        whole group), then on the leaves; a group-class type
+        condition likewise takes the whole group, while other
+        types match leaf by leaf, like CPython."""
+        def matches_leaf(value):
+            if kind == "callable":
+                return self.truthy(self.call_value(
+                    condition, [value], {}, None))
+            return self.exception_matches(value, condition)
+
+        def split_node(node):
+            if kind == "callable":
+                if matches_leaf(node):
+                    return node, None
+            else:
+                types = condition if isinstance(condition, tuple) \
+                    else (condition,)
+                if any(self._is_group_class(item) and
+                       self.exception_matches(node, item)
+                       for item in types):
+                    return node, None
+            matched_children = []
+            rest_children = []
+            for child in _group_exceptions(node):
+                if _is_group_value(child):
+                    matched, rest = split_node(child)
+                    if matched is not None:
+                        matched_children.append(matched)
+                    if rest is not None:
+                        rest_children.append(rest)
+                elif matches_leaf(child):
+                    matched_children.append(child)
+                else:
+                    rest_children.append(child)
+            matched = self._derive_group(node, matched_children) \
+                if matched_children else None
+            rest = self._derive_group(node, rest_children) \
+                if rest_children else None
+            return matched, rest
+
+        return split_node(group)
+
+    def _group_leaves(self, group, out):
+        for child in _group_exceptions(group):
+            if _is_group_value(child):
+                self._group_leaves(child, out)
+            else:
+                out.append(child)
+
+    def _prune_group(self, group, handled_counts):
+        """The group with the handled leaves removed (structure
+        and messages preserved), or None when nothing is left.
+        This is the remainder an except* re-raises: a bare
+        raise in a handler leaves its leaves unhandled, so
+        they merge back here exactly as CPython does."""
+        def prune_node(node):
+            kept = []
+            for child in _group_exceptions(node):
+                if _is_group_value(child):
+                    pruned = prune_node(child)
+                    if pruned is not None:
+                        kept.append(pruned)
+                elif handled_counts.get(id(child), 0):
+                    handled_counts[id(child)] -= 1
+                else:
+                    kept.append(child)
+            if not kept:
+                return None
+            return self._derive_group(node, kept)
+
+        return prune_node(group)
+
+    def _group_method(self, value, name):
+        """Bound subgroup/split/derive for a group instance."""
+        def check_args(args, kwargs):
+            if kwargs or len(args) != 1:
+                self._group_error(TypeError(
+                    "%s() takes exactly one argument (%d given)"
+                    % (name, len(args))))
+
+        def subgroup(*args, **kwargs):
+            check_args(args, kwargs)
+            kind, condition = self._validate_split_condition(
+                args[0])
+            matched, _rest = self._split_group(value, kind,
+                                               condition)
+            return matched
+
+        def split(*args, **kwargs):
+            check_args(args, kwargs)
+            kind, condition = self._validate_split_condition(
+                args[0])
+            return self._split_group(value, kind, condition)
+
+        def derive(*args, **kwargs):
+            check_args(args, kwargs)
+            return self._make_group(
+                _group_message(value),
+                self._validate_group_exceptions(args[0]))
+
+        return {"subgroup": subgroup, "split": split,
+                "derive": derive}[name]
+
+    def _validate_except_star_type(self, exc_type, original):
+        types = []
+
+        def collect(value):
+            if isinstance(value, tuple):
+                for item in value:
+                    collect(item)
+            else:
+                types.append(value)
+
+        collect(exc_type)
+        for item in types:
+            if not self._is_exception_class(item):
+                error = TypeError(
+                    "catching classes that do not inherit from "
+                    "BaseException is not allowed")
+                _set_chain(error, "__context__", original)
+                _mark_context_noted(error)
+                raise _Raise(error)
+        for item in types:
+            if self._is_group_class(item):
+                error = TypeError(
+                    "catching ExceptionGroup with except* is "
+                    "not allowed. Use except instead.")
+                _set_chain(error, "__context__", original)
+                _mark_context_noted(error)
+                raise _Raise(error)
+
+    def handle_exception_star(self, node, env, value):
+        """except*: each handler splits the remaining group and
+        runs with its matched subgroup; exceptions raised in
+        handlers are collected, and at the end the collected
+        exceptions plus the unhandled remainder are raised --
+        a single one plain, several as a group with an empty
+        message, like CPython.  A non-group exception is
+        wrapped in a group with an empty message first (and
+        re-raised plain when no handler matches it)."""
+        original = value
+        was_group = _is_group_value(value)
+        working = value if was_group else self._make_group(
+            "", [value])
+        _mark_context_noted(original, False)
+        remaining = working
+        handled_counts = {}
+        new_exceptions = []
+        last_matched = None
+        for handler in node.handlers:
+            # The handler type is evaluated (and validated) for
+            # every handler, even once nothing remains; while
+            # it runs, the handled exception is the previous
+            # matched subgroup, or the original, like CPython.
+            self.exception_stack.append(
+                last_matched if last_matched is not None
+                else original)
+            try:
+                exc_type = self.evaluate(handler.type, env)
+            except BaseException as new_exc:
+                self._note_raised(new_exc)
+                raise
+            finally:
+                self.exception_stack.pop()
+            self._validate_except_star_type(exc_type, original)
+            if remaining is None:
+                continue
+            matched, remaining = self._split_group(
+                remaining, "type", exc_type)
+            if matched is None:
+                continue
+            last_matched = matched
+            _mark_context_noted(matched, False)
+            if handler.name:
+                self.assign(Node("name", handler.line,
+                                 id=handler.name), matched, env)
+            self.exception_stack.append(matched)
+            bare_reraise = False
+            try:
+                self.exec_body(handler.body, env)
+            except _Raise as exc:
+                if exc.bare and exc.value is matched:
+                    bare_reraise = True
+                else:
+                    self._note_raised(exc)
+                    new_exceptions.append(exc.value)
+            except (_Return, _Break, _Continue, PyroborosError):
+                raise
+            except BaseException as new_exc:
+                # A host exception (KeyboardInterrupt,
+                # CancelledError, ...) raised in the handler is
+                # collected like any other; the remaining
+                # handlers still run, like CPython.
+                self._note_raised(new_exc)
+                new_exceptions.append(new_exc)
+            finally:
+                self.exception_stack.pop()
+                if handler.name:
+                    if handler.name in env.global_names:
+                        env.root().vars.pop(handler.name, None)
+                    elif handler.name in env.nonlocal_names:
+                        outer = self._nonlocal_env(
+                            env, handler.name)
+                        if outer is not None:
+                            outer.vars.pop(handler.name, None)
+                    else:
+                        env.vars.pop(handler.name, None)
+            if not bare_reraise:
+                leaves = []
+                self._group_leaves(matched, leaves)
+                for leaf in leaves:
+                    handled_counts[id(leaf)] = \
+                        handled_counts.get(id(leaf), 0) + 1
+        if not was_group and last_matched is None and \
+                not new_exceptions:
+            raise _Raise(original)
+        rest = self._prune_group(working, handled_counts)
+        elements = new_exceptions + \
+            ([rest] if rest is not None else [])
+        if not elements:
+            return
+        if len(elements) == 1:
+            raise _Raise(elements[0])
+        combined = self._make_group("", elements)
+        _mark_context_noted(combined)
+        raise _Raise(combined)
 
     def exec_with(self, node, env, index, is_async=False):
         if index >= len(node.items):
@@ -7030,7 +7554,9 @@ class Interpreter:
                                "re-raise", None)
                 value = self.exception_stack[-1]
                 self._note_context(value, force=True)
-                raise _Raise(value)
+                wrapper = _Raise(value)
+                wrapper.bare = True
+                raise wrapper
             elif op == _OP_RAISE_ASSERT:
                 value = AssertionError(pop())
                 self._note_context(value, force=True)
@@ -7496,6 +8022,14 @@ class Interpreter:
             self.error("TypeError: classmethod needs a class", node)
         if isinstance(func, PyClass):
             return self.instantiate(func, args, kwargs, node)
+        if func is _HOST_EXCEPTION_GROUP or \
+                func is _HOST_BASE_EXCEPTION_GROUP:
+            # The host type (e.g. from `from builtins import
+            # ExceptionGroup`) cannot hold interpreted
+            # sub-exceptions; build the interpreted group.
+            return self._make_group_from_call(
+                EXCEPTION_GROUP_CLASS if func is _HOST_EXCEPTION_GROUP
+                else BASE_EXCEPTION_GROUP_CLASS, args, kwargs)
         if isinstance(func, PyInstance):
             call = func.cls.lookup("__call__")
             if call is not None:
@@ -7557,6 +8091,21 @@ class Interpreter:
                     self.call_value(self._bind_for_class(init, result),
                                     args, kwargs, node)
             return result
+        if cls.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS) and \
+                cls.lookup("__new__") is None:
+            # ExceptionGroup(message, exceptions) with CPython's
+            # validation; a subclass __init__ still runs after,
+            # like CPython (message/exceptions already set).
+            instance = self._make_group_from_call(cls, args, kwargs)
+            init = instance.cls.lookup("__init__")
+            if init is not None:
+                result = self.call_value(
+                    self.bind_maybe(init, instance), args, kwargs,
+                    node)
+                if result is not None:
+                    self.error("TypeError: __init__() should "
+                               "return None", node)
+            return instance
         abstract = cls.lookup("__abstractmethods__")
         if abstract:
             names = sorted(abstract)
@@ -8263,17 +8812,13 @@ class Interpreter:
         if name == "__str__":
             def object_str(obj):
                 if isinstance(obj, PyInstance):
-                    method = obj.cls.lookup("__repr__")
-                    if method is not None:
-                        return self.call_value(
-                            self.bind_maybe(method, obj), [], {}, None)
-                    return "<%s object>" % obj.cls.name
+                    return self.to_str(obj)
                 return str(obj)
             return object_str
         if name == "__repr__":
             def object_repr(obj):
                 if isinstance(obj, PyInstance):
-                    return "<%s object>" % obj.cls.name
+                    return self.to_repr(obj)
                 return repr(obj)
             return object_repr
         if name == "__eq__":
@@ -8434,6 +8979,16 @@ class Interpreter:
             if get is not None:
                 return self.call_value(get, [obj, obj.cls], {}, node)
             return self.bind_maybe(class_value, obj)
+        if name in ("subgroup", "split", "derive") and \
+                _is_group_value(obj):
+            return self._group_method(obj, name)
+        if name == "__init__" and _is_exception_value(obj):
+            # BaseException.__init__ only records args; a
+            # group's message/exceptions do not change.
+            def exception_init(*a, **k):
+                obj.dict["args"] = tuple(a)
+                return None
+            return exception_init
         special = self._object_special(name)
         if special is not None:
             return lambda *a, **k: special(obj, *a, **k)
@@ -8499,6 +9054,10 @@ class Interpreter:
                 return self.call_value(get, [obj, obj.metaclass], {},
                                        node)
             return self._bind_for_class(meta_value, obj)
+        if name in ("subgroup", "split", "derive") and \
+                obj.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS):
+            return lambda self_, *a, **k: \
+                self._group_method(self_, name)(*a, **k)
         if name == "mro":
             return lambda: list(obj._full_mro)
         if name == "__subclasses__":
@@ -8557,6 +9116,14 @@ class Interpreter:
             if cls is obj.cls:
                 start = idx + 1
                 break
+        if isinstance(instance, PyInstance) and \
+                _is_group_value(instance) and \
+                not any(name in cls.namespace
+                        for cls in mro[start:]):
+            if name in ("subgroup", "split", "derive"):
+                return self._group_method(instance, name)
+            if name in ("message", "exceptions"):
+                return instance.dict.get(name)
         for cls in mro[start:]:
             if name in cls.namespace:
                 value = cls.namespace[name]
@@ -8705,6 +9272,9 @@ class Interpreter:
                 self.error("AttributeError: __set__", node)
             self.call_value(set_method, [obj, value], {}, node)
             return
+        if name in ("message", "exceptions") and \
+                _is_group_value(obj):
+            self.error("AttributeError: readonly attribute", node)
         if name in ("__cause__", "__context__",
                     "__suppress_context__") and \
                 _is_exception_value(obj):
@@ -8744,6 +9314,10 @@ class Interpreter:
                     self.error("AttributeError: __delete__", node)
                 self.call_value(delete_method, [obj], {}, node)
                 return
+            if name in ("message", "exceptions") and \
+                    _is_group_value(obj):
+                self.error("AttributeError: readonly attribute",
+                           node)
             if name in obj.dict and \
                     (obj.cls.has_dict or name in obj.cls.all_slots()):
                 del obj.dict[name]
@@ -8844,14 +9418,32 @@ class Interpreter:
     def to_str(self, value):
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__str__")
-            if method is None:
-                method = value.cls.lookup("__repr__")
             if method is not None:
                 return self.call_value(self.bind_maybe(method, value), [],
                                        {}, None)
+            # BaseException.__str__ (args / group message) wins
+            # over a custom __repr__, like CPython; only plain
+            # objects fall back to __repr__ for str().
+            if _is_group_value(value):
+                count = len(_group_exceptions(value))
+                return "%s (%d sub-exception%s)" % (
+                    _group_message(value), count,
+                    "" if count == 1 else "s")
+            if _is_exception_value(value):
+                args = value.dict.get("args", ())
+                if len(args) == 1:
+                    return self.to_str(args[0])
+                if args:
+                    return self.container_repr(args)
+                return ""
+            method = value.cls.lookup("__repr__")
+            if method is not None:
+                return self.call_value(self.bind_maybe(method, value),
+                                       [], {}, None)
             if value.dict.get("args"):
                 args = value.dict["args"]
-                return str(args[0]) if len(args) == 1 else str(args)
+                return self.to_str(args[0]) if len(args) == 1 \
+                    else self.container_repr(args)
             return "<%s object>" % value.cls.name
         if isinstance(value, PyClass):
             return "<class '%s'>" % value.name
@@ -8867,6 +9459,16 @@ class Interpreter:
             if method is not None:
                 return self.call_value(self.bind_maybe(method, value), [],
                                        {}, None)
+            if _is_group_value(value):
+                return "%s(%r, [%s])" % (
+                    value.cls.name, _group_message(value),
+                    ", ".join(self.to_repr(item)
+                              for item in _group_exceptions(value)))
+            if _is_exception_value(value):
+                return "%s(%s)" % (
+                    value.cls.name,
+                    ", ".join(self.to_repr(arg) for arg in
+                              value.dict.get("args", ())))
             return "<%s object>" % value.cls.name
         if isinstance(value, (list, tuple, dict, set)):
             return self.container_repr(value)
@@ -9627,6 +10229,16 @@ def make_builtins(interp):
             return isinstance(value, (PyClass, type))
         if cls is OBJECT_CLASS:
             return True
+        if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
+                cls in (EXCEPTION_GROUP_CLASS,
+                        BASE_EXCEPTION_GROUP_CLASS):
+            return cls is BASE_EXCEPTION_GROUP_CLASS or \
+                isinstance(value, _HOST_EXCEPTION_GROUP)
+        if _is_group_value(value) and \
+                cls in (_HOST_EXCEPTION_GROUP,
+                        _HOST_BASE_EXCEPTION_GROUP):
+            return cls is _HOST_BASE_EXCEPTION_GROUP or \
+                value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         cls = _resolve_type(cls)
         if isinstance(value, PyClass) and isinstance(cls, PyClass):
             metaclass = value.metaclass
@@ -9659,6 +10271,18 @@ def make_builtins(interp):
             return isinstance(cls, type) and issubclass(cls, type)
         if base is OBJECT_CLASS:
             return True
+        if isinstance(cls, type) and \
+                issubclass(cls, _HOST_BASE_EXCEPTION_GROUP) and \
+                base in (EXCEPTION_GROUP_CLASS,
+                         BASE_EXCEPTION_GROUP_CLASS):
+            return base is BASE_EXCEPTION_GROUP_CLASS or \
+                issubclass(cls, _HOST_EXCEPTION_GROUP)
+        if isinstance(cls, PyClass) and \
+                cls.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS) and \
+                base in (_HOST_EXCEPTION_GROUP,
+                         _HOST_BASE_EXCEPTION_GROUP):
+            return base is _HOST_BASE_EXCEPTION_GROUP or \
+                cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         cls = _resolve_type(cls)
         base = _resolve_type(base)
         if isinstance(cls, PyClass) and isinstance(base, PyClass):
@@ -9985,6 +10609,8 @@ def make_builtins(interp):
             interp.set_attr(obj, name, value, None),
         "delattr": lambda obj, name: interp.del_attr(obj, name, None),
         "NotImplemented": NotImplemented, "Ellipsis": Ellipsis,
+        "ExceptionGroup": EXCEPTION_GROUP_CLASS,
+        "BaseExceptionGroup": BASE_EXCEPTION_GROUP_CLASS,
     }
     for exc_name in (
             "BaseException", "Exception", "ArithmeticError", "AssertionError",
@@ -10037,6 +10663,22 @@ def format_error(exc, interp, _seen=None):
         text = "\n".join(lines)
     else:
         text = message
+    if value is not None and _is_group_value(value):
+        # The sub-exceptions as an indented tree, like
+        # CPython's exception-group traceback.
+        _seen = _seen if _seen is not None else set()
+        tree = []
+        for index, sub in enumerate(_group_exceptions(value), 1):
+            tree.append("  %s---------------- %d ----------------"
+                        % ("+-+" if index == 1 else "  +", index))
+            wrapper = _Raise(sub)
+            wrapper.pyro_frames = getattr(sub, "_pyro_frames", None)
+            sub_text = format_error(wrapper, interp,
+                                    set(_seen) | {id(value)})
+            tree.extend("    | " + line
+                        for line in sub_text.splitlines())
+        tree.append("  +------------------------------------")
+        text = text + "\n" + "\n".join(tree)
     # Exception chaining, like CPython's traceback display: the
     # cause (or unsuppressed context) prints first.
     if value is not None and _is_exception_value(value):
