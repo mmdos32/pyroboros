@@ -24,7 +24,7 @@ import types
 import warnings
 import weakref
 
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 
 
 class PyroborosError(Exception):
@@ -2208,6 +2208,7 @@ _OP_YIELD_FROM = 77
 _OP_AWAIT = 78
 _OP_GET_AITER = 79
 _OP_ASYNC_FOR_ITER = 80
+_OP_SET_HANDLER_BINDING = 81
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2789,6 +2790,12 @@ class _BytecodeCompiler:
             # Unwind pushed the original exception, then its value.
             self.emit(_OP_STORE_FAST, exc_slot, line)
             self.emit(_OP_STORE_FAST, orig_slot, line)
+            # The exception being matched is the handled one
+            # while handler types are evaluated, like CPython;
+            # SET_HANDLER_BINDING records the real name binding
+            # once a handler matches.
+            self.emit(_OP_PUSH_EXC, (exc_slot, (-1, None, None)),
+                      line)
             for handler in node.handlers:
                 next_jump = None
                 if handler.type is not None:
@@ -2818,7 +2825,7 @@ class _BytecodeCompiler:
                     self.store_name(handler.name, handler.line)
                 else:
                     binding = (-1, None, None)
-                self.emit(_OP_PUSH_EXC, (exc_slot, binding),
+                self.emit(_OP_SET_HANDLER_BINDING, binding,
                           handler.line)
                 if has_finally:
                     self.cleanups.append(finally_frame)
@@ -2840,6 +2847,7 @@ class _BytecodeCompiler:
                     end_jumps.append(self.emit(_OP_JUMP, 0, line))
                 if next_jump is not None:
                     self.patch(next_jump, self.here())
+            self.emit(_OP_POP_EXC, (-1, None, None), line)
             self.emit(_OP_RERAISE_SLOT, orig_slot, line)
         if has_finally:
             # Exception path: the VM stored the pending exception
@@ -3527,26 +3535,123 @@ def _stop_value(value):
     return getattr(value, "value", None)
 
 
-def _set_cause(value, cause, context=False):
-    """Record `raise ... from cause` / PEP 479 chaining.  A host
-    exception refuses an interpreted instance as __cause__, so
-    that case is parked in a side attribute _get_attr reads."""
+def _is_exception_value(value):
+    """True for a host exception instance or an interpreted
+    instance of an exception class."""
+    if isinstance(value, BaseException):
+        return True
     if isinstance(value, PyInstance):
-        value.dict["__cause__"] = cause
-        if context:
-            value.dict["__context__"] = cause
-        value.dict["__suppress_context__"] = True
+        return any(isinstance(klass, type) and
+                   issubclass(klass, BaseException)
+                   for klass in value.cls._full_mro)
+    return False
+
+
+def _get_chain(value, name):
+    """An exception's __cause__/__context__.  A host exception
+    refuses an interpreted instance there, so that case is
+    parked in a side attribute (see _set_chain); host chaining
+    may also have recorded our own _Raise wrapper, which
+    interpreted code must never see."""
+    if isinstance(value, PyInstance):
+        return value.dict.get(name)
+    parked = getattr(value, "_pyro_" + name[2:-2], _UNBOUND)
+    if parked is not _UNBOUND:
+        return parked
+    result = getattr(value, name, None)
+    if isinstance(result, (_Raise, _PyroRaised)):
+        return result.value
+    if isinstance(result, PyroborosError):
+        return None
+    return result
+
+
+def _set_chain(value, name, other):
+    if isinstance(value, PyInstance):
+        value.dict[name] = other
         return
     try:
-        value.__cause__ = cause
-        if context:
-            value.__context__ = cause
+        setattr(value, name, other)
     except Exception:
-        value._pyro_cause = cause
-        if context:
-            value._pyro_context = cause
+        try:
+            setattr(value, "_pyro_" + name[2:-2], other)
+        except Exception:
+            pass
+    else:
+        if hasattr(value, "_pyro_" + name[2:-2]):
+            try:
+                delattr(value, "_pyro_" + name[2:-2])
+            except Exception:
+                pass
+
+
+def _set_suppress_context(value, flag):
+    if isinstance(value, PyInstance):
+        value.dict["__suppress_context__"] = flag
+        return
     try:
-        value.__suppress_context__ = True
+        value.__suppress_context__ = flag
+    except Exception:
+        pass
+
+
+def _get_suppress_context(value):
+    if isinstance(value, PyInstance):
+        return bool(value.dict.get("__suppress_context__", False))
+    return bool(getattr(value, "__suppress_context__", False))
+
+
+def _set_cause(value, cause, context=False):
+    """Record `raise ... from cause` / PEP 479 chaining."""
+    _set_chain(value, "__cause__", cause)
+    if context:
+        _set_chain(value, "__context__", cause)
+    _set_suppress_context(value, True)
+
+
+class _PyroTraceback:
+    """Stand-in for a traceback object: interpreted exceptions
+    have pyro_frames for display, but __traceback__ must at
+    least be present (not None) once raised, like CPython."""
+
+    tb_next = None
+    tb_frame = None
+    tb_lineno = 0
+
+    def __repr__(self):
+        return "<traceback object>"
+
+
+def _get_traceback(value):
+    if isinstance(value, PyInstance):
+        if "__traceback__" in value.dict:
+            return value.dict["__traceback__"]
+    else:
+        parked = getattr(value, "_pyro_traceback", _UNBOUND)
+        if parked is not _UNBOUND:
+            return parked
+        host_tb = getattr(value, "__traceback__", None)
+        if host_tb is not None:
+            return host_tb
+    if getattr(value, "_pyro_raised", False):
+        tb = getattr(value, "_pyro_tb_cache", None)
+        if tb is None:
+            tb = _PyroTraceback()
+            try:
+                value._pyro_tb_cache = tb
+            except Exception:
+                pass
+        return tb
+    return None
+
+
+def _context_noted(value):
+    return bool(getattr(value, "_pyro_context_noted", False))
+
+
+def _mark_context_noted(value, flag=True):
+    try:
+        value._pyro_context_noted = flag
     except Exception:
         pass
 
@@ -3557,6 +3662,9 @@ def _pep479_error(kind, exc_name, original):
     RuntimeError chained from the original, like CPython."""
     error = RuntimeError("%s raised %s" % (kind, exc_name))
     _set_cause(error, original, context=True)
+    # Its context is the original; a resumer's handled
+    # exception must not replace it while it propagates.
+    _mark_context_noted(error)
     return error
 
 
@@ -3589,6 +3697,10 @@ class _ThreadGenerator:
         self._finished = False
         self.interp = None
         self._loop = None
+        # The resumer's handled-exception stack lent to the body
+        # thread on the current resume (see _apply_exc_base).
+        self._exc_base = []
+        self._pending_exc_base = []
 
     def _capture_loop(self):
         # The body runs on its own thread, but asyncio calls made
@@ -3605,6 +3717,29 @@ class _ThreadGenerator:
     def _lend_loop(self):
         if self._loop is not None:
             asyncio._set_running_loop(self._loop)
+
+    def _capture_exc_base(self):
+        """Snapshot the resumer's handled-exception stack.  A
+        body resumed inside an except clause sees that exception
+        as handled (sys.exception(), bare raise, __context__ of
+        anything it raises), like CPython."""
+        if self.interp is not None:
+            self._pending_exc_base = list(
+                self.interp.exception_stack)
+        return self._pending_exc_base
+
+    def _apply_exc_base(self, base):
+        """Body thread: swap the lent base under the body's own
+        handled exceptions.  Entries the body itself pushed (it
+        yielded inside an except/finally) stay on top, so its
+        own handled exception wins over the resumer's."""
+        if self.interp is None:
+            return
+        stack = self.interp.exception_stack
+        own = stack[len(self._exc_base):] \
+            if len(stack) >= len(self._exc_base) else []
+        stack[:] = list(base) + own
+        self._exc_base = list(base)
 
     def __iter__(self):
         return self
@@ -3623,9 +3758,17 @@ class _ThreadGenerator:
             # with the original as its cause.  Frames stay.
             error = _Raise(_pep479_error(self._kind,
                                          "StopIteration", value))
+            # Its context is the StopIteration itself; the
+            # resumer's handled exception must not replace it.
+            _mark_context_noted(error.value)
             if isinstance(payload, _Raise):
                 error.pyro_frames = payload.pyro_frames
             payload = error
+        if self.interp is not None:
+            # Raised out of the body into the resumer: if the
+            # body did not already chain it, the resumer's
+            # handled exception is its context, like CPython.
+            self.interp._note_raised(payload)
         if isinstance(payload, _Raise):
             # Prepend the consuming thread's frames: the generator ran
             # on its own thread, so its snapshot lacks the caller.
@@ -3638,10 +3781,16 @@ class _ThreadGenerator:
 
     def _yield(self, value):
         self._to_caller.put(("yield", value))
-        kind, payload = self._to_generator.get()
+        kind, payload, base = self._to_generator.get()
         self._lend_loop()
+        self._apply_exc_base(base)
         if kind == "throw":
             exc, throw_args = payload
+            if self.interp is not None:
+                # Raised at the yield point in this frame: its
+                # context is whatever this body was handling
+                # (its own except, else the resumer's).
+                self.interp._note_context(exc, force=True)
             raised = _Raise(exc)
             raised.throw_args = throw_args
             raise raised
@@ -3649,6 +3798,7 @@ class _ThreadGenerator:
 
     def _run(self):
         self._lend_loop()
+        self._apply_exc_base(self._pending_exc_base)
         try:
             result = self._executor(self._yield)
         except _Raise as exc:
@@ -3661,11 +3811,15 @@ class _ThreadGenerator:
 
     def send(self, value):
         self._capture_loop()
+        base = self._capture_exc_base()
         if self._finished:
             # The return value rides only on the StopIteration
             # that ends the generator; later ones carry no
             # argument at all, like CPython.
-            raise StopIteration()
+            stop = StopIteration()
+            if self.interp is not None:
+                self.interp._note_context(stop)
+            raise stop
         if not self._started:
             if value is not None:
                 raise TypeError("can't send non-None value to a "
@@ -3674,13 +3828,16 @@ class _ThreadGenerator:
             thread = threading.Thread(target=self._run, daemon=True)
             thread.start()
         else:
-            self._to_generator.put(("send", value))
+            self._to_generator.put(("send", value, base))
         kind, payload = self._to_caller.get()
         if kind == "yield":
             return payload
         self._finished = True
         if kind == "return":
-            raise _return_stop_iteration(payload)
+            stop = _return_stop_iteration(payload)
+            if self.interp is not None:
+                self.interp._note_context(stop)
+            raise stop
         self._reraise(payload)
 
     def throw(self, *args):
@@ -3699,19 +3856,25 @@ class _ThreadGenerator:
         else:
             exc = args[0]
         self._capture_loop()
+        base = self._capture_exc_base()
         if self._finished or not self._started:
             # Throwing into a just-started (or finished)
             # generator raises at once and closes it; the body
             # never runs, like CPython.
             self._finished = True
+            if self.interp is not None:
+                self.interp._note_context(exc, force=True)
             raise _Raise(exc)
-        self._to_generator.put(("throw", (exc, args)))
+        self._to_generator.put(("throw", (exc, args), base))
         kind, payload = self._to_caller.get()
         if kind == "yield":
             return payload
         self._finished = True
         if kind == "return":
-            raise _return_stop_iteration(payload)
+            stop = _return_stop_iteration(payload)
+            if self.interp is not None:
+                self.interp._note_context(stop)
+            raise stop
         self._reraise(payload)
 
     def close(self):
@@ -5067,9 +5230,107 @@ class Interpreter:
     def __init__(self, base_dir=None):
         self.base_dir = base_dir or os.getcwd()
         self.modules = {}
-        self.exception_stack = []
         self._tls = threading.local()
         self.builtins = make_builtins(self)
+
+    @property
+    def exception_stack(self):
+        """Exceptions currently being handled on this thread,
+        innermost last -- CPython's per-thread exception state.
+        Generator/coroutine bodies run on their own threads, so
+        a body parked inside an except clause must not leak its
+        handled exception into the resumer (or vice versa); the
+        resumer's stack is lent to the body on each resume (see
+        _ThreadGenerator)."""
+        stack = getattr(self._tls, "exception_stack", None)
+        if stack is None:
+            stack = []
+            self._tls.exception_stack = stack
+        return stack
+
+    def _note_context(self, value, handled=_UNBOUND, force=False):
+        """Record __context__ for an exception that has just
+        been raised: the exception being handled at the raise
+        point, like CPython.  Only the first note during one
+        propagation counts -- an exception raised inside an
+        except block keeps that context while it travels out
+        through enclosing handlers -- and being caught clears
+        the mark, so raising the same instance again notes
+        afresh.  With nothing handled any existing context
+        stays and the exception stays unmarked, so a later
+        raise point (awaiting a task, resuming a generator)
+        can still chain it.  An explicit raise replaces an
+        existing context; an implicit one (a host error
+        crossing a boundary) keeps a context it already has."""
+        if not _is_exception_value(value):
+            return
+        try:
+            value._pyro_raised = True
+        except Exception:
+            pass
+        if _context_noted(value):
+            return
+        if handled is _UNBOUND:
+            stack = self.exception_stack
+            handled = stack[-1] if stack else None
+        if handled is None:
+            return
+        _mark_context_noted(value)
+        if handled is value:
+            return
+        existing = _get_chain(value, "__context__")
+        if not force and existing is not None:
+            # Host chaining may have recorded our _Raise wrapper
+            # as the context; replace it with the real exception.
+            _set_chain(value, "__context__", existing)
+            return
+        _set_chain(value, "__context__", handled)
+
+    def _note_raised(self, exc, handled=_UNBOUND, force=False):
+        """_note_context for a travelling wrapper/host error."""
+        if isinstance(exc, (_Return, _Break, _Continue,
+                            PyroborosError)):
+            return
+        value = exc.value if isinstance(exc, (_Raise, _PyroRaised)) \
+            else exc
+        self._note_context(value, handled, force)
+
+    def _instantiate_exception(self, value, node):
+        """The instance a raise operand means: classes are
+        instantiated, anything that is not an exception is a
+        TypeError, like CPython."""
+        if isinstance(value, PyClass):
+            if any(isinstance(klass, type) and
+                   issubclass(klass, BaseException)
+                   for klass in value._full_mro):
+                return self.call_value(value, [], {}, node)
+        elif isinstance(value, type) and \
+                issubclass(value, BaseException):
+            return value()
+        elif _is_exception_value(value):
+            return value
+        error = TypeError("exceptions must derive from BaseException")
+        self._note_context(error)
+        raise _Raise(error)
+
+    def _prepare_cause(self, cause):
+        """The instance a `raise ... from cause` means."""
+        if cause is None:
+            return None
+        if isinstance(cause, PyClass):
+            if any(isinstance(klass, type) and
+                   issubclass(klass, BaseException)
+                   for klass in cause._full_mro):
+                return self.call_value(cause, [], {}, None)
+        elif isinstance(cause, type) and \
+                issubclass(cause, BaseException):
+            return cause()
+        elif _is_exception_value(cause):
+            return cause
+        error = TypeError(
+            "exception causes must derive from BaseException")
+        self._note_context(error)
+        raise _Raise(error)
 
     # -- entry points ---------------------------------------------------------
     def run(self, source, filename="<pyroboros>", env=None):
@@ -5117,7 +5378,9 @@ class Interpreter:
             exc_type = getattr(_host_builtins, name, None)
             if isinstance(exc_type, type) and \
                     issubclass(exc_type, BaseException):
-                raise _Raise(exc_type(rest))
+                error = exc_type(rest)
+                self._note_context(error)
+                raise _Raise(error)
         line = node.line if node is not None else None
         raise PyroborosError(message, line, getattr(self, "filename", None))
 
@@ -5506,21 +5769,23 @@ class Interpreter:
                 if not self.exception_stack:
                     self.error("RuntimeError: No active exception to "
                                "re-raise", node)
-                raise _Raise(self.exception_stack[-1])
-            value = self.evaluate(node.value, env)
-            if isinstance(value, PyClass):
-                value = self.call_value(value, [], {}, node)
-            elif isinstance(value, type) and \
-                    issubclass(value, BaseException):
-                value = value()
+                value = self.exception_stack[-1]
+                self._note_context(value, force=True)
+                raise _Raise(value)
+            value = self._instantiate_exception(
+                self.evaluate(node.value, env), node)
             cause = getattr(node, "cause", None)
             if cause is not None:
-                _set_cause(value, self.evaluate(cause, env))
+                _set_cause(value, self._prepare_cause(
+                    self.evaluate(cause, env)))
+            self._note_context(value, force=True)
             raise _Raise(value)
         if kind == "assert":
             if not self.truthy(self.evaluate(node.test, env)):
                 msg = self.evaluate(node.msg, env) if node.msg else ""
-                raise _Raise(AssertionError(msg))
+                error = AssertionError(msg)
+                self._note_context(error, force=True)
+                raise _Raise(error)
             return None
         if kind == "global":
             env.global_names.update(node.names)
@@ -5757,6 +6022,12 @@ class Interpreter:
             except (_Return, _Break, _Continue):
                 raise
             except _Raise as exc:
+                self._note_raised(exc)
+                if exc.pyro_frames:
+                    try:
+                        exc.value._pyro_frames = exc.pyro_frames
+                    except Exception:
+                        pass
                 try:
                     self.handle_exception(node, env, exc.value)
                 except _Raise as reraised:
@@ -5778,6 +6049,7 @@ class Interpreter:
             except PyroborosError:
                 raise
             except Exception as exc:  # host exception from primitives
+                self._note_raised(exc)
                 try:
                     self.handle_exception(node, env, exc)
                 except _Raise as reraised:
@@ -5794,11 +6066,13 @@ class Interpreter:
                 try:
                     self.exec_body(node.orelse, env)
                 except _Raise as exc:
+                    self._note_raised(exc)
                     propagating = exc.value
                     raise
                 except Exception as exc:
                     if not isinstance(exc, (PyroborosError, _Return,
                                             _Break, _Continue)):
+                        self._note_raised(exc)
                         propagating = exc
                     raise
         finally:
@@ -5807,10 +6081,19 @@ class Interpreter:
                     self.exception_stack.append(propagating)
                     try:
                         self.exec_body(node.finalbody, env)
+                    except BaseException as new_exc:
+                        # Raised in the finally body: its context
+                        # is the exception propagating through it.
+                        self._note_raised(new_exc)
+                        raise
                     finally:
                         self.exception_stack.pop()
                 else:
-                    self.exec_body(node.finalbody, env)
+                    try:
+                        self.exec_body(node.finalbody, env)
+                    except BaseException as new_exc:
+                        self._note_raised(new_exc)
+                        raise
         return None
 
     def handle_exception(self, node, env, value):
@@ -5818,9 +6101,20 @@ class Interpreter:
             if handler.type is None:
                 matched = True
             else:
-                exc_type = self.evaluate(handler.type, env)
+                # While the handler type is evaluated the
+                # exception being matched is the handled one,
+                # like CPython.
+                self.exception_stack.append(value)
+                try:
+                    exc_type = self.evaluate(handler.type, env)
+                except BaseException as new_exc:
+                    self._note_raised(new_exc)
+                    raise
+                finally:
+                    self.exception_stack.pop()
                 matched = self.exception_matches(value, exc_type)
             if matched:
+                _mark_context_noted(value, False)
                 if handler.name:
                     # Bind (and later delete) in the declared
                     # namespace: a global/nonlocal handler name
@@ -5830,6 +6124,9 @@ class Interpreter:
                 self.exception_stack.append(value)
                 try:
                     self.exec_body(handler.body, env)
+                except BaseException as new_exc:
+                    self._note_raised(new_exc)
+                    raise
                 finally:
                     self.exception_stack.pop()
                     if handler.name:
@@ -5879,10 +6176,20 @@ class Interpreter:
         exit_method = self.get_attr(manager, exit_name, node)
 
         def run_exit(exc_type, exc_value):
-            suppressed = self.call_value(
-                exit_method, [exc_type, exc_value, None], {}, node)
-            if is_async:
-                suppressed = self.await_value(suppressed, node)
+            if exc_value is not None:
+                self.exception_stack.append(exc_value)
+            try:
+                suppressed = self.call_value(
+                    exit_method, [exc_type, exc_value, None], {},
+                    node)
+                if is_async:
+                    suppressed = self.await_value(suppressed, node)
+            except BaseException as new_exc:
+                self._note_raised(new_exc)
+                raise
+            finally:
+                if exc_value is not None:
+                    self.exception_stack.pop()
             return suppressed
 
         try:
@@ -5891,12 +6198,19 @@ class Interpreter:
             run_exit(None, None)
             raise
         except _Raise as exc:
-            if not self.truthy(run_exit(type(exc.value), exc.value)):
+            self._note_raised(exc)
+            exc_type = exc.value.cls \
+                if isinstance(exc.value, PyInstance) \
+                else type(exc.value)
+            if not self.truthy(run_exit(exc_type, exc.value)):
                 raise
+            _mark_context_noted(exc.value, False)
             return None
         except Exception as exc:
+            self._note_raised(exc)
             if not self.truthy(run_exit(type(exc), exc)):
                 raise
+            _mark_context_noted(exc, False)
             return None
         run_exit(None, None)
         return result
@@ -6065,8 +6379,12 @@ class Interpreter:
         try:
             return self._run_code(code, slots, env,
                                   super_func, frame, yield_fn)
-        except (_Raise, PyroborosError) as exc:
-            if getattr(exc, "pyro_frames", None) is None:
+        except BaseException as exc:
+            # Leaving the function: if nothing inside chained
+            # it, the caller's handled exception is its context.
+            self._note_raised(exc)
+            if isinstance(exc, (_Raise, PyroborosError)) and \
+                    getattr(exc, "pyro_frames", None) is None:
                 exc.pyro_frames = self._snapshot_frames()
             raise
         finally:
@@ -6125,12 +6443,20 @@ class Interpreter:
             entry = handlers.pop()
             kind = entry[0]
             if kind == "handler":
+                # Raised inside the handler (or while matching
+                # it): it chains from the handled exception.
+                self._note_raised(exc, entry[2])
                 self.exception_stack.pop()
                 self._delete_handler_binding(entry[1], slots, env)
                 continue
             if kind == "exc_stack":
                 if entry[1]:
+                    # Raised in the finally body: it chains
+                    # from the exception propagating through it.
+                    self._note_raised(exc, entry[2])
                     self.exception_stack.pop()
+                else:
+                    self._note_raised(exc)
                 continue
             if isinstance(exc, _Raise):
                 value = exc.value
@@ -6152,24 +6478,39 @@ class Interpreter:
             if kind == "except":
                 if not matchable:
                     continue
+                # Arriving at a try: chain from the enclosing
+                # handled exception if nothing inside did.
+                self._note_raised(exc)
+                if getattr(exc, "pyro_frames", None):
+                    try:
+                        value._pyro_frames = exc.pyro_frames
+                    except Exception:
+                        pass
                 del stack[entry[2]:]
                 stack.append(exc)
                 stack.append(value)
                 return entry[1]
             if kind == "finally":
+                self._note_raised(exc)
                 del stack[entry[2]:]
                 slots[entry[3]] = exc
                 # A bare raise in the finally body re-raises the
                 # pending exception, like CPython.
                 if matchable:
                     self.exception_stack.append(value)
-                handlers.append(("exc_stack", matchable))
+                handlers.append(("exc_stack", matchable,
+                                 value if matchable else None))
                 return entry[1]
             if kind == "with":
                 if not with_exit:
                     continue
                 del stack[entry[3]:]
                 frame[1] = entry[4]
+                self._note_raised(exc)
+                pushed = not isinstance(
+                    exc, (_Return, _Break, _Continue))
+                if pushed:
+                    self.exception_stack.append(value)
                 try:
                     if isinstance(exc, (_Return, _Break, _Continue)):
                         result = self.call_value(
@@ -6178,19 +6519,27 @@ class Interpreter:
                         if entry[5]:
                             yield_fn(_AwaitRequest(result))
                     else:
+                        exc_type = value.cls \
+                            if isinstance(value, PyInstance) \
+                            else type(value)
                         result = self.call_value(
                             slots[entry[1]],
-                            [type(value), value, None], {}, None)
+                            [exc_type, value, None], {}, None)
                         if entry[5]:
                             result = yield_fn(
                                 _AwaitRequest(result))
                         if self.truthy(result):
+                            _mark_context_noted(value, False)
                             return entry[2]
                 except BaseException as new_exc:
+                    self._note_raised(new_exc)
                     exc = new_exc
                     if isinstance(exc, (_Raise, PyroborosError)) and \
                             getattr(exc, "pyro_frames", None) is None:
                         exc.pyro_frames = self._snapshot_frames()
+                finally:
+                    if pushed:
+                        self.exception_stack.pop()
                 continue
         raise exc
 
@@ -6672,20 +7021,20 @@ class Interpreter:
                 else:
                     push(self.to_str(value))
             elif op == _OP_RAISE_VALUE:
-                value = pop()
-                if isinstance(value, PyClass):
-                    value = self.call_value(value, [], {}, None)
-                elif isinstance(value, type) and \
-                        issubclass(value, BaseException):
-                    value = value()
+                value = self._instantiate_exception(pop(), None)
+                self._note_context(value, force=True)
                 raise _Raise(value)
             elif op == _OP_RAISE_RERAISE:
                 if not self.exception_stack:
                     self.error("RuntimeError: No active exception to "
                                "re-raise", None)
-                raise _Raise(self.exception_stack[-1])
+                value = self.exception_stack[-1]
+                self._note_context(value, force=True)
+                raise _Raise(value)
             elif op == _OP_RAISE_ASSERT:
-                raise _Raise(AssertionError(pop()))
+                value = AssertionError(pop())
+                self._note_context(value, force=True)
+                raise _Raise(value)
             elif op == _OP_CALL_EX:
                 kwargs = pop()
                 call_args = pop()
@@ -6732,7 +7081,11 @@ class Interpreter:
                 raise slots[arg]
             elif op == _OP_PUSH_EXC:
                 self.exception_stack.append(slots[arg[0]])
-                handlers.append(("handler", arg[1]))
+                handlers.append(("handler", arg[1], slots[arg[0]]))
+            elif op == _OP_SET_HANDLER_BINDING:
+                entry = handlers[-1]
+                handlers[-1] = ("handler", arg, entry[2])
+                _mark_context_noted(entry[2], False)
             elif op == _OP_POP_EXC:
                 handlers.pop()
                 self.exception_stack.pop()
@@ -6760,16 +7113,13 @@ class Interpreter:
                 key = pop()
                 self.del_item(pop(), key, None)
             elif op == _OP_INSTANTIATE_EXC:
-                value = stack[-1]
-                if isinstance(value, PyClass):
-                    stack[-1] = self.call_value(value, [], {}, None)
-                elif isinstance(value, type) and \
-                        issubclass(value, BaseException):
-                    stack[-1] = value()
+                stack[-1] = self._instantiate_exception(stack[-1],
+                                                        None)
             elif op == _OP_RAISE_FROM:
-                cause = pop()
+                cause = self._prepare_cause(pop())
                 value = pop()
                 _set_cause(value, cause)
+                self._note_context(value, force=True)
                 raise _Raise(value)
             elif op == _OP_IMPORT:
                 dotted, bind_top = arg
@@ -6889,8 +7239,10 @@ class Interpreter:
                             # A hand-written sub-iterator
                             # signalling its return value,
                             # subclass included, like CPython.
-                            raise _return_stop_iteration(
+                            stop = _return_stop_iteration(
                                 _stop_value(exc.value))
+                            stop._pyro_original = exc.value
+                            raise stop
                         raise
 
                 return call_delegate
@@ -7102,6 +7454,9 @@ class Interpreter:
                     self.exec_body(_func.body, _local)
                 except _Return as ret:
                     return ret.value
+                except BaseException as exc:
+                    self._note_raised(exc)
+                    raise
                 finally:
                     self._pop_frame()
                 return None
@@ -7122,6 +7477,11 @@ class Interpreter:
             self.exec_body(func.body, local)
         except _Return as ret:
             return ret.value
+        except BaseException as exc:
+            # Leaving the function: if nothing inside chained
+            # it, the caller's handled exception is its context.
+            self._note_raised(exc)
+            raise
         finally:
             self._pop_frame()
             self._tls.in_async = outer_async
@@ -7146,9 +7506,11 @@ class Interpreter:
         if callable(func):
             try:
                 return func(*args, **kwargs)
-            except _Raise:
+            except _Raise as exc:
+                self._note_raised(exc)
                 raise
             except _PyroRaised as exc:
+                self._note_raised(exc)
                 # An interpreted exception that travelled through host
                 # code (e.g. an asyncio Task) comes back as a _Raise.
                 wrapped = _Raise(exc.value)
@@ -7157,6 +7519,7 @@ class Interpreter:
             except PyroborosError:
                 raise
             except Exception as exc:
+                self._note_raised(exc)
                 wrapped = _Raise(exc)
                 wrapped.pyro_frames = getattr(exc, "pyro_frames", None)
                 raise wrapped
@@ -8008,12 +8371,28 @@ class Interpreter:
                 return special
             if name == "__name__":
                 return "type"
-        if name in ("__cause__", "__context__"):
-            # An interpreted cause/context cannot live on a host
-            # exception; _set_cause parks it in a side attribute.
-            parked = getattr(obj, "_pyro_" + name[2:-2], None)
-            if parked is not None:
-                return parked
+        if obj is sys and name in ("exception", "exc_info"):
+            # The host functions would report the interpreter's
+            # own _Raise wrapper; answer from the handled stack.
+            if name == "exception":
+                return lambda: self.exception_stack[-1] \
+                    if self.exception_stack else None
+            def exc_info():
+                if not self.exception_stack:
+                    return (None, None, None)
+                value = self.exception_stack[-1]
+                exc_type = value.cls \
+                    if isinstance(value, PyInstance) else type(value)
+                return (exc_type, value, _get_traceback(value))
+            return exc_info
+        if name in ("__cause__", "__context__") and \
+                _is_exception_value(obj):
+            return _get_chain(obj, name)
+        if name == "__suppress_context__" and \
+                _is_exception_value(obj):
+            return _get_suppress_context(obj)
+        if name == "__traceback__" and _is_exception_value(obj):
+            return _get_traceback(obj)
         try:
             return getattr(obj, name)
         except AttributeError:
@@ -8042,6 +8421,14 @@ class Interpreter:
             return obj.cls
         if name in obj.dict:
             return obj.dict[name]
+        if name in ("__cause__", "__context__") and \
+                _is_exception_value(obj):
+            return None
+        if name == "__suppress_context__" and \
+                _is_exception_value(obj):
+            return False
+        if name == "__traceback__" and _is_exception_value(obj):
+            return _get_traceback(obj)
         if class_value is not _MISSING:
             get = self._descriptor_method(class_value, "__get__")
             if get is not None:
@@ -8275,10 +8662,34 @@ class Interpreter:
         if isinstance(obj, PyModule):
             obj.env.vars[name] = value
             return
+        if name in ("__cause__", "__context__",
+                    "__suppress_context__") and \
+                _is_exception_value(obj):
+            self._set_chain_attr(obj, name, value, node)
+            return
         try:
             setattr(obj, name, value)
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
+
+    def _set_chain_attr(self, obj, name, value, node):
+        """e.__cause__/__context__/__suppress_context__ = ... with
+        CPython's validation; setting __cause__ also suppresses
+        the context display."""
+        if name == "__suppress_context__":
+            if not isinstance(value, bool):
+                self.error("TypeError: attribute value type must "
+                           "be bool", node)
+            _set_suppress_context(obj, value)
+            return
+        if value is not None and not _is_exception_value(value):
+            self.error("TypeError: exception %s must be None or "
+                       "derive from BaseException"
+                       % name[2:-2], node)
+        _set_chain(obj, name, value)
+        if name == "__cause__":
+            _set_suppress_context(obj, True)
 
     def _set_attr_default(self, obj, name, value, node):
         class_value = obj.cls.find(name)
@@ -8293,6 +8704,11 @@ class Interpreter:
             if set_method is None:
                 self.error("AttributeError: __set__", node)
             self.call_value(set_method, [obj, value], {}, node)
+            return
+        if name in ("__cause__", "__context__",
+                    "__suppress_context__") and \
+                _is_exception_value(obj):
+            self._set_chain_attr(obj, name, value, node)
             return
         if name == "__dict__":
             if obj.cls.has_dict and isinstance(value, dict):
@@ -9110,9 +9526,13 @@ class _PyIterator:
                 if self.interp.exception_matches(exc.value,
                                                  StopIteration):
                     # Keep the value: `yield from` returns it.
-                    # A subclass counts too, like CPython.
-                    raise _return_stop_iteration(
+                    # A subclass counts too, like CPython, and
+                    # next() re-raises the original with its
+                    # real type (see _next).
+                    stop = _return_stop_iteration(
                         _stop_value(exc.value))
+                    stop._pyro_original = exc.value
+                    raise stop
                 raise
         return next(self.iterator)
 
@@ -9129,8 +9549,10 @@ class _PyIterator:
                 except _Raise as exc:
                     if self.interp.exception_matches(
                             exc.value, StopIteration):
-                        raise _return_stop_iteration(
+                        stop = _return_stop_iteration(
                             _stop_value(exc.value))
+                        stop._pyro_original = exc.value
+                        raise stop
                     raise
         if value is not None:
             raise TypeError("can't send non-None value to this iterator")
@@ -9148,8 +9570,10 @@ class _PyIterator:
                 except _Raise as raised:
                     if self.interp.exception_matches(
                             raised.value, StopIteration):
-                        raise _return_stop_iteration(
+                        stop = _return_stop_iteration(
                             _stop_value(raised.value))
+                        stop._pyro_original = raised.value
+                        raise stop
                     raise
         _raise_value(exc)
 
@@ -9257,9 +9681,17 @@ def make_builtins(interp):
         try:
             return next(interp.iterate(iterator, None)
                         if isinstance(iterator, PyInstance) else iterator)
-        except StopIteration:
+        except StopIteration as stop:
             if default:
                 return default[0]
+            original = getattr(stop, "_pyro_original", None)
+            if original is not None:
+                # A hand-written iterator raised a StopIteration
+                # subclass: next() propagates it with its real
+                # type, like CPython.
+                interp._note_context(original)
+                raise _Raise(original)
+            interp._note_context(stop)
             raise
 
     def _aiter(*args):
@@ -9573,8 +10005,9 @@ def make_builtins(interp):
 # CLI / REPL
 # --------------------------------------------------------------------------
 
-def format_error(exc, interp):
+def format_error(exc, interp, _seen=None):
     frames = getattr(exc, "pyro_frames", None)
+    value = None
     if isinstance(exc, PyroborosError):
         message = exc.message
         if not frames and exc.filename:
@@ -9590,18 +10023,48 @@ def format_error(exc, interp):
             message = "%s: %s" % (type(value).__name__, text) if text \
                 else type(value).__name__
     else:
+        value = exc
         message = "%s: %s" % (type(exc).__name__, exc)
-    if not frames:
-        return message
-    lines = ["Traceback (most recent call last):"]
-    for filename, line, name in frames:
-        location = '  File "%s"' % filename
-        if line:
-            location += ", line %d" % line
-        location += ", in %s" % name
-        lines.append(location)
-    lines.append(message)
-    return "\n".join(lines)
+    if frames:
+        lines = ["Traceback (most recent call last):"]
+        for filename, line, name in frames:
+            location = '  File "%s"' % filename
+            if line:
+                location += ", line %d" % line
+            location += ", in %s" % name
+            lines.append(location)
+        lines.append(message)
+        text = "\n".join(lines)
+    else:
+        text = message
+    # Exception chaining, like CPython's traceback display: the
+    # cause (or unsuppressed context) prints first.
+    if value is not None and _is_exception_value(value):
+        _seen = _seen if _seen is not None else set()
+        if id(value) in _seen:
+            return text
+        _seen.add(id(value))
+        cause = _get_chain(value, "__cause__")
+        context = _get_chain(value, "__context__")
+        chained = None
+        banner = None
+        if cause is not None:
+            chained = cause
+            banner = ("The above exception was the direct cause "
+                      "of the following exception:")
+        elif context is not None and \
+                not _get_suppress_context(value):
+            chained = context
+            banner = ("During handling of the above exception, "
+                      "another exception occurred:")
+        if chained is not None and id(chained) not in _seen:
+            wrapper = _Raise(chained)
+            wrapper.pyro_frames = getattr(
+                chained, "_pyro_frames", None) or getattr(
+                chained, "pyro_frames", None)
+            return "%s\n\n%s\n\n%s" % (
+                format_error(wrapper, interp, _seen), banner, text)
+    return text
 
 
 def run_source(source, filename="<pyroboros>", base_dir=None):

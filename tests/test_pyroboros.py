@@ -3630,6 +3630,289 @@ async def main():
 asyncio.run(main())
 print(log)
 """,
+    # exception chaining: __context__ from except/finally/with,
+    # implicit errors, interpreted exceptions, VM functions
+    """
+class MyErr(Exception):
+    pass
+class Other(Exception):
+    pass
+try:
+    try:
+        raise MyErr("m")
+    except MyErr:
+        raise Other("o")
+except Other as e:
+    print(type(e.__context__).__name__, e.__cause__,
+          e.__suppress_context__)
+def boom():
+    raise TypeError("t")
+try:
+    try:
+        raise ValueError("v")
+    except ValueError:
+        boom()
+except TypeError as e:
+    print(type(e.__context__).__name__)
+def vm_implicit():
+    try:
+        raise ValueError("v")
+    except ValueError:
+        x = 1 // 0
+try:
+    vm_implicit()
+except ZeroDivisionError as e:
+    print(type(e.__context__).__name__)
+try:
+    try:
+        raise ValueError("v")
+    finally:
+        raise KeyError("k")
+except KeyError as e:
+    print(type(e.__context__).__name__)
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, t, v, tb):
+        print("exit", t.__name__)
+        raise TypeError("t")
+try:
+    with CM():
+        raise MyErr("m")
+except TypeError as e:
+    print(type(e.__context__).__name__)
+try:
+    try:
+        raise ValueError("v")
+    except ValueError:
+        try:
+            raise KeyError("k")
+        except KeyError:
+            raise TypeError("t")
+except TypeError as e:
+    print(type(e.__context__).__name__,
+          type(e.__context__.__context__).__name__)
+""",
+    # raise ... from / from None / from class, manual chain
+    # assignment with validation, invalid raise operands
+    """
+try:
+    try:
+        raise ValueError("v")
+    except ValueError as ve:
+        raise KeyError("k") from ve
+except KeyError as e:
+    print(type(e.__context__).__name__,
+          type(e.__cause__).__name__, e.__suppress_context__)
+try:
+    try:
+        raise ValueError("v")
+    except ValueError:
+        raise KeyError("k") from None
+except KeyError as e:
+    print(type(e.__context__).__name__, e.__cause__,
+          e.__suppress_context__)
+try:
+    raise ValueError("v") from KeyError
+except ValueError as e:
+    print(type(e.__cause__).__name__, e.__cause__.args)
+class MyErr(Exception):
+    pass
+e = MyErr("m")
+e.__cause__ = ValueError("v")
+print(type(e.__cause__).__name__, e.__suppress_context__)
+try:
+    e.__cause__ = 42
+except TypeError as ex:
+    print(ex)
+try:
+    e.__context__ = 42
+except TypeError as ex:
+    print(ex)
+try:
+    raise ValueError("v") from 42
+except TypeError as ex:
+    print(ex)
+try:
+    raise 42
+except TypeError as ex:
+    print(ex)
+class Foo:
+    pass
+try:
+    raise Foo()
+except TypeError as ex:
+    print(ex)
+print(ValueError("x").__traceback__)
+try:
+    raise ValueError("x")
+except ValueError as ex:
+    print(ex.__traceback__ is not None)
+""",
+    # sys.exception()/exc_info(), re-raising a stored instance,
+    # errors while matching a handler type
+    """
+import sys
+print(sys.exception(), sys.exc_info())
+try:
+    raise ValueError("v")
+except ValueError:
+    print(type(sys.exception()).__name__,
+          sys.exc_info()[0].__name__, sys.exc_info()[1])
+    def check():
+        print(type(sys.exception()).__name__)
+    check()
+print(sys.exception())
+e1 = ValueError("e1")
+try:
+    raise KeyError("k")
+except KeyError:
+    try:
+        raise e1
+    except ValueError as e:
+        print(type(e.__context__).__name__)
+try:
+    raise e1
+except ValueError as e:
+    print(type(e.__context__).__name__)
+try:
+    try:
+        raise ValueError("v")
+    except UndefinedName:
+        pass
+except NameError as e:
+    print(type(e.__context__).__name__)
+def vm_handler_type():
+    try:
+        raise ValueError("v")
+    except UndefinedName:
+        pass
+try:
+    vm_handler_type()
+except NameError as e:
+    print(type(e.__context__).__name__)
+""",
+    # generators inherit the resumer's handled exception, keep
+    # their own while parked in an except, throw/close chain
+    """
+import sys
+def gen():
+    yield 1
+    raise TypeError("t")
+g = gen()
+next(g)
+try:
+    raise ValueError("v")
+except ValueError:
+    try:
+        next(g)
+    except TypeError as e:
+        print(type(e.__context__).__name__)
+def own():
+    try:
+        raise KeyError("k")
+    except KeyError:
+        yield 1
+        raise TypeError("t")
+g = own()
+next(g)
+try:
+    raise ValueError("v")
+except ValueError:
+    print("caller still handling")
+    try:
+        next(g)
+    except TypeError as e:
+        print(type(e.__context__).__name__)
+def check():
+    print(type(sys.exception()).__name__
+          if sys.exception() else None)
+    yield 1
+try:
+    raise ValueError("v")
+except ValueError:
+    next(check())
+def fin():
+    try:
+        yield 1
+    finally:
+        raise KeyError("k")
+g = fin()
+next(g)
+try:
+    g.close()
+except KeyError as e:
+    print(type(e.__context__).__name__)
+g = fin()
+next(g)
+try:
+    g.throw(ValueError("v"))
+except KeyError as e:
+    print(type(e.__context__).__name__)
+""",
+    # async chaining: awaited coroutine and task exceptions
+    # chain from the awaiting handler
+    """
+import asyncio
+async def boom():
+    raise TypeError("t")
+async def main():
+    try:
+        try:
+            raise ValueError("v")
+        except ValueError:
+            await boom()
+    except TypeError as e:
+        print(type(e.__context__).__name__)
+    try:
+        raise ValueError("v")
+    except ValueError:
+        task = asyncio.create_task(boom())
+        try:
+            await task
+        except TypeError as e:
+            print(type(e.__context__).__name__)
+    try:
+        raise ValueError("v")
+    except ValueError:
+        coro = boom()
+    try:
+        await coro
+    except TypeError as e:
+        print(type(e.__context__).__name__ if e.__context__
+              else None)
+asyncio.run(main())
+""",
+    # next() propagates a StopIteration subclass with its real
+    # type; iteration and yield from still end on it
+    """
+class Done(StopIteration):
+    pass
+class It:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        raise Done(42)
+try:
+    next(It())
+except StopIteration as e:
+    print(type(e).__name__, e.value, e.args)
+print(next(It(), "dflt"), list(It()))
+for x in It():
+    print("x", x)
+print("for done")
+def deleg():
+    result = yield from It()
+    yield result
+print(list(deleg()))
+try:
+    raise ValueError("v")
+except ValueError:
+    try:
+        next(It())
+    except Done as e:
+        print(type(e.__context__).__name__)
+""",
 ]
 
 
@@ -3722,6 +4005,30 @@ class ErrorTests(unittest.TestCase):
         cause = caught.exception.value.__cause__
         self.assertIsInstance(cause, StopIteration)
         self.assertEqual(cause.value, 42)
+
+    def test_traceback_shows_chain(self):
+        source = ("try:\n"
+                  "    raise ValueError('inner')\n"
+                  "except ValueError:\n"
+                  "    raise KeyError('outer')\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn("ValueError: inner", text)
+        self.assertIn("During handling of the above exception, "
+                      "another exception occurred:", text)
+        self.assertTrue(text.endswith("KeyError: 'outer'"))
+        source = ("try:\n"
+                  "    raise ValueError('inner')\n"
+                  "except ValueError as ve:\n"
+                  "    raise KeyError('outer') from ve\n")
+        with self.assertRaises(pyroboros._Raise) as caught:
+            pyroboros.run_source(source, "prog.py")
+        text = pyroboros.format_error(caught.exception,
+                                      pyroboros.Interpreter())
+        self.assertIn("The above exception was the direct cause "
+                      "of the following exception:", text)
 
     def test_await_outside_async(self):
         with self.assertRaises(pyroboros.PyroborosError):

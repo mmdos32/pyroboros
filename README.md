@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.21.0
+## What works in v0.22.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -120,7 +120,18 @@ python3 pyroboros.py examples/demo.py
   (`__match_args__` and keyword), `as` patterns, and guards
 - Tracebacks with file, line and function for every frame, including
   through generators; runtime errors are real catchable exceptions
-  (`NameError`, `AttributeError`, `TypeError`, ...)
+  (`NameError`, `AttributeError`, `TypeError`, ...). Exception
+  chaining matches CPython: `__context__` is recorded for anything
+  raised while handling another exception (in `except`/`finally`
+  bodies, `__exit__`, handler-type evaluation, callees, and
+  generators/coroutines resumed inside a handler -- a body parked
+  in its own `except` keeps that one), `raise ... from ...` /
+  `from None` set `__cause__`/`__suppress_context__` (manual
+  assignment is validated too), `sys.exception()`/`sys.exc_info()`
+  report the handled exception, chained tracebacks print the
+  "During handling..." / "direct cause" banners, and `next()` on a
+  hand-written iterator propagates a `StopIteration` subclass with
+  its real type (iteration and `yield from` still end on it)
 - Exact scoping like CPython: a name assigned anywhere in a function
   is local everywhere in it (`UnboundLocalError`), class namespaces
   are invisible to methods, comprehension targets do not leak;
@@ -243,7 +254,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-225 differential tests: every snippet must print exactly what CPython
+231 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
