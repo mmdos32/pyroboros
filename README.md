@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.23.0
+## What works in v0.24.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -161,6 +161,25 @@ python3 pyroboros.py examples/demo.py
   a group type with `except*` is a `TypeError`). Interpreted
   exception instances now also `repr` like CPython
   (`MyErr(1)`, not `<MyErr object>`)
+- Everyday parity with CPython: f-string debug specifiers
+  (`f"{x=}"` prints the expression text as written, then the
+  `repr`, unless a conversion or format spec says otherwise;
+  strings with braces/colons inside a field work too),
+  trailing-dot floats (`5.`, `5.e2`, `5.j`), starred targets
+  in `for` and comprehensions (`for a, *b in ...`), `in`
+  through `__iter__` or the `__getitem__` sequence protocol
+  with element `__eq__` honoured in containers (identity
+  counts as equal, so `nan in [nan]`), reflected comparisons
+  (`1 == obj`, subclass-on-the-right priority) and container
+  equality/ordering with interpreted `__eq__`/`__lt__`,
+  recursive container `repr` with CPython's placeholders
+  (`x = []; x.append(x)` prints `[[...]]`), `reversed()`
+  over the `__len__`/`__getitem__` sequence protocol, and
+  `globals()`/`locals()`/`vars()`/`dir()` for the running
+  frame (module and class scopes are the live dict, function
+  locals are a snapshot including free variables and the
+  `__class__` cell; `eval`/`exec` with no dicts see the
+  caller's scope, like CPython)
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
 - A bytecode compiler + stack VM for plain functions in the
@@ -278,7 +297,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-238 differential tests: every snippet must print exactly what CPython
+246 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

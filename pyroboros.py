@@ -24,7 +24,7 @@ import types
 import warnings
 import weakref
 
-VERSION = "0.23.0"
+VERSION = "0.24.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -282,13 +282,17 @@ class Lexer:
             if ch.isdigit() or ch == "_":
                 self.i += 1
             elif ch == "." and not seen_dot and not seen_exp:
-                # A dot only belongs to the number if a digit follows,
-                # so that "1 .real" and "x = 1; y = x.bit_length" work.
-                if self.peek_char(1).isdigit() or start == self.i:
+                # "5." is a float (and "5.e2" / "5.j" too), like
+                # CPython; a dot followed by a name is an invalid
+                # decimal literal there ("1.real"), while "1 .real"
+                # with a space still lexes as int + attribute.
+                nxt = self.peek_char(1)
+                if nxt.isdigit() or start == self.i or \
+                        nxt in "eEjJ" or not (nxt == "_" or nxt.isalpha()):
                     seen_dot = True
                     self.i += 1
                 else:
-                    break
+                    self.error("SyntaxError: invalid decimal literal")
             elif ch and ch in "eE" and not seen_exp:
                 seen_exp = True
                 self.i += 1
@@ -297,9 +301,15 @@ class Lexer:
             else:
                 break
         text = src[start:self.i].replace("_", "")
+        if seen_exp and text[-1:] in ("e", "E", "+", "-"):
+            self.error("SyntaxError: invalid decimal literal")
         if self.peek_char() and self.peek_char() in "jJ":
             self.i += 1
+            if self.peek_char() == "_" or self.peek_char().isalpha():
+                self.error("SyntaxError: invalid decimal literal")
             self.emit("NUMBER", complex(text + "j"))
+        elif self.peek_char() == "_" or self.peek_char().isalpha():
+            self.error("SyntaxError: invalid decimal literal")
         elif seen_dot or seen_exp:
             self.emit("NUMBER", float(text))
         else:
@@ -626,8 +636,11 @@ class Parser:
                     all_targets.append(value)
                     self.advance()
                     value = self.parse_expression_list()
+                for target in all_targets:
+                    self._validate_target(target)
                 return Node("assign", tok.line, targets=all_targets,
                             value=value)
+            self._validate_target(first)
             return Node("augassign", tok.line, target=first, op=op[:-1],
                         value=self.parse_expression_list())
         return Node("expr", tok.line, value=first)
@@ -787,15 +800,44 @@ class Parser:
             orelse = self.parse_suite()
         return Node("while", tok.line, test=test, body=body, orelse=orelse)
 
+    def _validate_target(self, target):
+        """Starred targets only inside a tuple/list, at most one
+        per level, like CPython."""
+        if target.kind == "starred":
+            self.error("SyntaxError: starred assignment target must "
+                       "be in a list or tuple")
+        if target.kind in ("tuple", "list"):
+            starred = [elt for elt in target.elts
+                       if elt.kind == "starred"]
+            if len(starred) > 1:
+                self.error("SyntaxError: multiple starred expressions "
+                           "in assignment")
+            for elt in target.elts:
+                if elt.kind != "starred":
+                    self._validate_target(elt)
+                else:
+                    self._validate_target(elt.value) \
+                        if elt.value.kind in ("tuple", "list") else None
+
     def parse_target_list(self):
-        targets = [self.parse_postfix()]
+        def one_target():
+            if self.at_op("*"):
+                tok = self.advance()
+                return Node("starred", tok.line,
+                            value=self.parse_postfix())
+            return self.parse_postfix()
+
+        targets = [one_target()]
         while self.accept_op(","):
             if self.at_name("in") or self.at_op(")", "]", ":"):
                 break
-            targets.append(self.parse_postfix())
+            targets.append(one_target())
         if len(targets) == 1:
-            return targets[0]
-        return Node("tuple", targets[0].line, elts=targets)
+            target = targets[0]
+        else:
+            target = Node("tuple", targets[0].line, elts=targets)
+        self._validate_target(target)
+        return target
 
     def parse_for(self, is_async=False):
         tok = self.advance()
@@ -909,6 +951,7 @@ class Parser:
                 # A single target: the comma separates with-items,
                 # so a tuple target needs parentheses, like CPython.
                 target = self.parse_postfix()
+                self._validate_target(target)
             items.append((context, target))
             if not self.accept_op(","):
                 break
@@ -1538,6 +1581,38 @@ class Parser:
         self.expect_op("}")
         return Node("set", tok.line, elts=elts)
 
+    def _skip_quoted(self, raw, i):
+        """Index just past the string literal starting at raw[i]
+        (a quote, or a prefix like f/r/b before one), so braces
+        and colons inside it are not mistaken for f-string
+        structure.  Returns i unchanged when no string starts
+        there."""
+        j = i
+        while j < len(raw) and raw[j] in "fFrRbB":
+            j += 1
+        if j >= len(raw) or raw[j] not in "\"'":
+            return i
+        quote = raw[j]
+        if raw[j:j + 3] == quote * 3:
+            end = j + 3
+            while end < len(raw):
+                if raw[end] == "\\":
+                    end += 2
+                elif raw[end:end + 3] == quote * 3:
+                    return end + 3
+                else:
+                    end += 1
+            return len(raw)
+        end = j + 1
+        while end < len(raw):
+            if raw[end] == "\\":
+                end += 2
+            elif raw[end] == quote:
+                return end + 1
+            else:
+                end += 1
+        return len(raw)
+
     def parse_fstring(self, raw, line):
         """Turn f-string raw text into a joinstr node, parsing {expr} parts
         with our own lexer/parser."""
@@ -1562,6 +1637,10 @@ class Parser:
                 depth = 1
                 j = i + 1
                 while j < len(raw) and depth:
+                    skipped = self._skip_quoted(raw, j)
+                    if skipped != j:
+                        j = skipped
+                        continue
                     if raw[j] == "{":
                         depth += 1
                     elif raw[j] == "}":
@@ -1584,40 +1663,83 @@ class Parser:
         return Node("joinstr", line, parts=parts)
 
     def _parse_fstring_field(self, inner, line):
-        # Split expr [!conversion] [:format-spec] at top level.
+        # Split expr [=] [!conversion] [:format-spec] at top
+        # level.  The debug "=" (f"{x=}") prints the expression
+        # text as written, spaces included, then the value --
+        # repr() by default, unless a conversion or a format
+        # spec (even an empty one after ":") says otherwise.
         depth = 0
-        split = None
-        conversion = None
-        for idx, ch in enumerate(inner):
+        idx = 0
+        while idx < len(inner):
+            skipped = self._skip_quoted(inner, idx)
+            if skipped != idx:
+                idx = skipped
+                continue
+            ch = inner[idx]
             if ch in "([{":
                 depth += 1
             elif ch in ")]}":
                 depth -= 1
+            elif depth == 0 and ch == "=" and \
+                    inner[idx - 1:idx] not in ("=", "<", ">", "!", ":") \
+                    and inner[idx + 1:idx + 2] != "=":
+                rest = idx + 1
+                while rest < len(inner) and inner[rest] in " \t":
+                    rest += 1
+                prefix = inner[:rest]
+                conversion, spec = self._fstring_tail(inner, rest,
+                                                      line)
+                return self._fstring_value(inner[:idx], conversion,
+                                           spec, line, prefix)
             elif depth == 0 and ch == ":" and \
                     inner[idx + 1:idx + 2] != "=":
-                split = idx
-                break
-            elif depth == 0 and ch == "!" and idx + 1 < len(inner) \
-                    and inner[idx + 1] in "rsa":
+                return self._fstring_value(inner[:idx], None,
+                                           inner[idx + 1:], line)
+            elif depth == 0 and ch == "!" and \
+                    inner[idx + 1:idx + 2] in ("r", "s", "a"):
                 conversion = inner[idx + 1]
-                rest = inner[idx + 2:]
-                spec = rest[1:] if rest.startswith(":") else ""
-                return self._fstring_value(inner[:idx], conversion, spec,
-                                           line)
-        if split is None:
-            return self._fstring_value(inner, None, "", line)
-        return self._fstring_value(inner[:split], None,
-                                   inner[split + 1:], line)
+                _conv, spec = self._fstring_tail(inner, idx + 2,
+                                                 line, conversion)
+                return self._fstring_value(inner[:idx], conversion,
+                                           spec, line)
+            idx += 1
+        return self._fstring_value(inner, None, None, line)
 
-    def _fstring_value(self, expr_src, conversion, spec, line):
+    def _fstring_tail(self, inner, idx, line, conversion=None):
+        """[!conversion] [:format-spec] from idx; returns
+        (conversion, spec) with spec None when no colon."""
+        while idx < len(inner) and inner[idx] in " \t":
+            idx += 1
+        if idx >= len(inner):
+            return conversion, None
+        if inner[idx] == "!" and conversion is None:
+            if inner[idx + 1:idx + 2] not in ("r", "s", "a"):
+                self.error("SyntaxError: f-string: missing "
+                           "conversion character")
+            return self._fstring_tail(inner, idx + 2, line,
+                                      inner[idx + 1])
+        if inner[idx] == ":":
+            return conversion, inner[idx + 1:]
+        self.error("SyntaxError: f-string: expecting '!', or ':', "
+                   "or '}'")
+
+    def _fstring_value(self, expr_src, conversion, spec, line,
+                       debug_prefix=None):
         tokens = Lexer(expr_src.strip(), self.filename).tokenize()
         sub = Parser(tokens, self.filename)
         expr = sub.parse_expression()
+        if debug_prefix is not None and conversion is None and \
+                spec is None:
+            conversion = "r"
         spec_node = None
         if spec:
             spec_node = self.parse_fstring(spec, line)
-        return Node("formatted", line, value=expr, conversion=conversion,
-                    spec=spec_node)
+        formatted = Node("formatted", line, value=expr,
+                         conversion=conversion, spec=spec_node)
+        if debug_prefix is not None:
+            return Node("joinstr", line, parts=[
+                Node("const", line, value=debug_prefix), formatted])
+        return formatted
 
 
 def parse(source, filename="<pyroboros>"):
@@ -2293,11 +2415,12 @@ class _VMUnsupported(Exception):
 class _Code:
     __slots__ = ("instrs", "slot_of", "slot_names", "nlocals",
                  "param_slots", "simple_params", "cell_names",
-                 "makes_functions")
+                 "makes_functions", "scope_slots", "scope_free")
 
     def __init__(self, instrs, slot_of, param_slots, simple_params,
                  nlocals=None, hidden_names=None, cell_names=(),
-                 makes_functions=False):
+                 makes_functions=False, scope_slots=None,
+                 scope_free=()):
         self.instrs = instrs
         self.slot_of = slot_of
         # Hidden slots past the named locals hold comprehension
@@ -2312,6 +2435,12 @@ class _Code:
         self.simple_params = simple_params
         self.cell_names = cell_names
         self.makes_functions = makes_functions
+        # Name -> slot for locals(): the named locals for a
+        # function, ".0" plus the targets for a genexp (whose
+        # targets live in hidden slots).
+        self.scope_slots = dict(slot_of) if scope_slots is None \
+            else scope_slots
+        self.scope_free = scope_free
 
 
 class _BytecodeCompiler:
@@ -3399,12 +3528,14 @@ class _BytecodeCompiler:
         sub = _BytecodeCompiler(params, targets, global_names,
                                 walrus - global_names,
                                 is_async=is_async)
-        sub.comprehension(node)
+        scope = sub.comprehension(node)
         sub.emit(_OP_LOAD_CONST, None, node.line)
         sub.emit(_OP_RETURN, None, node.line)
         code = _Code(sub.instrs, sub.slot_of, sub.param_slots,
                      sub.simple_params, sub.next_slot,
-                     sub.hidden_names)
+                     sub.hidden_names,
+                     scope_slots=dict({".0": 0}, **scope),
+                     scope_free=tuple(sorted(refs - targets)))
         return code, tuple(sorted(targets)), \
             tuple(sorted(global_names)), is_async
 
@@ -3463,6 +3594,7 @@ class _BytecodeCompiler:
         self.comp_generators(node, 0, acc_slot, scope, env_slot)
         if node.kind != "genexp":
             self.emit(_OP_LOAD_FAST, acc_slot, line)
+        return scope
 
     def comp_generators(self, node, index, acc_slot, scope,
                         env_slot):
@@ -4764,6 +4896,7 @@ class PyFunction:
         self.local_names = None
         self.global_names = set()
         self.nonlocal_names = set()
+        self.free_names = set()
         self._code = _CODE_UNSET
         self._vm_env = None
 
@@ -4779,6 +4912,7 @@ class PyFunction:
         bound.local_names = self.local_names
         bound.global_names = self.global_names
         bound.nonlocal_names = self.nonlocal_names
+        bound.free_names = self.free_names
         bound._code = self._code
         bound._vm_env = self._vm_env
         return bound
@@ -5467,12 +5601,89 @@ class Interpreter:
         old_filename = getattr(self, "filename", None)
         self.filename = filename
         self._push_frame(filename, 1, "<module>")
+        # Module scope: globals() and locals() are the very
+        # same live dict, like CPython.
+        self._push_scope(env.vars, env.vars)
         try:
             self.exec_body(tree.body, env)
         finally:
+            self._pop_scope()
             self._pop_frame()
             self.filename = old_filename
         return env
+
+    # -- globals()/locals() scope -------------------------------------------
+    # A per-thread stack of (globals dict, locals provider)
+    # for the interpreted frame currently running.  The
+    # provider is a live dict for module/class scopes and a
+    # callable returning a snapshot for function scopes (VM
+    # slots / tree-walker Env), matching CPython where
+    # mutating a function's locals() dict does not rebind
+    # the locals.  Generator/coroutine bodies run on their
+    # own threads, so a parked body keeps its own stack.
+    def _scope_stack(self):
+        stack = getattr(self._tls, "scope_stack", None)
+        if stack is None:
+            stack = []
+            self._tls.scope_stack = stack
+        return stack
+
+    def _push_scope(self, globals_dict, locals_provider):
+        self._scope_stack().append((globals_dict, locals_provider))
+
+    def _pop_scope(self):
+        stack = self._scope_stack()
+        if stack:
+            stack.pop()
+
+    def current_globals(self):
+        stack = self._scope_stack()
+        return stack[-1][0] if stack else {}
+
+    def current_locals(self):
+        stack = self._scope_stack()
+        if not stack:
+            return {}
+        provider = stack[-1][1]
+        return provider() if callable(provider) else provider
+
+    def _free_var_values(self, free_names, env, func=None):
+        """Free variables a frame's locals() should show: names
+        read from an enclosing function/comprehension scope
+        (not globals, not the class namespace), plus the
+        implicit __class__ cell when the body references
+        __class__ or super."""
+        values = {}
+        for name in free_names:
+            current = env.parent
+            while current is not None and current.parent is not None:
+                if name == "__class__" and current.is_class:
+                    if current.class_cell is not None:
+                        values[name] = current.class_cell
+                    break
+                if not current.is_class and name in current.vars:
+                    values[name] = current.vars[name]
+                    break
+                current = current.parent
+        if func is not None and func.owner_class is not None and \
+                ("__class__" in free_names or "super" in free_names):
+            values["__class__"] = func.owner_class
+        return values
+
+    def _push_function_scope(self, func, local):
+        def snapshot():
+            result = {name: value
+                      for name, value in local.vars.items()
+                      if name not in func.global_names
+                      and name not in func.nonlocal_names
+                      and not (name == "super"
+                               and "super" not in func.local_names)}
+            for name, value in self._free_var_values(
+                    func.free_names, local, func).items():
+                result.setdefault(name, value)
+            return result
+
+        self._push_scope(local.root().vars, snapshot)
 
     # -- traceback frames -----------------------------------------------------
     def _frames(self):
@@ -5705,9 +5916,12 @@ class Interpreter:
         class_env.nonlocal_names = set(nonlocal_names)
         self._push_frame(getattr(self, "filename", "<pyroboros>"),
                          node.line, node.name)
+        # Class body: locals() is the namespace being built.
+        self._push_scope(env.root().vars, class_env.vars)
         try:
             self.exec_body(node.body, class_env)
         finally:
+            self._pop_scope()
             self._pop_frame()
         cls = self.make_class(node.name, bases, class_env.vars,
                               metaclass, keywords, node)
@@ -6800,6 +7014,7 @@ class Interpreter:
         func.local_names = local_names
         func.global_names = global_names
         func.nonlocal_names = nonlocal_names
+        func.free_names = _free_names(node)
         return func
 
     # -- bytecode VM ----------------------------------------------------------
@@ -6902,7 +7117,8 @@ class Interpreter:
             env = self._vm_env_for(func)
         try:
             return self._run_code(code, slots, env,
-                                  super_func, frame, yield_fn)
+                                  super_func, frame, yield_fn,
+                                  func=func)
         except BaseException as exc:
             # Leaving the function: if nothing inside chained
             # it, the caller's handled exception is its context.
@@ -6917,20 +7133,46 @@ class Interpreter:
             self._tls.yield_fn = outer_yield
 
     def _run_code(self, code, slots, env, super_func, frame,
-                  yield_fn=None):
+                  yield_fn=None, func=None):
         stack = []
         handlers = []
         pc = 0
-        while True:
-            try:
-                return self._vm_dispatch(code, slots, env, super_func,
-                                         frame, stack, handlers, pc,
-                                         yield_fn)
-            except BaseException as exc:
-                # Unwind to the innermost handler/finally/with entry
-                # (or re-raise out of the function if there is none).
-                pc = self._vm_unwind(exc, handlers, stack, slots,
-                                     env, frame, yield_fn)
+
+        def locals_snapshot():
+            snapshot = {}
+            for name, slot in code.scope_slots.items():
+                if name in env.global_names or \
+                        name in env.nonlocal_names:
+                    continue
+                if name in code.cell_names:
+                    # Captured locals live in the cell Env; the
+                    # slot still holds the stale entry value.
+                    if name in env.vars:
+                        snapshot[name] = env.vars[name]
+                elif slots[slot] is not _UNBOUND:
+                    snapshot[name] = slots[slot]
+            free_names = func.free_names if func is not None \
+                else code.scope_free
+            for name, value in self._free_var_values(
+                    free_names, env, func).items():
+                snapshot.setdefault(name, value)
+            return snapshot
+
+        self._push_scope(env.root().vars, locals_snapshot)
+        try:
+            while True:
+                try:
+                    return self._vm_dispatch(
+                        code, slots, env, super_func, frame, stack,
+                        handlers, pc, yield_fn)
+                except BaseException as exc:
+                    # Unwind to the innermost handler/finally/with
+                    # entry (or re-raise out of the function if
+                    # there is none).
+                    pc = self._vm_unwind(exc, handlers, stack, slots,
+                                         env, frame, yield_fn)
+        finally:
+            self._pop_scope()
 
     def _delete_handler_binding(self, binding, slots, env):
         """Delete an except-handler name from the namespace it was
@@ -7357,6 +7599,7 @@ class Interpreter:
                 func.local_names = local_names
                 func.global_names = global_names
                 func.nonlocal_names = nonlocal_names
+                func.free_names = _free_names(node)
                 push(func)
             elif op == _OP_MAKE_CLASS:
                 node, nbases, keyword_names = arg
@@ -7976,6 +8219,7 @@ class Interpreter:
                 self._tls.yield_fn = yield_fn
                 self._tls.in_async = _func.is_async
                 self._push_frame(_func.filename, _func.line, _func.name)
+                self._push_function_scope(_func, _local)
                 try:
                     self.exec_body(_func.body, _local)
                 except _Return as ret:
@@ -7984,6 +8228,7 @@ class Interpreter:
                     self._note_raised(exc)
                     raise
                 finally:
+                    self._pop_scope()
                     self._pop_frame()
                 return None
 
@@ -7999,6 +8244,7 @@ class Interpreter:
         outer_async = getattr(self._tls, "in_async", False)
         self._tls.in_async = False
         self._push_frame(func.filename, func.line, func.name)
+        self._push_function_scope(func, local)
         try:
             self.exec_body(func.body, local)
         except _Return as ret:
@@ -8009,6 +8255,7 @@ class Interpreter:
             self._note_raised(exc)
             raise
         finally:
+            self._pop_scope()
             self._pop_frame()
             self._tls.in_async = outer_async
         return None
@@ -8519,6 +8766,17 @@ class Interpreter:
         for gen in node.generators:
             _target_names(gen.target, comp_env.local_names)
         results = []
+        # locals() inside an inlined comprehension sees the
+        # enclosing locals plus the targets, like CPython.
+        parent_scope = self._scope_stack()[-1] \
+            if self._scope_stack() else (env.root().vars, {})
+
+        def comp_locals():
+            provider = parent_scope[1]
+            snapshot = dict(provider() if callable(provider)
+                            else provider)
+            snapshot.update(comp_env.vars)
+            return snapshot
 
         def walk(index, emit, first=_UNBOUND):
             if index >= len(node.generators):
@@ -8602,6 +8860,11 @@ class Interpreter:
                 self._tls.yield_fn = yield_fn
                 self._tls.in_async = _is_async
                 self._push_frame(_filename, _line, "<genexpr>")
+                # A genexp is its own scope: locals() is the
+                # outermost iterator as ".0" plus the targets.
+                self._push_scope(
+                    parent_scope[0],
+                    lambda: dict({".0": _first}, **comp_env.vars))
                 try:
                     walk(0, yield_fn, _first)
                 except (_Raise, PyroborosError) as exc:
@@ -8609,6 +8872,7 @@ class Interpreter:
                         exc.pyro_frames = self._snapshot_frames()
                     raise
                 finally:
+                    self._pop_scope()
                     self._pop_frame()
                 return None
 
@@ -8617,7 +8881,11 @@ class Interpreter:
             gen = _ThreadGenerator(executor)
             gen.interp = self
             return gen
-        walk(0, results.append)
+        self._push_scope(parent_scope[0], comp_locals)
+        try:
+            walk(0, results.append)
+        finally:
+            self._pop_scope()
         if node.kind == "listcomp":
             return results
         if node.kind == "setcomp":
@@ -8733,6 +9001,173 @@ class Interpreter:
                                        [value], {}, node)
         return self.binary(op, current, value, node)
 
+    def _type_name(self, value):
+        if isinstance(value, PyInstance):
+            return value.cls.name
+        if isinstance(value, PyClass):
+            return "type"
+        if isinstance(value, PyFunction):
+            return "function"
+        if isinstance(value, PyModule):
+            return "module"
+        return type(_resolve_type(value)).__name__ \
+            if not isinstance(_resolve_type(value), type) \
+            else _resolve_type(value).__name__
+
+    def _identity_or_equal(self, item, other, node):
+        # CPython's membership/equality shortcut: identity
+        # counts as equal without calling __eq__ (so nan in
+        # [nan] is True), otherwise element == other.
+        return item is other or self.compare("==", item, other, node)
+
+    def _contains(self, left, right, node):
+        if isinstance(right, PyInstance):
+            method = right.cls.lookup("__contains__")
+            if method is not None:
+                return self.truthy(self.call_value(
+                    self.bind_maybe(method, right), [left], {}, node))
+            if right.cls.lookup("__iter__") is not None:
+                for item in self.iterate(right, node):
+                    if self._identity_or_equal(item, left, node):
+                        return True
+                return False
+            getitem = right.cls.lookup("__getitem__")
+            if getitem is not None:
+                # Old-style sequence protocol, checked lazily so
+                # a match early on does not walk the rest.
+                index = 0
+                while True:
+                    try:
+                        item = self.call_value(
+                            self.bind_maybe(getitem, right), [index],
+                            {}, node)
+                    except _Raise as exc:
+                        if isinstance(exc.value, IndexError):
+                            return False
+                        raise
+                    if self._identity_or_equal(item, left, node):
+                        return True
+                    index += 1
+            self.error("TypeError: argument of type %r is not "
+                       "iterable" % right.cls.name, node)
+        if isinstance(right, (list, tuple)):
+            for item in right:
+                if self._identity_or_equal(item, left, node):
+                    return True
+            return False
+        if isinstance(right, (dict, set, frozenset)):
+            # Hash first, like a real lookup: an equal-but-
+            # differently-hashed key is not found, and an
+            # unhashable left operand is a TypeError.
+            wanted = self.hash_value(left)
+            for item in right:
+                if self.hash_value(item) == wanted and \
+                        self._identity_or_equal(item, left, node):
+                    return True
+            return False
+        if isinstance(right, (str, bytes, bytearray, range)) or \
+                any("__contains__" in klass.__dict__
+                    for klass in type(right).__mro__):
+            try:
+                return left in right
+            except Exception as exc:
+                raise _Raise(exc)
+        # Any other iterable (generators included, consumed up
+        # to the match like CPython).
+        try:
+            iterator = self.iterate(right, node)
+        except _Raise as exc:
+            if isinstance(exc.value, TypeError):
+                self.error("TypeError: argument of type %r is not "
+                           "iterable" % self._type_name(right), node)
+            raise
+        for item in iterator:
+            if self._identity_or_equal(item, left, node):
+                return True
+        return False
+
+    def _compare_dunder(self, op, obj, other, node):
+        """obj's comparison dunder for op: True/False, or
+        NotImplemented when it is missing or declines."""
+        if not isinstance(obj, PyInstance):
+            return NotImplemented
+        method = obj.cls.lookup(_COMPARE_DUNDERS[op])
+        if method is not None:
+            result = self.call_value(self.bind_maybe(method, obj),
+                                     [other], {}, node)
+            return NotImplemented if result is NotImplemented \
+                else self.truthy(result)
+        if op in ("==", "!="):
+            # object.__ne__ delegates to __eq__ (and vice versa),
+            # so a class defining only one still compares right.
+            other_method = obj.cls.lookup(
+                "__ne__" if op == "==" else "__eq__")
+            if other_method is not None:
+                result = self.call_value(
+                    self.bind_maybe(other_method, obj), [other], {},
+                    node)
+                return NotImplemented if result is NotImplemented \
+                    else not self.truthy(result)
+        return NotImplemented
+
+    def _container_equal(self, left, right, node):
+        """Equality for two containers of the same kind, with
+        interpreted __eq__ honoured for the elements (the host
+        containers would only see PyInstance identity)."""
+        if isinstance(left, (list, tuple)):
+            if len(left) != len(right):
+                return False
+            for a, b in zip(left, right):
+                if not self._identity_or_equal(a, b, node):
+                    return False
+            return True
+        if isinstance(left, dict):
+            if len(left) != len(right):
+                return False
+            unmatched = list(right.items())
+            for key, value in left.items():
+                wanted = self.hash_value(key)
+                for index, (other_key, other_value) in \
+                        enumerate(unmatched):
+                    if self.hash_value(other_key) == wanted and \
+                            self._identity_or_equal(key, other_key,
+                                                    node):
+                        if not self._identity_or_equal(
+                                value, other_value, node):
+                            return False
+                        del unmatched[index]
+                        break
+                else:
+                    return False
+            return True
+        # set / frozenset
+        if len(left) != len(right):
+            return False
+        unmatched = list(right)
+        for item in left:
+            wanted = self.hash_value(item)
+            for index, other in enumerate(unmatched):
+                if self.hash_value(other) == wanted and \
+                        self._identity_or_equal(item, other, node):
+                    del unmatched[index]
+                    break
+            else:
+                return False
+        return True
+
+    def _is_subset(self, left, right, node):
+        unmatched = list(right)
+        for item in left:
+            wanted = self.hash_value(item)
+            for index, other in enumerate(unmatched):
+                if self.hash_value(other) == wanted and \
+                        self._identity_or_equal(item, other, node):
+                    del unmatched[index]
+                    break
+            else:
+                return False
+        return True
+
     def compare(self, op, left, right, node):
         if op in ("is", "is not", "==", "!="):
             # type([]) is list, even though list is a wrapper function.
@@ -8743,35 +9178,56 @@ class Interpreter:
         if op == "is not":
             return left is not right
         if op in ("in", "not in"):
-            if isinstance(right, PyInstance):
-                method = right.cls.lookup("__contains__")
-                if method is not None:
-                    found = self.truthy(self.call_value(
-                        self.bind_maybe(method, right), [left], {}, node))
-                    return found if op == "in" else not found
-            try:
-                found = left in right
-            except Exception as exc:
-                raise _Raise(exc)
+            found = self._contains(left, right, node)
             return found if op == "in" else not found
-        dunder = _COMPARE_DUNDERS[op]
-        if isinstance(left, PyInstance):
-            method = left.cls.lookup(dunder)
-            if method is not None:
-                result = self.call_value(self.bind_maybe(method, left),
-                                         [right], {}, node)
-                if result is not NotImplemented:
-                    return self.truthy(result)
-            elif op in ("==", "!="):
-                # object.__ne__ delegates to __eq__ (and vice versa),
-                # so a class defining only one still compares right.
-                other = left.cls.lookup(
-                    "__ne__" if op == "==" else "__eq__")
-                if other is not None:
-                    result = self.call_value(
-                        self.bind_maybe(other, left), [right], {}, node)
-                    if result is not NotImplemented:
-                        return not self.truthy(result)
+        swapped = {"<": ">", "<=": ">=", ">": "<", ">=": "<=",
+                   "==": "==", "!=": "!="}[op]
+        # A subclass on the right that overrides the reflected
+        # comparison gets first say, like CPython.
+        if isinstance(left, PyInstance) and \
+                isinstance(right, PyInstance) and \
+                right.cls is not left.cls and \
+                right.cls.is_subclass_of(left.cls) and \
+                right.cls.lookup(_COMPARE_DUNDERS[swapped]) is not \
+                left.cls.lookup(_COMPARE_DUNDERS[swapped]):
+            result = self._compare_dunder(swapped, right, left, node)
+            if result is not NotImplemented:
+                return result
+        result = self._compare_dunder(op, left, right, node)
+        if result is not NotImplemented:
+            return result
+        result = self._compare_dunder(swapped, right, left, node)
+        if result is not NotImplemented:
+            return result
+        # Containers compare element-wise with interpreted
+        # __eq__/__lt__ honoured.
+        if type(left) is type(right) and \
+                isinstance(left, (list, tuple, dict, set, frozenset)):
+            if op in ("==", "!="):
+                equal = left is right or self._container_equal(
+                    left, right, node)
+                return equal if op == "==" else not equal
+            if isinstance(left, (list, tuple)):
+                for a, b in zip(left, right):
+                    if not self._identity_or_equal(a, b, node):
+                        return self.compare(op, a, b, node)
+                if op == "<":
+                    return len(left) < len(right)
+                if op == "<=":
+                    return len(left) <= len(right)
+                if op == ">":
+                    return len(left) > len(right)
+                return len(left) >= len(right)
+            if isinstance(left, (set, frozenset)):
+                if op == "<=":
+                    return self._is_subset(left, right, node)
+                if op == "<":
+                    return len(left) < len(right) and \
+                        self._is_subset(left, right, node)
+                if op == ">=":
+                    return self._is_subset(right, left, node)
+                return len(left) > len(right) and \
+                    self._is_subset(right, left, node)
         try:
             if op == "==":
                 return left == right
@@ -8785,6 +9241,14 @@ class Interpreter:
                 return left > right
             return left >= right
         except Exception as exc:
+            if isinstance(left, (PyInstance, PyClass, PyFunction,
+                                 PyModule)) or \
+                    isinstance(right, (PyInstance, PyClass,
+                                       PyFunction, PyModule)):
+                self.error(
+                    "TypeError: %r not supported between instances "
+                    "of %r and %r" % (op, self._type_name(left),
+                                      self._type_name(right)), node)
             raise _Raise(exc)
 
     # -- attributes / items ---------------------------------------------------------
@@ -9449,7 +9913,7 @@ class Interpreter:
             return "<class '%s'>" % value.name
         if isinstance(value, PyFunction):
             return "<function %s>" % value.name
-        if isinstance(value, (list, tuple, dict, set)):
+        if isinstance(value, (list, tuple, dict, set, frozenset)):
             return self.container_repr(value)
         return str(value)
 
@@ -9470,27 +9934,58 @@ class Interpreter:
                     ", ".join(self.to_repr(arg) for arg in
                               value.dict.get("args", ())))
             return "<%s object>" % value.cls.name
-        if isinstance(value, (list, tuple, dict, set)):
+        if isinstance(value, (list, tuple, dict, set, frozenset)):
             return self.container_repr(value)
         return repr(value)
 
     def container_repr(self, value):
-        if isinstance(value, list):
-            return "[" + ", ".join(self.to_repr(v) for v in value) + "]"
-        if isinstance(value, tuple):
-            inner = ", ".join(self.to_repr(v) for v in value)
-            if len(value) == 1:
-                inner += ","
-            return "(" + inner + ")"
-        if isinstance(value, dict):
-            return "{" + ", ".join(
-                "%s: %s" % (self.to_repr(k), self.to_repr(v))
-                for k, v in value.items()) + "}"
-        if isinstance(value, set):
-            if not value:
-                return "set()"
-            return "{" + ", ".join(self.to_repr(v) for v in value) + "}"
-        return repr(value)
+        # A container that (transitively) contains itself prints
+        # a placeholder for the inner occurrence, like CPython:
+        # x = []; x.append(x); repr(x) == "[[...]]".  The guard
+        # is per-thread and spans interpreted __repr__ calls, so
+        # a list holding an object whose __repr__ shows the list
+        # again is covered too.  Sibling occurrences are not
+        # affected: the id leaves the set when the outer repr
+        # finishes.
+        active = getattr(self._tls, "repr_active", None)
+        if active is None:
+            active = set()
+            self._tls.repr_active = active
+        if id(value) in active:
+            if isinstance(value, list):
+                return "[...]"
+            if isinstance(value, tuple):
+                return "(...)"
+            return "{...}"
+        active.add(id(value))
+        try:
+            if isinstance(value, list):
+                # List comprehensions, not genexps: at the
+                # nested self-hosting level a genexp element
+                # runs on its own thread, where the per-thread
+                # repr guard above would not see this container.
+                return "[" + ", ".join([self.to_repr(v)
+                                        for v in value]) + "]"
+            if isinstance(value, tuple):
+                inner = ", ".join([self.to_repr(v) for v in value])
+                if len(value) == 1:
+                    inner += ","
+                return "(" + inner + ")"
+            if isinstance(value, dict):
+                return "{" + ", ".join([
+                    "%s: %s" % (self.to_repr(k), self.to_repr(v))
+                    for k, v in value.items()]) + "}"
+            if isinstance(value, (set, frozenset)):
+                if not value:
+                    return "set()" if isinstance(value, set) \
+                        else "frozenset()"
+                inner = "{" + ", ".join([self.to_repr(v)
+                                         for v in value]) + "}"
+                return inner if isinstance(value, set) \
+                    else "frozenset(%s)" % inner
+            return repr(value)
+        finally:
+            active.discard(id(value))
 
     # -- dataclasses ------------------------------------------------------------
     # Implemented against the interpreted object model because the
@@ -10400,9 +10895,20 @@ def make_builtins(interp):
                 return False
             raise
 
-    def _vars(obj=None):
-        if obj is None:
-            raise TypeError("vars() without arguments is not supported")
+    def _globals():
+        return interp.current_globals()
+
+    def _locals():
+        return interp.current_locals()
+
+    def _vars(*args):
+        if len(args) > 1:
+            raise TypeError("vars expected at most 1 argument, "
+                            "got %d" % len(args))
+        if not args:
+            # vars() without arguments is locals(), like CPython.
+            return interp.current_locals()
+        obj = args[0]
         if isinstance(obj, PyInstance):
             if not obj.cls.has_dict:
                 raise TypeError("vars() argument must have __dict__")
@@ -10413,9 +10919,14 @@ def make_builtins(interp):
             return obj.env.vars
         return vars(obj)
 
-    def _dir(obj=None):
-        if obj is None:
-            raise TypeError("dir() without arguments is not supported")
+    def _dir(*args):
+        if len(args) > 1:
+            raise TypeError("dir expected at most 1 argument, "
+                            "got %d" % len(args))
+        if not args:
+            # dir() without arguments lists the local names.
+            return sorted(interp.current_locals())
+        obj = args[0]
         if isinstance(obj, PyInstance):
             names = set(obj.dict.keys())
             for cls in obj.cls.mro():
@@ -10542,30 +11053,79 @@ def make_builtins(interp):
             if method is not None:
                 return interp.iterate(interp.call_value(
                     interp.bind_maybe(method, value), [], {}, None), None)
-            return iter(list(reversed(_items(value))))
+            # The sequence protocol: __len__ + __getitem__ with
+            # descending indices, bounded by the length taken
+            # now (an __iter__-only object is not reversible,
+            # like CPython).
+            if value.cls.lookup("__len__") is not None and \
+                    value.cls.lookup("__getitem__") is not None:
+                length = _len(value)
+                if not isinstance(length, int):
+                    raise TypeError(
+                        "%r object cannot be interpreted as an "
+                        "integer" % type(length).__name__)
+                if length < 0:
+                    raise ValueError("__len__() should return >= 0")
+
+                def descending():
+                    index = length - 1
+                    while index >= 0:
+                        yield interp.get_item(value, index, None)
+                        index -= 1
+
+                return descending()
+            raise TypeError("%r object is not reversible"
+                            % value.cls.name)
         return reversed(value)
+
+    def _eval_env(globals_dict, locals_dict):
+        """Env + scope for eval/exec: with no dicts given, the
+        caller's globals and locals, like CPython."""
+        env = Env()
+        if globals_dict is None and locals_dict is None:
+            caller_globals = interp.current_globals()
+            caller_locals = interp.current_locals()
+            env.vars.update(caller_globals)
+            env.vars.update(caller_locals)
+            return env, caller_globals, dict(caller_locals), \
+                caller_locals
+        if globals_dict:
+            env.vars.update(globals_dict)
+        if locals_dict:
+            env.vars.update(locals_dict)
+        scope_globals = globals_dict if globals_dict is not None \
+            else interp.current_globals()
+        scope_locals = locals_dict if locals_dict is not None \
+            else scope_globals
+        return env, scope_globals, scope_locals, None
 
     def _evaluate_builtin(source, globals_dict=None, locals_dict=None):
         # Interpreted by Pyroboros itself, never by the host evaluator.
-        env = Env()
-        if globals_dict:
-            env.vars.update(globals_dict)
-        if locals_dict:
-            env.vars.update(locals_dict)
+        env, scope_globals, scope_locals, _live = _eval_env(
+            globals_dict, locals_dict)
         tree = parse(source, "<eval>")
-        if len(tree.body) == 1 and tree.body[0].kind == "expr":
-            return interp.evaluate(tree.body[0].value, env)
-        return interp.exec_body(tree.body, env)
+        interp._push_scope(scope_globals, scope_locals)
+        try:
+            if len(tree.body) == 1 and tree.body[0].kind == "expr":
+                return interp.evaluate(tree.body[0].value, env)
+            return interp.exec_body(tree.body, env)
+        finally:
+            interp._pop_scope()
 
     def _execute_builtin(source, globals_dict=None, locals_dict=None):
-        env = Env()
-        if globals_dict:
-            env.vars.update(globals_dict)
-        if locals_dict:
-            env.vars.update(locals_dict)
-        interp.exec_body(parse(source, "<exec>").body, env)
+        env, scope_globals, scope_locals, live_locals = _eval_env(
+            globals_dict, locals_dict)
+        interp._push_scope(scope_globals, scope_locals)
+        try:
+            interp.exec_body(parse(source, "<exec>").body, env)
+        finally:
+            interp._pop_scope()
         if globals_dict is not None:
             globals_dict.update(env.vars)
+        elif live_locals is scope_globals:
+            # Module-level exec: assignments land in the live
+            # module dict and are visible afterwards.
+            live_locals.update(env.vars)
         return None
 
     _TYPE_WRAPPERS.update({
@@ -10605,6 +11165,7 @@ def make_builtins(interp):
         "id": id, "hash": lambda value: interp.hash_value(value),
         "format": format, "ascii": ascii,
         "vars": _vars, "dir": _dir,
+        "globals": _globals, "locals": _locals,
         "setattr": lambda obj, name, value:
             interp.set_attr(obj, name, value, None),
         "delattr": lambda obj, name: interp.del_attr(obj, name, None),
@@ -10744,7 +11305,11 @@ def repl():
             continue
         try:
             tree = parse(source, "<stdin>")
-            result = interp.exec_body(tree.body, env)
+            interp._push_scope(env.vars, env.vars)
+            try:
+                result = interp.exec_body(tree.body, env)
+            finally:
+                interp._pop_scope()
             if result is not None:
                 print(interp.to_repr(result))
         except (_Raise, PyroborosError) as exc:

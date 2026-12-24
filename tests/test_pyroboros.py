@@ -4095,6 +4095,175 @@ except* make(1, ValueError):
 except* make(2, TypeError):
     print("T handler")
 """,
+    # f-string debug "=" (repr by default, the expression text
+    # as written), conversions/specs after it, strings with
+    # braces/colons inside a field
+    """
+x = "hi"
+w = 6
+def f(a=0):
+    return a
+print(f"{x=}|{x = }|{ x=}|{x=!r}|{x=:>6}|{x=:}|{x==x}")
+print(f"{f(a=1)=}|{'a:b'} {'a!r'} {'}'}")
+print(f"{ {'a': 1}= }|{x=:{w}}")
+""",
+    # trailing-dot floats and starred for/comprehension targets
+    """
+print(5., .5, 5.e2, 5.j, 1 .real, 5..real)
+for a, *b in [(1, 2, 3), (4,)]:
+    print(a, b)
+for *a, b in [(1, 2, 3)]:
+    print(a, b)
+print([(a, b) for a, *b in [(1, 2, 3)]])
+def f():
+    out = []
+    for a, *b in [(1, 2, 3)]:
+        out.append((a, b))
+    return out, [x for *x, y in [(1, 2, 3)]]
+print(f())
+""",
+    # "in" through __iter__ / the __getitem__ sequence
+    # protocol, element __eq__ honoured in containers, and
+    # identity counting as equal (nan)
+    """
+class C:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, other):
+        return isinstance(other, C) and self.v == other.v
+    def __hash__(self):
+        return hash(self.v)
+class ByIter:
+    def __iter__(self):
+        return iter([C(1), C(2)])
+class ByGetitem:
+    def __getitem__(self, i):
+        if i >= 2:
+            raise IndexError
+        return C(i + 10)
+print(C(2) in ByIter(), C(3) in ByIter())
+print(C(11) in ByGetitem(), C(99) in ByGetitem())
+print(C(1) in [C(1)], C(1) in (C(1),), C(1) in {C(1)},
+      C(1) in {C(1): "x"}, C(2) not in [C(1)])
+nan = float("nan")
+print(nan in [nan], nan == nan)
+for make in (lambda: 1 in 2, lambda: [] in {}):
+    try:
+        make()
+    except TypeError as e:
+        print("te", e)
+""",
+    # recursive containers repr with CPython's placeholders;
+    # siblings are not placeholders
+    """
+x = []
+x.append(x)
+print(x, repr(x))
+d = {}
+d["s"] = d
+print(d)
+t = ([],)
+t[0].append(t)
+print(t)
+y = [1]
+print([y, y], frozenset(), frozenset([1]))
+class R:
+    def __repr__(self):
+        return "R(" + repr(self.x) + ")"
+r = R()
+r.x = [r]
+print(r)
+""",
+    # globals()/locals()/vars()/dir() and eval/exec seeing
+    # the caller's scope by default
+    """
+x = 10
+print(globals()["x"], locals() is globals())
+globals()["y"] = 20
+print(y)
+def f(a):
+    b = a + 1
+    print(sorted(locals()), locals()["b"], globals()["x"],
+          sorted(vars()), dir())
+    return eval("x + b"), sorted(eval("locals()"))
+print(f(1))
+class C:
+    v = 1
+    print("class", locals().get("v"), globals()["x"])
+exec("z = x + 5")
+print(z, eval("x + 1"))
+""",
+    # reflected comparisons, container equality/ordering
+    # with interpreted __eq__/__lt__, set subset comparisons
+    """
+class A:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, other):
+        return isinstance(other, A) and self.v == other.v
+    def __lt__(self, other):
+        return self.v < other.v
+    def __hash__(self):
+        return hash(self.v)
+class B:
+    def __eq__(self, other):
+        return NotImplemented
+print(1 == A(1), B() == A(1), A(1) in [B()])
+print([A(1)] == [A(1)], (A(1),) == (A(1),),
+      {A(1): 2} == {A(1): 2}, {A(1)} == {A(1)})
+print([A(1), A(2)] < [A(1), A(3)], [1] < [1, 0],
+      {1, 2} < {1, 2, 3}, {1, 2} <= {1, 2}, {1, 2} > {1})
+class Plain:
+    pass
+try:
+    print(Plain() < 1)
+except TypeError as e:
+    print("te", e)
+""",
+    # reversed() over the __len__/__getitem__ sequence
+    # protocol (bounded by the length), and not-reversible
+    # errors for __iter__-only objects
+    """
+class Seq:
+    def __len__(self):
+        return 3
+    def __getitem__(self, i):
+        return i * 10
+print(list(reversed(Seq())))
+class IterOnly:
+    def __iter__(self):
+        return iter([1, 2])
+try:
+    print(list(reversed(IterOnly())))
+except TypeError as e:
+    print("te", e)
+""",
+    # locals() shows free variables and the __class__ cell;
+    # a genexp's locals are ".0", its targets and free vars
+    """
+def outer():
+    count = 0
+    def inc():
+        nonlocal count
+        count += 1
+        return count, sorted(locals())
+    print(inc())
+    print(sorted(locals()), locals()["count"])
+outer()
+class C:
+    def m(self):
+        print(sorted(locals()))
+        return super()
+C().m()
+def f():
+    y = 1
+    print(list((y, sorted(locals())) for i in range(1)))
+    def gen():
+        n = 5
+        yield sorted(locals())
+    print(list(gen()))
+f()
+""",
 ]
 
 
@@ -4121,6 +4290,20 @@ class ErrorTests(unittest.TestCase):
     def test_uncaught_exception(self):
         with self.assertRaises(pyroboros._Raise):
             pyroboros.run_source("raise ValueError('boom')")
+
+    def test_starred_target_syntax_errors(self):
+        for source in ("for *a in [(1,)]:\n    pass",
+                       "a, *b, *c = (1, 2, 3)",
+                       "print([x for *x in [(1,)]])"):
+            with self.subTest(source=source):
+                with self.assertRaises(pyroboros.PyroborosError):
+                    pyroboros.run_source(source)
+
+    def test_invalid_decimal_literal(self):
+        for source in ("print(1abc)", "print(1.real)"):
+            with self.subTest(source=source):
+                with self.assertRaises(pyroboros.PyroborosError):
+                    pyroboros.run_source(source)
 
     def test_traceback_through_calls(self):
         source = ("def inner():\n"
