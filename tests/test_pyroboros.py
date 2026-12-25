@@ -4095,6 +4095,271 @@ except* make(1, ValueError):
 except* make(2, TypeError):
     print("T handler")
 """,
+    # except* on the bytecode VM: dispatch inside a function
+    # splits, collects handler-raised exceptions, runs the
+    # finally once at the end; sys.exception() is the subgroup
+    """
+import sys
+def f(n):
+    try:
+        raise ExceptionGroup("g", [ValueError(n), TypeError(n + 1),
+                                   KeyError(n + 2)])
+    except* ValueError as e:
+        print("V", e.exceptions, sys.exception() is e)
+        raise RuntimeError("r")
+    except* TypeError as e:
+        print("T", e.exceptions)
+    finally:
+        print("fin")
+    return "ret"
+try:
+    print(f(1))
+except BaseExceptionGroup as e:
+    print("outer", repr(e.message), e.exceptions)
+def g():
+    try:
+        raise ValueError(9)
+    except* TypeError:
+        print("no")
+    else:
+        print("else")
+    finally:
+        print("fin2")
+try:
+    g()
+except ValueError as e:
+    print("plain", e)
+def h():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        raise
+    except* TypeError:
+        print("T handled")
+try:
+    h()
+except BaseExceptionGroup as e:
+    print("bare", e.message, e.exceptions)
+""",
+    # except* handler names declared global/nonlocal/cell are
+    # bound and deleted in that namespace on the VM too
+    """
+ge = "before"
+def use_global():
+    global ge
+    try:
+        raise ExceptionGroup("g", [ValueError(1)])
+    except* ValueError as ge:
+        print("global in", ge.exceptions)
+    try:
+        print("global after", ge)
+    except NameError:
+        print("global deleted")
+use_global()
+try:
+    print("module ge", ge)
+except NameError:
+    print("module ge deleted")
+def outer():
+    e = "outer-before"
+    def inner():
+        nonlocal e
+        try:
+            raise ExceptionGroup("g", [TypeError(2)])
+        except* TypeError as e:
+            print("nonlocal in", e.exceptions)
+        try:
+            print("nonlocal after", e)
+        except NameError:
+            print("nonlocal deleted")
+    inner()
+    try:
+        print("outer e", e)
+    except NameError:
+        print("outer e deleted")
+outer()
+def cell_case():
+    fns = []
+    try:
+        raise ExceptionGroup("g", [ValueError(3)])
+    except* ValueError as e:
+        fns.append(lambda: e)
+        print("cell in", fns[0]().exceptions)
+    try:
+        print(fns[0]())
+    except NameError:
+        print("cell deleted")
+cell_case()
+""",
+    # nested except*, a loop with break and a with block raising
+    # inside an except* handler, all on the VM
+    """
+def nested():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        for i in range(5):
+            if i == 2:
+                break
+            print("loop", i)
+        try:
+            raise ExceptionGroup("h", [KeyError(3), OSError(4)])
+        except* KeyError as e:
+            print("nested K", e.exceptions)
+            raise RuntimeError("from nested")
+    except* TypeError:
+        print("T")
+try:
+    nested()
+except BaseExceptionGroup as e:
+    print("nested outer", repr(e.message), e.exceptions)
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        print("exit", args[0].__name__ if args[0] else None)
+        return False
+def with_case():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        with CM():
+            raise KeyError(9)
+    except* TypeError:
+        print("T2")
+try:
+    with_case()
+except BaseException as e:
+    print("with outer", type(e).__name__,
+          getattr(e, "exceptions", e))
+""",
+    # handler types evaluated interleaved on the VM (even once
+    # nothing remains), sys.exception() while evaluating, and
+    # the validation / bad-name errors propagating plain
+    """
+import sys
+def make(n, exc_type):
+    print("eval", n, type(sys.exception()).__name__,
+          getattr(sys.exception(), "exceptions", sys.exception()))
+    return exc_type
+def eval_case():
+    try:
+        raise ExceptionGroup("g", [ValueError(1)])
+    except* make(1, ValueError):
+        print("V")
+    except* make(2, TypeError):
+        print("T")
+    except* make(3, KeyError):
+        print("K")
+eval_case()
+def bad_type():
+    try:
+        raise ExceptionGroup("g", [ValueError(1)])
+    except* ExceptionGroup:
+        print("no")
+try:
+    bad_type()
+except TypeError as e:
+    print("bad type", e, type(e.__context__).__name__)
+def bad_eval():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        print("V handled")
+    except* undefined_name:
+        print("no")
+try:
+    bad_eval()
+except NameError as e:
+    print("bad eval", type(e.__context__).__name__,
+          e.__context__.exceptions)
+""",
+    # yield/await inside except* handlers on the VM: throw and
+    # close into a handler collect like CPython, an async
+    # handler raising after an await is collected too
+    """
+def gen():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2)])
+    except* ValueError:
+        yield "in V"
+        print("after yield")
+    except* TypeError:
+        print("T handler")
+    print("gen end")
+g = gen()
+print(next(g))
+try:
+    g.throw(RuntimeError("thrown"))
+except BaseException as e:
+    print("throw out", type(e).__name__,
+          getattr(e, "exceptions", e))
+g = gen()
+print(next(g))
+g.close()
+print("closed")
+import asyncio
+async def amain():
+    try:
+        raise ExceptionGroup("g", [ValueError(1), TypeError(2),
+                                   KeyError(3)])
+    except* ValueError:
+        await asyncio.sleep(0)
+        raise RuntimeError("async r")
+    except* TypeError:
+        await asyncio.sleep(0)
+        print("async T")
+    print("async end")
+try:
+    asyncio.run(amain())
+except BaseExceptionGroup as e:
+    print("async outer", e.exceptions)
+""",
+    # except* repeated in a loop and under recursion on the VM,
+    # the finally seeing the combined remainder, and a
+    # handler-raised exception chaining from its subgroup
+    """
+import sys
+def loop_case():
+    for n in range(3):
+        try:
+            raise ExceptionGroup("g", [ValueError(n)])
+        except* ValueError as e:
+            print("iter", e.exceptions)
+loop_case()
+def rec(n):
+    try:
+        if n:
+            rec(n - 1)
+        raise ExceptionGroup("g", [ValueError(n)])
+    except* ValueError as e:
+        print("rec", n, e.exceptions)
+rec(2)
+def fin_case():
+    try:
+        try:
+            raise ExceptionGroup("g", [ValueError(1),
+                                       TypeError(2)])
+        except* ValueError:
+            print("V")
+    finally:
+        print("fin sys", type(sys.exception()).__name__,
+              sys.exception().exceptions)
+try:
+    fin_case()
+except BaseExceptionGroup as e:
+    print("fin outer", e.exceptions)
+def chain_case():
+    try:
+        raise ExceptionGroup("g", [ValueError(1)])
+    except* ValueError as e:
+        raise RuntimeError("r")
+try:
+    chain_case()
+except RuntimeError as e:
+    print("chain", type(e.__context__).__name__,
+          e.__context__.exceptions)
+""",
     # f-string debug "=" (repr by default, the expression text
     # as written), conversions/specs after it, strings with
     # braces/colons inside a field
@@ -4488,6 +4753,35 @@ class BytecodeTests(unittest.TestCase):
             "    return result\n"
             "print(run(1), run(5))\n")
         self.assertIsNotNone(env.vars["run"]._code)
+
+    def test_except_star_uses_bytecode(self):
+        env = pyroboros.run_source(
+            "def run(n):\n"
+            "    try:\n"
+            "        raise ExceptionGroup('g', [ValueError(n),\n"
+            "                                   TypeError(n)])\n"
+            "    except* ValueError as e:\n"
+            "        result = e.exceptions\n"
+            "    except* TypeError:\n"
+            "        pass\n"
+            "    return result\n"
+            "def gen():\n"
+            "    try:\n"
+            "        raise ExceptionGroup('g', [ValueError(1)])\n"
+            "    except* ValueError:\n"
+            "        yield 'in handler'\n"
+            "import asyncio\n"
+            "async def amain():\n"
+            "    try:\n"
+            "        raise ExceptionGroup('g', [ValueError(1)])\n"
+            "    except* ValueError:\n"
+            "        await asyncio.sleep(0)\n"
+            "    return 'done'\n"
+            "print(run(1), list(gen()), asyncio.run(amain()))\n")
+        for name in ("run", "gen", "amain"):
+            self.assertIsNotNone(env.vars[name]._code)
+            self.assertIsNot(env.vars[name]._code,
+                             pyroboros._CODE_UNSET)
 
     def test_imports_and_global_nonlocal_use_bytecode(self):
         env = pyroboros.run_source(

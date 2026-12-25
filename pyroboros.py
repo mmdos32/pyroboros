@@ -24,7 +24,7 @@ import types
 import warnings
 import weakref
 
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -2310,7 +2310,17 @@ def _captured_names(body, local_names):
 # elements, and an async generator expression is a lazy
 # bytecode body driven as an async generator, its outermost
 # iterable and __aiter__/iter() evaluated eagerly like
-# CPython.  Anything outside the subset -- star imports,
+# CPython.  except* compiles too: the dispatch state (the
+# remaining group, handled leaves, exceptions collected from
+# handler bodies) lives in a hidden slot, each handler type
+# is bytecode evaluated with the previous matched subgroup
+# (or the original) as the handled exception, the split
+# reuses the evaluator's group helpers, and an armed handler
+# entry on the handler stack collects whatever its body
+# raises -- a bare raise merges its subgroup back -- so the
+# remaining handlers still run and only the final combined
+# raise crosses the finally entry below, like CPython.
+# Anything outside the subset -- star imports,
 # await/async-for/async-with outside an async body -- falls
 # back to the tree-walking evaluator unchanged, so semantics
 # never depend on the VM being complete.
@@ -2401,6 +2411,12 @@ _OP_AWAIT = 78
 _OP_GET_AITER = 79
 _OP_ASYNC_FOR_ITER = 80
 _OP_SET_HANDLER_BINDING = 81
+_OP_EXC_STAR_BEGIN = 82
+_OP_EXC_STAR_PUSH = 83
+_OP_EXC_STAR_SPLIT = 84
+_OP_EXC_STAR_ARM = 85
+_OP_EXC_STAR_DONE = 86
+_OP_EXC_STAR_FINISH = 87
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -2946,11 +2962,9 @@ class _BytecodeCompiler:
         self.emit(_OP_POP, None, line)
 
     def stmt_try(self, node):
-        if any(getattr(handler, "star", False)
-               for handler in node.handlers):
-            # except* splits the group across several handlers;
-            # the tree-walker runs it for now (like star imports).
-            raise _VMUnsupported()
+        # The parser enforces all-star or no-star handlers.
+        is_star = bool(node.handlers) and \
+            getattr(node.handlers[0], "star", False)
         line = node.line
         has_finally = bool(node.finalbody)
         pending_slot = self.alloc_slot(".pending") \
@@ -2987,7 +3001,13 @@ class _BytecodeCompiler:
                 self.stmt(stmt)
         jump_end = self.emit(_OP_JUMP, 0, line)
         end_jumps = []
-        if node.handlers:
+        if node.handlers and is_star:
+            self.patch(setup_except, self.here())
+            self._dispatch_except_star(node, has_finally,
+                                       finally_frame,
+                                       finally_normal,
+                                       end_jumps, line)
+        elif node.handlers:
             self.patch(setup_except, self.here())
             exc_slot = self.alloc_slot(".exc")
             orig_slot = self.alloc_slot(".orig")
@@ -3014,17 +3034,7 @@ class _BytecodeCompiler:
                     # exits, like CPython.  The descriptor carries
                     # enough for the VM to delete it on every exit
                     # path, including exception unwinding.
-                    if handler.name in self.global_names:
-                        binding = (-1, "global", handler.name)
-                    elif handler.name in self.nonlocal_names:
-                        binding = (-1, "nonlocal", handler.name)
-                    elif handler.name in self.cell_names:
-                        binding = (-1, "cell", handler.name)
-                    elif handler.name in self.slot_of:
-                        binding = (self.slot_of[handler.name],
-                                   "local", handler.name)
-                    else:
-                        raise _VMUnsupported()
+                    binding = self._handler_binding(handler.name)
                     self.emit(_OP_LOAD_FAST, exc_slot, handler.line)
                     self.store_name(handler.name, handler.line)
                 else:
@@ -3067,6 +3077,85 @@ class _BytecodeCompiler:
         for index in end_jumps:
             if not has_finally:
                 self.patch(index, self.here())
+
+    def _handler_binding(self, name):
+        """Where an except/except* handler name is bound (and
+        deleted from on every exit path), like CPython."""
+        if name in self.global_names:
+            return (-1, "global", name)
+        if name in self.nonlocal_names:
+            return (-1, "nonlocal", name)
+        if name in self.cell_names:
+            return (-1, "cell", name)
+        if name in self.slot_of:
+            return (self.slot_of[name], "local", name)
+        raise _VMUnsupported()
+
+    def _dispatch_except_star(self, node, has_finally,
+                              finally_frame, finally_normal,
+                              end_jumps, line):
+        """Compile the except* dispatch the unwind landed on.
+
+        The value stack holds the original exception wrapper,
+        then its value; EXC_STAR_BEGIN folds them into the
+        dispatch state in a hidden slot.  Each handler type is
+        evaluated (and validated) in turn -- even once nothing
+        remains -- with the previous matched subgroup (or the
+        original) as the handled exception; a matched handler
+        body runs under an armed handler-stack entry that
+        collects whatever it raises, so the remaining handlers
+        still run, exactly like the tree-walker's
+        handle_exception_star.  Only EXC_STAR_FINISH's combined
+        raise crosses the finally entry still on the stack
+        below, so the finally body runs once, at the end."""
+        state_slot = self.alloc_slot(".excstar")
+        matched_slot = self.alloc_slot(".matched")
+        self.emit(_OP_EXC_STAR_BEGIN, state_slot, line)
+        for handler in node.handlers:
+            self.emit(_OP_EXC_STAR_PUSH, state_slot, handler.line)
+            self.expr(handler.type)
+            self.emit(_OP_EXC_STAR_SPLIT,
+                      (state_slot, matched_slot), handler.line)
+            no_match = self.emit(_OP_POP_JUMP_IF_FALSE, 0,
+                                 handler.line)
+            if handler.name:
+                binding = self._handler_binding(handler.name)
+                self.emit(_OP_LOAD_FAST, matched_slot,
+                          handler.line)
+                self.store_name(handler.name, handler.line)
+            else:
+                binding = (-1, None, None)
+            self.emit(_OP_SET_HANDLER_BINDING, binding,
+                      handler.line)
+            # Arm the entry: an exception in the body is
+            # collected and dispatch resumes at the next
+            # handler, skipping the normal-exit cleanup below
+            # (the unwind already popped the entry, deleted the
+            # handler name and recorded the handled leaves).
+            arm = self.emit(_OP_EXC_STAR_ARM, 0, handler.line)
+            if has_finally:
+                self.cleanups.append(finally_frame)
+            self.cleanups.append(("handler", binding,
+                                  handler.line))
+            for stmt in handler.body:
+                self.stmt(stmt)
+            self.cleanups.pop()
+            if has_finally:
+                self.cleanups.pop()
+            self.emit(_OP_EXC_STAR_DONE, state_slot, handler.line)
+            self.emit(_OP_POP_EXC, binding, handler.line)
+            next_handler = self.emit(_OP_JUMP, 0, handler.line)
+            self.patch(no_match, self.here())
+            self.emit(_OP_POP_EXC, (-1, None, None), handler.line)
+            self.patch(arm, self.here())
+            self.patch(next_handler, self.here())
+        self.emit(_OP_EXC_STAR_FINISH, state_slot, line)
+        if has_finally:
+            self.emit(_OP_POP_HANDLER, None, line)
+            end_jumps.append(self.emit(_OP_JUMP, finally_normal,
+                                       line))
+        else:
+            end_jumps.append(self.emit(_OP_JUMP, 0, line))
 
     def stmt_with(self, node, index):
         if index >= len(node.items):
@@ -6898,6 +6987,40 @@ class Interpreter:
         _mark_context_noted(combined)
         raise _Raise(combined)
 
+    def _record_star_handled(self, state, matched):
+        """Count a matched subgroup's leaves as handled, so the
+        remainder EXC_STAR_FINISH re-raises excludes them (a
+        bare raise skips this, merging them back)."""
+        leaves = []
+        self._group_leaves(matched, leaves)
+        for leaf in leaves:
+            state["handled"][id(leaf)] = \
+                state["handled"].get(id(leaf), 0) + 1
+
+    def _finish_exc_star(self, state):
+        """The end of an except* dispatch, mirroring
+        handle_exception_star: a non-group exception no handler
+        matched re-raises plain (the original wrapper, so its
+        traceback frames survive); otherwise the collected
+        handler exceptions plus the unhandled remainder raise
+        -- a single one plain, several as a group with an
+        empty message.  Returns when nothing is left."""
+        if not state["was_group"] and \
+                state["last_matched"] is None and \
+                not state["new"]:
+            raise state["orig"]
+        rest = self._prune_group(state["working"],
+                                 state["handled"])
+        elements = state["new"] + \
+            ([rest] if rest is not None else [])
+        if not elements:
+            return
+        if len(elements) == 1:
+            raise _Raise(elements[0])
+        combined = self._make_group("", elements)
+        _mark_context_noted(combined)
+        raise _Raise(combined)
+
     def exec_with(self, node, env, index, is_async=False):
         if index >= len(node.items):
             return self.exec_body(node.body, env)
@@ -7215,6 +7338,45 @@ class Interpreter:
                 self.exception_stack.pop()
                 self._delete_handler_binding(entry[1], slots, env)
                 continue
+            if kind == "star":
+                # except* dispatch.  Unarmed (evaluating or
+                # validating the handler type): propagate like a
+                # plain handler.  Armed (inside the handler
+                # body): collect the exception and resume at the
+                # next handler, like handle_exception_star -- a
+                # bare raise of the matched subgroup merges it
+                # back instead, and control flow / PyroborosError
+                # still propagate (the parser already forbids
+                # break/continue/return in an except* block).
+                _kind, binding, handled, state_slot, resume, \
+                    depth = entry
+                if resume is None:
+                    self._note_raised(exc, handled)
+                    self.exception_stack.pop()
+                    self._delete_handler_binding(binding, slots,
+                                                 env)
+                    continue
+                if isinstance(exc, (_Return, _Break, _Continue,
+                                    PyroborosError)):
+                    self.exception_stack.pop()
+                    self._delete_handler_binding(binding, slots,
+                                                 env)
+                    continue
+                bare = isinstance(exc, _Raise) and exc.bare and \
+                    exc.value is handled
+                if not bare:
+                    self._note_raised(exc, handled)
+                self.exception_stack.pop()
+                self._delete_handler_binding(binding, slots, env)
+                state = slots[state_slot]
+                if not bare:
+                    self._record_star_handled(state, handled)
+                    state["new"].append(
+                        exc.value if isinstance(exc, _Raise)
+                        else exc)
+                state["matched"] = None
+                del stack[depth:]
+                return resume
             if kind == "exc_stack":
                 if entry[1]:
                     # Raised in the finally body: it chains
@@ -7853,8 +8015,73 @@ class Interpreter:
                 handlers.append(("handler", arg[1], slots[arg[0]]))
             elif op == _OP_SET_HANDLER_BINDING:
                 entry = handlers[-1]
-                handlers[-1] = ("handler", arg, entry[2])
+                handlers[-1] = (entry[0], arg, entry[2]) + entry[3:]
                 _mark_context_noted(entry[2], False)
+            elif op == _OP_EXC_STAR_BEGIN:
+                # Unwind pushed the original wrapper, then its
+                # value.  A non-group exception is wrapped in a
+                # group with an empty message first, like
+                # handle_exception_star.
+                value = pop()
+                orig = pop()
+                was_group = _is_group_value(value)
+                working = value if was_group else \
+                    self._make_group("", [value])
+                _mark_context_noted(value, False)
+                slots[arg] = {
+                    "orig": orig, "original": value,
+                    "was_group": was_group, "working": working,
+                    "remaining": working, "handled": {},
+                    "new": [], "last_matched": None,
+                    "matched": None,
+                }
+            elif op == _OP_EXC_STAR_PUSH:
+                # While the handler type is evaluated the handled
+                # exception is the previous matched subgroup, or
+                # the original, like CPython.
+                state = slots[arg]
+                handled = state["last_matched"]
+                if handled is None:
+                    handled = state["original"]
+                self.exception_stack.append(handled)
+                handlers.append(("star", (-1, None, None),
+                                 handled, arg, None, len(stack)))
+            elif op == _OP_EXC_STAR_SPLIT:
+                state = slots[arg[0]]
+                exc_type = pop()
+                self._validate_except_star_type(
+                    exc_type, state["original"])
+                if state["remaining"] is None:
+                    push(False)
+                else:
+                    matched, remaining = self._split_group(
+                        state["remaining"], "type", exc_type)
+                    if matched is None:
+                        push(False)
+                    else:
+                        state["remaining"] = remaining
+                        state["last_matched"] = matched
+                        state["matched"] = matched
+                        slots[arg[1]] = matched
+                        _mark_context_noted(matched, False)
+                        self.exception_stack[-1] = matched
+                        entry = handlers[-1]
+                        handlers[-1] = (entry[0], entry[1], matched,
+                                        entry[3], entry[4],
+                                        entry[5])
+                        push(True)
+            elif op == _OP_EXC_STAR_ARM:
+                entry = handlers[-1]
+                handlers[-1] = (entry[0], entry[1], entry[2],
+                                entry[3], arg, len(stack))
+            elif op == _OP_EXC_STAR_DONE:
+                state = slots[arg]
+                self._record_star_handled(state, state["matched"])
+                state["matched"] = None
+            elif op == _OP_EXC_STAR_FINISH:
+                state = slots[arg]
+                slots[arg] = None
+                self._finish_exc_star(state)
             elif op == _OP_POP_EXC:
                 handlers.pop()
                 self.exception_stack.pop()

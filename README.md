@@ -33,12 +33,12 @@ Everything is hand-written in a single file, `pyroboros.py`:
    functions (`yield`/`yield from`), `async`/`await`
    (async functions and generators, `async for`/`async with`,
    async comprehensions and generator expressions),
-   `try`/`except`/`else`/`finally`, `with`, `del`,
+   `try`/`except`/`except*`/`else`/`finally`, `with`, `del`,
    imports, `global`/`nonlocal`, `match`, nested `def`/`lambda`/`class`,
    attributes, subscripts
    including `obj[key] += ...`, f-strings, ...) are translated
    once to bytecode and run on a stack machine with locals in numbered slots. Anything
-   outside the subset (star imports, `except*`, ...) falls back
+   outside the subset (star imports, ...) falls back
    to the tree-walking evaluator unchanged.
 
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.24.0
+## What works in v0.25.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -282,13 +282,25 @@ python3 pyroboros.py examples/demo.py
   expression is a lazy bytecode body whose outermost
   iterable and `iter()`/`__aiter__()` run eagerly like
   CPython (also fixed on the tree-walker, where
-  module-level genexps still run).
+  module-level genexps still run). `except*` runs on the VM
+  too: the dispatch state (remaining group, handled leaves,
+  exceptions collected from handler bodies) lives in a hidden
+  slot, each handler type is bytecode evaluated in turn --
+  even once nothing remains -- with the previous matched
+  subgroup (or the original) as the handled exception, and
+  an armed handler-stack entry collects whatever a handler
+  body raises (a bare `raise` merges its subgroup back), so
+  the remaining handlers still run and only the final
+  combined raise crosses the `finally`, exactly like
+  CPython; `yield`/`await` inside a handler, and
+  `throw()`/`close()`/cancellation into one, collect the
+  same way.
 
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
   covers a subset of functions; module-level code and
-  functions using `except*` or star imports still run on the
+  functions using star imports still run on the
   tree-walker, and each generator/async item still crosses a
   thread handoff.
 - Some CPython corner cases are still simplified (e.g. other host
@@ -297,7 +309,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-246 differential tests: every snippet must print exactly what CPython
+252 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
