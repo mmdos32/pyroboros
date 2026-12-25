@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.27.0
+## What works in v0.28.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -220,6 +220,37 @@ python3 pyroboros.py examples/demo.py
   huge int is hashed as an int, a non-int is a `TypeError`), and
   identity still counts as equal inside containers even when
   `__eq__` returns `False` for the object itself
+- Host-type subclassing like CPython: `class MyInt(int)`,
+  `class MyStr(str)`, `class MyList(list)`, `class MyDict(dict)`
+  (and `float`/`tuple`/`set`/`frozenset`/`bytes`/`bytearray`/
+  `complex`, plus solid library types such as
+  `collections.OrderedDict`, `decimal.Decimal` and
+  `datetime.datetime`) instances carry a real host value, so
+  construction (`MyInt("10", 16)`, `MyDict(a=1)`), arithmetic
+  and comparison (plain host results, `MyInt(5) + 1 == 6`),
+  methods (`MyStr("hi").upper()`, `MyList.append`, bound and
+  unbound), `len`/iteration/contains/subscripts (including
+  `__missing__`), in-place augmented assignment for the
+  mutable types (aliases see it, identity is kept), hashing
+  and dict/set membership (`{MyInt(5): "x"}[5]`), `str`/`repr`/
+  `format` (including `f"{MyInt(5):03d}"` and subclass-name
+  reprs like `OD({'a': 1})`), `match` class patterns
+  (`case MyInt(x)`), and `isinstance`/`issubclass` all behave
+  as CPython. User `__new__`/`__init__` combine with the host
+  type's exactly like CPython (`super().__new__(cls, v)`,
+  a list subclass whose `__init__` never calls
+  `super().__init__()` stays empty, extra `__new__` arguments
+  are kept), custom dunders win over the host slot (a
+  `__repr__`-only int subclass strs through it, a str
+  subclass does not; `__eq__` without `__hash__` is
+  unhashable; a dunder returning `NotImplemented` falls back
+  to the host slot), `__slots__` follows CPython (empty slots
+  on `int`, nonempty rejected for `int`/`tuple`/`bytes`
+  subtypes), host classmethods return the subclass
+  (`MyDict.fromkeys`, `MyInt.from_bytes`), and host type
+  constructors accept the instances (`collections.Counter`,
+  `math.sqrt`). The `__index__` protocol works too
+  (`[10, 20][obj]`, `range(obj)`)
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
 - A bytecode compiler + stack VM for plain functions in the
@@ -354,7 +385,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-282 differential tests: every snippet must print exactly what CPython
+292 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
