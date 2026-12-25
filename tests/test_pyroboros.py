@@ -4529,6 +4529,94 @@ def f():
     print(list(gen()))
 f()
 """,
+    # PEP 695 type parameters and type aliases (v0.26.0)
+    "type Alias = int\n"
+    "print(Alias, Alias.__value__, Alias.__name__, Alias.__module__, "
+    "Alias.__type_params__)",
+    "type L[T] = list[T]\n"
+    "print(L, L.__value__, L[int], L[int].__origin__, L[int].__args__, "
+    "L.__type_params__)",
+    "type Rec = list[Rec]\nprint(Rec.__value__)",
+    "type Bad = UndefinedName\nprint(Bad)\n"
+    "try:\n    print(Bad.__value__)\nexcept NameError as e:\n"
+    "    print('NameError', e)",
+    "def f[T: int, *Ts, **P](x: T, *a: *Ts, **k: P.kwargs) -> T:\n"
+    "    return x\n"
+    "print(f(3), f.__type_params__, f.__annotations__)\n"
+    "print(f.__type_params__[0].__bound__, "
+    "f.__type_params__[0].__constraints__)",
+    "def cf[T: (int, str)](x: T) -> T:\n    return x\n"
+    "print(cf.__type_params__[0].__constraints__, "
+    "cf.__type_params__[0].__bound__)",
+    "def g[T: UndefinedBound](x):\n    return x\n"
+    "print(g.__type_params__)\n"
+    "try:\n    print(g.__type_params__[0].__bound__)\n"
+    "except NameError as e:\n    print('NameError', e)",
+    "class C[T](list[T]):\n"
+    "    def m(self, x: T) -> T:\n        return x\n"
+    "    y: T\n"
+    "print(C.__type_params__, C.__orig_bases__, C.__bases__, "
+    "C.__annotations__)\n"
+    "print(C[int], C[int].__args__, C().m(5), isinstance(C(), list))",
+    "class C[T, *Ts, **P]:\n    pass\n"
+    "print(C.__type_params__, C.__orig_bases__, C.__parameters__)",
+    "class D[T]:\n    z = T\n"
+    "class E[T]:\n    def m(self):\n        return T\n"
+    "print(D.z, E().m())",
+    "class Outer[T]:\n"
+    "    def meth[U](self, x: U) -> U:\n        return x\n"
+    "print(Outer.__type_params__, Outer.meth.__type_params__, "
+    "Outer().meth(5))",
+    "class C[T]:\n    pass\n"
+    "class Sub(C[int]):\n    pass\n"
+    "class Sub2[T](C[T]):\n    pass\n"
+    "print(Sub.__type_params__, Sub.__orig_bases__, Sub.__bases__)\n"
+    "print(Sub2.__type_params__, Sub2.__orig_bases__, Sub2.__bases__, "
+    "Sub2[int])",
+    "from typing import Generic, TypeVar\n"
+    "T = TypeVar('T')\n"
+    "class Old(Generic[T]):\n    pass\n"
+    "class MyList(list[int]):\n    pass\n"
+    "print(Old.__bases__, Old.__orig_bases__, Old.__type_params__, "
+    "Old[int], Old.__parameters__)\n"
+    "print(MyList.__bases__, MyList.__orig_bases__, "
+    "isinstance(MyList(), list))",
+    "def outer():\n"
+    "    def inner[T](x: T) -> T:\n        return x\n"
+    "    class Box[T]:\n"
+    "        def get(self, x: T) -> T:\n            return x\n"
+    "    type Local = list[int]\n"
+    "    return inner(3), inner.__type_params__, Box[int], "
+    "Box().get('a'), Local.__value__\n"
+    "print(outer())",
+    # function annotations are evaluated and stored (v0.26.0)
+    "def pf(a: int, *args: str, b: float, **kw: bool) -> None:\n"
+    "    pass\n"
+    "print(pf.__annotations__, pf.__type_params__)",
+    "log = []\n"
+    "def mark(x):\n    log.append(x)\n    return int\n"
+    "def dec(fn):\n    log.append('apply')\n    return fn\n"
+    "@dec\n"
+    "def g[T](x: mark('ann') = mark('default')) -> mark('ret'):\n"
+    "    pass\n"
+    "print(log)",
+    "from __future__ import annotations\n"
+    "def f[T](x: T, y: list[int]) -> T:\n    return x\n"
+    "class C:\n    y: Undefined\n"
+    "print(f.__annotations__, f.__type_params__, C.__annotations__)",
+    "print(list[int], dict[str, int], set[str], tuple[int, ...], "
+    "type[int])",
+    "type Alias = int\n"
+    "class C[T]:\n    pass\n"
+    "for label, fn in [('alias-sub', lambda: Alias[int]), "
+    "('too-many', lambda: C[int, str]), "
+    "('call-alias', lambda: Alias(3)), "
+    "('isinstance-alias', lambda: isinstance(1, Alias)), "
+    "('isinstance-generic', lambda: isinstance(C(), C[int]))]:\n"
+    "    try:\n        fn()\n"
+    "    except TypeError as e:\n        print(label, e)\n"
+    "print(type(C[int]()).__name__, C[int] == C[int])",
+    "print(type(int))\ntype = 5\nprint(type)",
 ]
 
 
@@ -4708,6 +4796,16 @@ class ErrorTests(unittest.TestCase):
                 "    except* ValueError:\n        return 1\n",
                 "while True:\n    try:\n        pass\n"
                 "    except* ValueError:\n        break\n"):
+            with self.assertRaises(pyroboros.PyroborosError):
+                pyroboros.run_source(source)
+
+    def test_type_parameter_syntax_errors(self):
+        for source in (
+                "def q[T, T](x): pass\n",
+                "type X[T, T] = int\n",
+                "class K[T, T]: pass\n",
+                "def q[*Ts: int](x): pass\n",
+                "def q[**P: int](x): pass\n"):
             with self.assertRaises(pyroboros.PyroborosError):
                 pyroboros.run_source(source)
 
@@ -4907,6 +5005,21 @@ class BytecodeTests(unittest.TestCase):
         self.assertEqual(env.vars["make"]._code.cell_names,
                          ("count",))
         self.assertIsNotNone(env.vars["plain"]._code)
+
+    def test_generic_function_uses_bytecode(self):
+        env = pyroboros.run_source(
+            "def f[T](x: T) -> T:\n"
+            "    total = 0\n"
+            "    for i in range(x):\n"
+            "        total += i\n"
+            "    return total, T\n"
+            "def outer():\n"
+            "    def inner[T](x: T) -> T:\n"
+            "        return x + 1\n"
+            "    return inner(1), inner.__type_params__\n"
+            "print(f(4), outer())\n")
+        self.assertIsNotNone(env.vars["f"]._code)
+        self.assertIsNotNone(env.vars["outer"]._code)
 
     def test_traceback_line_through_bytecode(self):
         source = ("def inner(n):\n"

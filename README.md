@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.25.0
+## What works in v0.26.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -180,6 +180,31 @@ python3 pyroboros.py examples/demo.py
   locals are a snapshot including free variables and the
   `__class__` cell; `eval`/`exec` with no dicts see the
   caller's scope, like CPython)
+- PEP 695 type parameters and type aliases like CPython:
+  `type Alias = int`, `type L[T] = list[T]` (the value is lazy --
+  recursive aliases work, an undefined name only fails when
+  `__value__` is read, and it is cached), generic functions
+  (`def f[T: int, *Ts, **P](x: T, *a: *Ts, **k: P.kwargs) -> T`,
+  including `async def` and generic methods), and generic
+  classes (`class C[T](list[T])` implicitly inherits
+  `typing.Generic`, `__orig_bases__`/`__parameters__`/
+  `__type_params__` included, `C[int]` is a generic alias with
+  `__origin__`/`__args__` and CPython's argument-count check,
+  calling it builds an instance). Bounds and constraints
+  (`T: int`, `T: (int, str)`) are lazy too; the type-parameter
+  scope is visible to annotations, bases, the class body and
+  methods, but not to defaults or decorators, exactly like
+  CPython, and duplicate parameters or a bound on `*Ts`/`**P`
+  are `SyntaxError`s. Subscripting a subclass of a generic
+  class, old-style `Generic[T]` bases and `list[int]`-style
+  builtin aliases work too, and `type` stays usable as an
+  ordinary name. Function annotations are now evaluated and
+  stored in `__annotations__` (defaults first, then
+  annotations, like CPython), and
+  `from __future__ import annotations` stores them as strings.
+  Generic functions still run on the bytecode VM; a nested
+  generic class or a `type` statement inside a function keeps
+  that function on the tree-walker
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
 - A bytecode compiler + stack VM for plain functions in the
@@ -306,10 +331,15 @@ python3 pyroboros.py examples/demo.py
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, and `asdict()` does not deep-copy plain values).
+  PEP 695 type parameters/aliases are implemented in Pyroboros
+  itself (the host `typing` objects evaluate eagerly), so
+  `isinstance(T, typing.TypeVar)` and
+  `typing.get_origin(C[int])` do not recognise them yet --
+  `__origin__`/`__args__`/`__value__`/`__bound__` all work.
 
 ## Tests
 
-252 differential tests: every snippet must print exactly what CPython
+272 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

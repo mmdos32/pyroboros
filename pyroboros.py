@@ -21,10 +21,11 @@ import queue
 import sys
 import threading
 import types
+import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.25.0"
+VERSION = "0.26.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -602,6 +603,15 @@ class Parser:
                 return self.parse_import()
             if word == "from":
                 return self.parse_from_import()
+            if word == "type" and self._looks_like_type_alias():
+                self.advance()  # type
+                name = self.expect_name().value
+                type_params = self.parse_type_params() \
+                    if self.at_op("[") else []
+                self.expect_op("=")
+                return Node("typealias", tok.line, name=name,
+                            type_params=type_params,
+                            value=self.parse_expression())
         # Annotated assignment:  x: int = 1
         if (tok.kind == "NAME" and tok.value not in KEYWORDS
                 and self.peek(1).kind == "OP" and self.peek(1).value == ":"):
@@ -712,7 +722,7 @@ class Parser:
         self.expect_op("(")
         params = {"posonly": [], "args": [], "defaults": {},
                   "vararg": None, "kwonly": [], "kwdefaults": {},
-                  "kwarg": None}
+                  "kwarg": None, "annotations": {}}
         seen_star = False
         while not self.at_op(")"):
             if self.accept_op("/"):
@@ -720,14 +730,21 @@ class Parser:
                 params["args"] = []
             elif self.accept_op("**"):
                 params["kwarg"] = self.expect_name().value
+                if self.accept_op(":"):
+                    params["annotations"][params["kwarg"]] = \
+                        self.parse_expression()
             elif self.accept_op("*"):
                 seen_star = True
                 if self.peek().kind == "NAME":
                     params["vararg"] = self.advance().value
+                    if self.accept_op(":"):
+                        params["annotations"][params["vararg"]] = \
+                            self.parse_expression()
             else:
                 name = self.expect_name().value
                 if self.accept_op(":"):
-                    self.parse_expression()  # annotation
+                    params["annotations"][name] = \
+                        self.parse_expression()
                 default = None
                 if self.accept_op("="):
                     default = self.parse_expression()
@@ -744,20 +761,70 @@ class Parser:
         self.expect_op(")")
         return params
 
+    def parse_type_params(self):
+        """PEP 695 type parameter list: [T, U: bound, *Ts, **P].
+
+        Returns a list of (kind, name, bound node or None) with
+        kind "typevar", "typevartuple" or "paramspec".  A bound
+        that is a parenthesised tuple means constraints; the
+        evaluator tells the two apart by the node kind.
+        """
+        self.expect_op("[")
+        params = []
+        seen = set()
+        while not self.at_op("]"):
+            if self.accept_op("**"):
+                kind = "paramspec"
+                name = self.expect_name().value
+                bound = None
+                if self.at_op(":"):
+                    self.error("cannot use bound with ParamSpec")
+            elif self.accept_op("*"):
+                kind = "typevartuple"
+                name = self.expect_name().value
+                bound = None
+                if self.at_op(":"):
+                    self.error("cannot use bound with TypeVarTuple")
+            else:
+                kind = "typevar"
+                name = self.expect_name().value
+                if name in KEYWORDS:
+                    self.error("unexpected keyword %r" % name)
+                bound = None
+                if self.accept_op(":"):
+                    bound = self.parse_expression()
+            if name in seen:
+                self.error("duplicate type parameter %r" % name)
+            seen.add(name)
+            params.append((kind, name, bound))
+            if not self.accept_op(","):
+                break
+        self.expect_op("]")
+        if not params:
+            self.error("expected type parameters")
+        return params
+
     def parse_def(self, is_async=False):
         tok = self.advance()  # def
         name = self.expect_name().value
+        type_params = self.parse_type_params() \
+            if self.at_op("[") else []
         params = self.parse_params()
+        return_annotation = None
         if self.accept_op("->"):
-            self.parse_expression()  # return annotation
+            return_annotation = self.parse_expression()
         self.expect_op(":")
         body = self.parse_suite()
         return Node("def", tok.line, name=name, params=params, body=body,
-                    decorators=[], is_async=is_async)
+                    decorators=[], is_async=is_async,
+                    type_params=type_params,
+                    return_annotation=return_annotation)
 
     def parse_class(self):
         tok = self.advance()  # class
         name = self.expect_name().value
+        type_params = self.parse_type_params() \
+            if self.at_op("[") else []
         bases = []
         keywords = {}
         if self.accept_op("("):
@@ -774,7 +841,8 @@ class Parser:
         self.expect_op(":")
         body = self.parse_suite()
         return Node("class", tok.line, name=name, bases=bases, body=body,
-                    decorators=[], keywords=keywords)
+                    decorators=[], keywords=keywords,
+                    type_params=type_params)
 
     def parse_if(self):
         tok = self.advance()  # if / elif handled by caller recursion
@@ -988,6 +1056,33 @@ class Parser:
             return False
         return True
 
+    def _looks_like_type_alias(self):
+        # "type" is a soft keyword: type = 5, type(x), type[0] and
+        # type: int = 5 are ordinary code.  A type statement is
+        # type NAME = ... or type NAME[...] = ... only.
+        name = self.peek(1)
+        if name.kind != "NAME" or name.value in KEYWORDS:
+            return False
+        after = self.peek(2)
+        if after.kind == "OP" and after.value == "=":
+            return True
+        if after.kind == "OP" and after.value == "[":
+            depth = 0
+            idx = 2
+            while True:
+                tok = self.peek(idx)
+                if tok.kind in ("EOF", "NEWLINE"):
+                    return False
+                if tok.kind == "OP" and tok.value in ("(", "[", "{"):
+                    depth += 1
+                elif tok.kind == "OP" and tok.value in (")", "]", "}"):
+                    depth -= 1
+                    if depth == 0:
+                        nxt = self.peek(idx + 1)
+                        return nxt.kind == "OP" and nxt.value == "="
+                idx += 1
+        return False
+
     def parse_match(self):
         tok = self.advance()  # match
         subject = self.parse_expression_list()
@@ -1200,7 +1295,7 @@ class Parser:
             tok = self.advance()
             params = {"posonly": [], "args": [], "defaults": {},
                       "vararg": None, "kwonly": [], "kwdefaults": {},
-                      "kwarg": None}
+                      "kwarg": None, "annotations": {}}
             seen_star = False
             while not self.at_op(":"):
                 if self.accept_op("**"):
@@ -1754,7 +1849,8 @@ def parse(source, filename="<pyroboros>"):
 class Env:
     __slots__ = ("vars", "parent", "global_names", "nonlocal_names",
                  "is_comprehension", "local_names", "is_class",
-                 "qualname_prefix", "class_cell")
+                 "qualname_prefix", "class_cell",
+                 "future_annotations")
 
     def __init__(self, parent=None):
         self.vars = {}
@@ -1775,6 +1871,9 @@ class Env:
         # exists.  Methods read it as the implicit __class__
         # cell (zero-argument super() uses owner_class instead).
         self.class_cell = None
+        # from __future__ import annotations in this module:
+        # annotations are stored as strings, not evaluated.
+        self.future_annotations = False
 
     def root(self):
         env = self
@@ -1904,6 +2003,16 @@ def _analyze_scope(body, params):
             walk(value.decorators, in_comp)
             walk(list(value.params["defaults"].values()), in_comp)
             walk(list(value.params["kwdefaults"].values()), in_comp)
+            # Annotations run here (in the type-parameter scope
+            # for a generic def); a walrus in one binds here.
+            walk(list(value.params.get("annotations", {}).values()),
+                 in_comp)
+            walk(getattr(value, "return_annotation", None), in_comp)
+            return
+        if kind == "typealias":
+            # The value is lazy (its own scope); only the name
+            # binds here.
+            bound.add(value.name)
             return
         if kind == "class":
             bound.add(value.name)
@@ -2040,13 +2149,38 @@ def _collect_refs(value, comp_bound, subtract, out):
                       comp_bound, subtract, out)
         _collect_refs(list(value.params["kwdefaults"].values()),
                       comp_bound, subtract, out)
+        # Annotations read the type parameters (supplied by the
+        # type scope) plus whatever else they name here.
+        type_names = _type_param_names(value)
+        ann_refs = set()
+        _collect_refs(
+            list(value.params.get("annotations", {}).values()),
+            comp_bound, subtract, ann_refs)
+        _collect_refs(getattr(value, "return_annotation", None),
+                      comp_bound, subtract, ann_refs)
+        out.update(ann_refs - type_names)
         return
     if kind == "class":
         out.update(_class_free_names(value) - comp_bound)
         _collect_refs(value.decorators, comp_bound, subtract, out)
-        _collect_refs(value.bases, comp_bound, subtract, out)
+        # Bases and keyword values run in the type-parameter
+        # scope for a generic class.
+        type_names = _type_param_names(value)
+        base_refs = set()
+        _collect_refs(value.bases, comp_bound, subtract, base_refs)
         _collect_refs(list(getattr(value, "keywords", {}).values()),
-                      comp_bound, subtract, out)
+                      comp_bound, subtract, base_refs)
+        out.update(base_refs - type_names)
+        return
+    if kind == "typealias":
+        # The value is lazy, but it closes over this scope, so
+        # the names it reads (minus its own type parameters and
+        # its own name, which is bound by then) are references.
+        refs = set()
+        _collect_refs(value.value, comp_bound, subtract, refs)
+        refs.difference_update(_type_param_names(value))
+        refs.discard(value.name)
+        out.update(refs - comp_bound)
         return
     if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
         # Only the outermost iterable reads this scope; everything
@@ -2068,13 +2202,19 @@ def _collect_refs(value, comp_bound, subtract, out):
                   subtract, out)
 
 
+def _type_param_names(node):
+    return {name for _kind, name, _bound
+            in getattr(node, "type_params", None) or ()}
+
+
 def _free_names(node):
     """Names a def/lambda reads from an enclosing function scope."""
     local_names, global_names, nonlocal_names = _analyze_scope(
         node.body, node.params)
     refs = set()
     _collect_refs(node.body, frozenset(), (), refs)
-    return (refs - local_names - global_names) | nonlocal_names
+    return ((refs - local_names - global_names)
+            | nonlocal_names) - _type_param_names(node)
 
 
 def _class_free_names(node):
@@ -2083,7 +2223,8 @@ def _class_free_names(node):
         node.body, None)
     refs = set()
     _collect_refs(node.body, frozenset(), local_names, refs)
-    return (refs - global_names) | nonlocal_names
+    return ((refs - global_names)
+            | nonlocal_names) - _type_param_names(node)
 
 
 def _genexp_refs(node):
@@ -2183,6 +2324,17 @@ def _captured_names(body, local_names):
             # rest can be cells of this function.
             captured.update((_free_names(value) - comp_bound)
                             & local_names)
+            # Annotations run in this scope too (minus the type
+            # parameters, which the type scope supplies), so a
+            # local they name is a cell like a default's.
+            ann_refs = set()
+            _collect_refs(
+                list(value.params.get("annotations", {}).values()),
+                comp_bound, (), ann_refs)
+            _collect_refs(getattr(value, "return_annotation", None),
+                          comp_bound, (), ann_refs)
+            captured.update((ann_refs - _type_param_names(value)
+                             - comp_bound) & local_names)
             # Decorators and defaults run in this scope and may
             # hold lambdas of their own; the body is a new scope.
             walk(getattr(value, "decorators", []), comp_bound)
@@ -2809,6 +2961,10 @@ class _BytecodeCompiler:
         self.store_name(node.name, line)
 
     def stmt_class(self, node):
+        if getattr(node, "type_params", None):
+            # Bases/keywords read the type parameters, which
+            # only the tree-walker's type scope provides.
+            raise _VMUnsupported()
         line = node.line
         # Like stmt_def, and like the tree-walker: decorator
         # expressions top to bottom, then bases, then keyword
@@ -3613,7 +3769,7 @@ class _BytecodeCompiler:
             - targets
         params = {"posonly": [], "args": [".0"], "defaults": {},
                   "kwonly": [], "kwdefaults": {}, "vararg": None,
-                  "kwarg": None}
+                  "kwarg": None, "annotations": {}}
         sub = _BytecodeCompiler(params, targets, global_names,
                                 walrus - global_names,
                                 is_async=is_async)
@@ -4986,6 +5142,8 @@ class PyFunction:
         self.global_names = set()
         self.nonlocal_names = set()
         self.free_names = set()
+        self.annotations = {}
+        self.type_params = ()
         self._code = _CODE_UNSET
         self._vm_env = None
 
@@ -5002,6 +5160,8 @@ class PyFunction:
         bound.global_names = self.global_names
         bound.nonlocal_names = self.nonlocal_names
         bound.free_names = self.free_names
+        bound.annotations = self.annotations
+        bound.type_params = self.type_params
         bound._code = self._code
         bound._vm_env = self._vm_env
         return bound
@@ -5018,6 +5178,244 @@ class PyFunction:
 
     def __repr__(self):
         return "<function %s>" % self.name
+
+
+# -- PEP 695 type parameters and type aliases ------------------------------
+# Implemented in Pyroboros itself, like the dataclasses shim: the host
+# typing.TypeVar/TypeAliasType evaluate their bound/value eagerly (or
+# not at all -- the attributes are not writable), while CPython
+# evaluates a bound, constraints and an alias value lazily, in the
+# type-parameter scope, the first time they are read.  These classes
+# keep the unevaluated node plus the scope to evaluate it in.  The
+# _pyroboros_* markers let the interpreter recognise them even when
+# Pyroboros runs Pyroboros (where they are interpreted instances).
+
+
+class TypeVar:
+    _pyroboros_type_param = True
+    __module__ = "typing"
+    __covariant__ = False
+    __contravariant__ = False
+    __infer_variance__ = True
+
+    def __init__(self, name, bound_node, interp, env):
+        self.__name__ = name
+        self._bound_node = bound_node
+        self._interp = interp
+        self._env = env
+        self._bound_cache = _UNBOUND
+        self._constraints_cache = _UNBOUND
+
+    def _evaluate_bound(self):
+        node = self._bound_node
+        if node is None:
+            self._bound_cache = None
+            self._constraints_cache = ()
+        elif node.kind == "tuple":
+            # T: (int, str) -- constraints, no bound.
+            self._constraints_cache = tuple(
+                self._interp.evaluate(elt, self._env)
+                for elt in node.elts)
+            self._bound_cache = None
+        else:
+            self._bound_cache = self._interp.evaluate(node, self._env)
+            self._constraints_cache = ()
+
+    @property
+    def __bound__(self):
+        if self._bound_cache is _UNBOUND:
+            self._evaluate_bound()
+        return self._bound_cache
+
+    @property
+    def __constraints__(self):
+        if self._constraints_cache is _UNBOUND:
+            self._evaluate_bound()
+        return self._constraints_cache
+
+    def __repr__(self):
+        return self.__name__
+
+
+class TypeVarTuple:
+    _pyroboros_type_param = True
+    __module__ = "typing"
+    __bound__ = None
+    __constraints__ = ()
+    __covariant__ = False
+    __contravariant__ = False
+    __infer_variance__ = True
+
+    def __init__(self, name):
+        self.__name__ = name
+
+    def __repr__(self):
+        return self.__name__
+
+
+class _ParamSpecArgs:
+    def __init__(self, owner):
+        self._owner = owner
+
+    def __repr__(self):
+        return self._owner.__name__ + ".args"
+
+
+class _ParamSpecKwargs:
+    def __init__(self, owner):
+        self._owner = owner
+
+    def __repr__(self):
+        return self._owner.__name__ + ".kwargs"
+
+
+class ParamSpec:
+    _pyroboros_type_param = True
+    __module__ = "typing"
+    __bound__ = None
+    __constraints__ = ()
+    __covariant__ = False
+    __contravariant__ = False
+    __infer_variance__ = True
+
+    def __init__(self, name):
+        self.__name__ = name
+        self.args = _ParamSpecArgs(self)
+        self.kwargs = _ParamSpecKwargs(self)
+
+    def __repr__(self):
+        return self.__name__
+
+
+class TypeAliasType:
+    _pyroboros_type_alias = True
+    __slots__ = ("_name", "_module", "__type_params__",
+                 "_value_node", "_interp", "_env", "_value_cache")
+
+    def __init__(self, name, module, type_params, value_node,
+                 interp, env):
+        self._name = name
+        self._module = module
+        self.__type_params__ = type_params
+        self._value_node = value_node
+        self._interp = interp
+        self._env = env
+        self._value_cache = _UNBOUND
+
+    @property
+    def __name__(self):
+        return self._name
+
+    @property
+    def __module__(self):
+        return self._module
+
+    @property
+    def __value__(self):
+        if self._value_cache is _UNBOUND:
+            self._value_cache = self._interp.evaluate(
+                self._value_node, self._env)
+        return self._value_cache
+
+    @property
+    def __parameters__(self):
+        return self.__type_params__
+
+    def __getitem__(self, key):
+        if not self.__type_params__:
+            raise TypeError(
+                "Only generic type aliases are subscriptable")
+        return _PyGenericAlias(self, key)
+
+    def __repr__(self):
+        return self._name
+
+
+def _alias_origin_display(origin):
+    if isinstance(origin, PyClass):
+        module = origin.namespace.get("__module__", "__main__")
+        qualname = origin.namespace.get("__qualname__", origin.name)
+        return "%s.%s" % (module, qualname)
+    if isinstance(origin, TypeAliasType) or \
+            getattr(origin, "_pyroboros_type_alias", False):
+        return origin.__name__
+    if origin is _host_typing.Generic:
+        return "typing.Generic"
+    module = getattr(origin, "__module__", None)
+    qualname = getattr(origin, "__qualname__",
+                       getattr(origin, "__name__", None))
+    if module and qualname and module != "builtins":
+        return "%s.%s" % (module, qualname)
+    return qualname or repr(origin)
+
+
+def _generic_arg_display(arg):
+    if isinstance(arg, PyClass):
+        return _alias_origin_display(arg)
+    if isinstance(arg, PyInstance) and (
+            arg.cls.lookup("_pyroboros_type_param") is True or
+            arg.cls.lookup("_pyroboros_type_alias") is True):
+        # Nested level: the type parameter/alias is an
+        # interpreted instance; its name is in its dict.
+        return arg.dict.get("__name__") or arg.dict.get("_name") \
+            or repr(arg)
+    resolved = _resolve_type(arg)
+    if resolved is not arg:
+        return resolved.__name__
+    if isinstance(arg, type):
+        return _alias_origin_display(arg)
+    return repr(arg)
+
+
+def _generic_args_display(args):
+    return ", ".join(_generic_arg_display(arg) for arg in args)
+
+
+class _PyGenericAlias:
+    """C[int] for an interpreted generic class (or L[int] for a
+    generic type alias): __origin__/__args__ like types.GenericAlias,
+    repr like CPython (__main__.C[int], L[int])."""
+
+    _pyroboros_generic_alias = True
+
+    def __init__(self, origin, key):
+        self.__origin__ = origin
+        self.__args__ = key if isinstance(key, tuple) else (key,)
+
+    def __repr__(self):
+        return "%s[%s]" % (_alias_origin_display(self.__origin__),
+                           _generic_args_display(self.__args__))
+
+    def __eq__(self, other):
+        if isinstance(other, _PyGenericAlias):
+            return self.__origin__ is other.__origin__ and \
+                self.__args__ == other.__args__
+        if isinstance(other, types.GenericAlias):
+            return self.__origin__ is other.__origin__ and \
+                self.__args__ == other.__args__
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((id(self.__origin__), self.__args__))
+
+    def __getitem__(self, key):
+        raise TypeError("%s is not a generic class" % repr(self))
+
+    def __mro_entries__(self, bases):
+        return (self.__origin__,)
+
+
+def _is_type_alias(value):
+    return isinstance(value, TypeAliasType) or \
+        getattr(value, "_pyroboros_type_alias", False) is True or \
+        (isinstance(value, PyInstance) and
+         value.cls.lookup("_pyroboros_type_alias") is True)
+
+
+def _is_generic_alias(value):
+    return isinstance(value, (types.GenericAlias, _PyGenericAlias)) or \
+        (isinstance(value, PyInstance) and
+         value.cls.lookup("_pyroboros_generic_alias") is True)
 
 
 _MISSING = object()
@@ -5109,6 +5507,8 @@ class PyClass:
         self.namespace = namespace
         self.metaclass = metaclass
         self.is_metaclass = is_metaclass
+        self.type_params = ()
+        self.orig_bases = None
         self._subclasses = []
         self._full_mro = self._compute_mro()
         for value in namespace.values():
@@ -5281,7 +5681,11 @@ class PyClass:
         return tuple(self._full_mro)
 
     def __repr__(self):
-        return "<class '%s'>" % self.name
+        module = self.namespace.get("__module__", "__main__")
+        qualname = self.namespace.get("__qualname__", self.name)
+        if module == "builtins":
+            return "<class '%s'>" % qualname
+        return "<class '%s.%s'>" % (module, qualname)
 
 
 class PyInstance:
@@ -5510,7 +5914,8 @@ class _DataclassParams:
                    self.unsafe_hash, self.frozen))
 
 
-OBJECT_CLASS = PyClass("object", [], {})
+OBJECT_CLASS = PyClass("object", [], {"__module__": "builtins",
+                                      "__qualname__": "object"})
 OBJECT_CLASS.has_dict = False
 
 # ExceptionGroup / BaseExceptionGroup (PEP 654) as interpreted
@@ -5572,6 +5977,47 @@ _COMPARE_DUNDERS = {
     "==": "__eq__", "!=": "__ne__", "<": "__lt__", "<=": "__le__",
     ">": "__gt__", ">=": "__ge__",
 }
+
+
+
+def _annotation_source(node):
+    """Source text of an annotation, for __future__ annotations
+    (the parser keeps no spans, so this re-renders the node the
+    way CPython would have written it for ordinary annotations).
+    """
+    kind = node.kind
+    if kind == "name":
+        return node.id
+    if kind == "const":
+        return repr(node.value)
+    if kind == "attr":
+        return "%s.%s" % (_annotation_source(node.value), node.attr)
+    if kind == "subscript":
+        return "%s[%s]" % (_annotation_source(node.value),
+                           _annotation_source(node.slice))
+    if kind == "tuple":
+        inner = ", ".join(_annotation_source(elt)
+                          for elt in node.elts)
+        if len(node.elts) == 1:
+            inner += ","
+        return inner
+    if kind == "list":
+        return "[%s]" % ", ".join(
+            _annotation_source(elt) for elt in node.elts)
+    if kind == "binop":
+        return "%s %s %s" % (_annotation_source(node.left), node.op,
+                             _annotation_source(node.right))
+    if kind == "starred":
+        return "*" + _annotation_source(node.value)
+    if kind == "call":
+        args = [_annotation_source(arg) for arg in node.args]
+        args += ["%s=%s" % (name, _annotation_source(value))
+                 for name, value in node.kwargs if name]
+        return "%s(%s)" % (_annotation_source(node.func),
+                           ", ".join(args))
+    if kind == "unary":
+        return node.op + _annotation_source(node.operand)
+    return "..."
 
 
 class Interpreter:
@@ -5687,6 +6133,16 @@ class Interpreter:
             env.vars["__name__"] = "__main__"
             env.vars["__file__"] = filename
         tree = parse(source, filename)
+        for stmt in tree.body:
+            if stmt.kind == "expr" and stmt.value.kind == "const" \
+                    and isinstance(stmt.value.value, str):
+                continue  # module docstring
+            if stmt.kind == "fromimport" and \
+                    stmt.module == "__future__" and any(
+                        name == "annotations"
+                        for name, _alias in stmt.names):
+                env.future_annotations = True
+            break
         old_filename = getattr(self, "filename", None)
         self.filename = filename
         self._push_frame(filename, 1, "<module>")
@@ -5957,16 +6413,79 @@ class Interpreter:
                             keywords or {}, node)
         return cls
 
-    def build_class(self, node, bases, keywords, env):
+    def _generic_bases(self, bases, type_params, node):
+        """Actual bases plus __orig_bases__ for a class statement.
+
+        A subscripted base (list[T], C[int], Generic[T]) keeps its
+        alias form in __orig_bases__ and contributes its origin
+        as the real base.  A generic class (PEP 695) implicitly
+        inherits typing.Generic, appended to both, and may not
+        also name Generic explicitly, like CPython.
+        """
+        generic = _host_typing.Generic
+        orig_bases = None
+        actual = []
+        for base in bases:
+            if _is_type_alias(base):
+                self.error(
+                    "TypeError: typealias() takes exactly 2 "
+                    "positional arguments (3 given)", node)
+            if _is_generic_alias(base):
+                origin = base.__origin__
+                if _is_type_alias(origin):
+                    self.error(
+                        "TypeError: typealias() takes exactly 2 "
+                        "positional arguments (3 given)", node)
+                orig_bases = list(bases)
+                actual.append(origin)
+            elif isinstance(base, _host_typing._GenericAlias):
+                orig_bases = list(bases)
+                actual.append(base.__origin__)
+            else:
+                actual.append(base)
+        if type_params:
+            for base in actual:
+                if base is generic:
+                    if any(_is_generic_alias(orig) or
+                           isinstance(orig,
+                                      _host_typing._GenericAlias)
+                           for orig in bases):
+                        self.error(
+                            "TypeError: Cannot inherit from "
+                            "Generic[...] multiple times.", node)
+                    self.error(
+                        "TypeError: duplicate base class Generic",
+                        node)
+            generic_args = tuple(
+                _host_typing.Unpack[param]
+                if isinstance(param, TypeVarTuple) else param
+                for param in type_params)
+            key = generic_args[0] if len(generic_args) == 1 \
+                else generic_args
+            orig_bases = list(bases) + [
+                _PyGenericAlias(generic, key)]
+            actual.append(generic)
+        elif any(base is generic for base in bases):
+            self.error("TypeError: Cannot inherit from plain "
+                       "Generic", node)
+        return actual, (tuple(orig_bases)
+                        if orig_bases is not None else None)
+
+    def build_class(self, node, bases, keywords, env,
+                    type_params=(), type_env=None):
         """Run a class body over env and build the class.
 
         Shared by the tree-walker and the VM's MAKE_CLASS: env is
         the enclosing scope (for a VM function, its cell Env, so
         the body and its methods capture enclosing locals with
         late binding).  Decorators and binding the name are the
-        caller's job, in CPython's order.
+        caller's job, in CPython's order.  For a generic class
+        the body runs over type_env, so the body and its methods
+        read the type parameters by name, like CPython.
         """
         keywords = dict(keywords)
+        bases, orig_bases = self._generic_bases(
+            list(bases), type_params, node)
         if not bases:
             bases = [OBJECT_CLASS]
         metaclass = keywords.pop("metaclass", None)
@@ -5990,7 +6509,7 @@ class Interpreter:
         if not isinstance(namespace, dict):
             namespace = dict(namespace)
         qualname = env.qualname_prefix + node.name
-        class_env = Env(env)
+        class_env = Env(type_env if type_env is not None else env)
         class_env.is_class = True
         class_env.qualname_prefix = qualname + "."
         class_env.vars = namespace
@@ -6012,8 +6531,35 @@ class Interpreter:
         finally:
             self._pop_scope()
             self._pop_frame()
+        if type_params:
+            class_env.vars["__type_params__"] = type_params
+            class_env.vars["__parameters__"] = type_params
+        if orig_bases is not None:
+            class_env.vars["__orig_bases__"] = orig_bases
+            if not type_params:
+                parameters = []
+                for orig in orig_bases:
+                    if _is_generic_alias(orig) or isinstance(
+                            orig, _host_typing._GenericAlias):
+                        for arg in orig.__args__:
+                            if getattr(arg,
+                                       "_pyroboros_type_param",
+                                       False) or isinstance(
+                                           arg, (_host_typing.TypeVar,
+                                                 _host_typing
+                                                 .TypeVarTuple,
+                                                 _host_typing
+                                                 .ParamSpec)):
+                                if arg not in parameters:
+                                    parameters.append(arg)
+                if parameters:
+                    class_env.vars["__parameters__"] = \
+                        tuple(parameters)
         cls = self.make_class(node.name, bases, class_env.vars,
                               metaclass, keywords, node)
+        if isinstance(cls, PyClass):
+            cls.type_params = type_params
+            cls.orig_bases = orig_bases
         # Fill the __class__ cell only now: a method called
         # while the body is still running sees it unbound, like
         # CPython, and a decorator replacing the class does not
@@ -6056,7 +6602,8 @@ class Interpreter:
             # Module/class annotations are evaluated and stored in
             # __annotations__; function-local ones are not evaluated.
             if env.is_class or env.local_names is None:
-                annotation = self.evaluate(node.annotation, env)
+                annotation = self._evaluate_annotation(
+                    node.annotation, env)
                 annotations = env.vars.setdefault("__annotations__", {})
                 annotations[node.target] = annotation
             if node.value is not None:
@@ -6157,18 +6704,30 @@ class Interpreter:
         if kind == "class":
             decorators = [self.evaluate(decorator, env)
                           for decorator in node.decorators]
+            # Bases and keyword values run in the type-parameter
+            # scope for a generic class; decorators do not.
+            type_params, type_env = self._make_type_params(node, env)
             bases = []
             for base_node in node.bases:
-                base = self.evaluate(base_node, env)
+                base = self.evaluate(base_node, type_env)
                 bases.append(base)
             keywords = {}
             for keyword, value_node in \
                     getattr(node, "keywords", {}).items():
-                keywords[keyword] = self.evaluate(value_node, env)
-            cls = self.build_class(node, bases, keywords, env)
+                keywords[keyword] = self.evaluate(value_node, type_env)
+            cls = self.build_class(node, bases, keywords, env,
+                                   type_params, type_env)
             for decorator in reversed(decorators):
                 cls = self.call_value(decorator, [cls], {}, node)
             self.assign(Node("name", node.line, id=node.name), cls,
+                        env)
+            return None
+        if kind == "typealias":
+            type_params, type_env = self._make_type_params(node, env)
+            module = env.root().vars.get("__name__", "__main__")
+            alias = TypeAliasType(node.name, module, type_params,
+                                  node.value, self, type_env)
+            self.assign(Node("name", node.line, id=node.name), alias,
                         env)
             return None
         if kind == "match":
@@ -7119,19 +7678,92 @@ class Interpreter:
         return None
 
     # -- functions --------------------------------------------------------------
-    def make_function(self, node, env, name):
-        defaults = {}
-        for param, default_node in node.params["defaults"].items():
-            defaults[param] = self.evaluate(default_node, env)
-        kwdefaults = {}
-        for param, default_node in node.params["kwdefaults"].items():
-            kwdefaults[param] = self.evaluate(default_node, env)
-        func = PyFunction(self, name, node.params, node.body, env,
-                          defaults, kwdefaults)
+    def _make_type_params(self, node, env):
+        """PEP 695 type parameters for a def/class/type statement.
+
+        Returns (type_params tuple, scope Env).  The scope holds
+        the parameters themselves, so annotations, bases, the
+        class/function body and a lazy bound/value all read them
+        by name, while defaults and decorators (evaluated by the
+        caller in env) cannot, exactly like CPython.  With no type
+        parameters the scope is env itself.
+        """
+        declared = getattr(node, "type_params", None) or []
+        if not declared:
+            return (), env
+        type_env = Env(env)
+        type_env.qualname_prefix = env.qualname_prefix
+        params = []
+        for kind, name, bound in declared:
+            if kind == "typevartuple":
+                param = TypeVarTuple(name)
+            elif kind == "paramspec":
+                param = ParamSpec(name)
+            else:
+                param = TypeVar(name, bound, self, type_env)
+            params.append(param)
+            type_env.vars[name] = param
+        return tuple(params), type_env
+
+    def _evaluate_annotation(self, node, env):
+        if env.root().future_annotations:
+            return _annotation_source(node)
+        # *Ts in an annotation means typing.Unpack[Ts].
+        if node.kind == "starred":
+            return _host_typing.Unpack[
+                self.evaluate(node.value, env)]
+        return self.evaluate(node, env)
+
+    def _function_annotations(self, node, env):
+        """__annotations__ for a def: parameter annotations in
+        parameter order, then the return annotation, evaluated
+        in env (the type-parameter scope for a generic def)."""
+        declared = node.params.get("annotations", {})
+        if not declared and \
+                getattr(node, "return_annotation", None) is None:
+            return {}
+        annotations = {}
+        ordered = list(node.params["posonly"]) + \
+            list(node.params["args"])
+        if node.params["vararg"]:
+            ordered.append(node.params["vararg"])
+        ordered += list(node.params["kwonly"])
+        if node.params["kwarg"]:
+            ordered.append(node.params["kwarg"])
+        for param in ordered:
+            if param in declared:
+                annotations[param] = self._evaluate_annotation(
+                    declared[param], env)
+        if getattr(node, "return_annotation", None) is not None:
+            annotations["return"] = self._evaluate_annotation(
+                node.return_annotation, env)
+        return annotations
+
+    def make_function(self, node, env, name, defaults=None,
+                      kwdefaults=None):
+        # CPython evaluates the defaults first (in the enclosing
+        # scope), then the annotations (in the type-parameter
+        # scope).  The VM passes defaults it already evaluated.
+        if defaults is None:
+            defaults = {}
+            for param, default_node in \
+                    node.params["defaults"].items():
+                defaults[param] = self.evaluate(default_node, env)
+        if kwdefaults is None:
+            kwdefaults = {}
+            for param, default_node in \
+                    node.params["kwdefaults"].items():
+                kwdefaults[param] = self.evaluate(default_node, env)
+        type_params, type_env = self._make_type_params(node, env)
+        annotations = self._function_annotations(node, type_env)
+        func = PyFunction(self, name, node.params, node.body,
+                          type_env, defaults, kwdefaults)
         func.qualname = env.qualname_prefix + name
         func.is_async = bool(getattr(node, "is_async", False))
         func.filename = getattr(self, "filename", None) or "<pyroboros>"
         func.line = node.line
+        func.annotations = annotations
+        func.type_params = type_params
         local_names, global_names, nonlocal_names = _analyze_scope(
             node.body, node.params)
         func.local_names = local_names
@@ -7747,21 +8379,16 @@ class Interpreter:
                 # everything else closes over the cell Env.
                 closure = slots[closure_slot] \
                     if closure_slot >= 0 else env
-                func = PyFunction(
-                    self,
+                # Defaults were evaluated as bytecode above, in
+                # CPython's order; make_function evaluates the
+                # annotations (in the type-parameter scope for a
+                # generic def) and builds the function over the
+                # closure, exactly like the tree-walker.
+                func = self.make_function(
+                    node, closure,
                     node.name if node.kind == "def" else "<lambda>",
-                    node.params, node.body, closure, defaults,
-                    kwdefaults)
-                func.qualname = closure.qualname_prefix + func.name
-                func.is_async = bool(getattr(node, "is_async", False))
+                    defaults, kwdefaults)
                 func.filename = frame[0]
-                func.line = node.line
-                local_names, global_names, nonlocal_names = \
-                    _analyze_scope(node.body, node.params)
-                func.local_names = local_names
-                func.global_names = global_names
-                func.nonlocal_names = nonlocal_names
-                func.free_names = _free_names(node)
                 push(func)
             elif op == _OP_MAKE_CLASS:
                 node, nbases, keyword_names = arg
@@ -8504,6 +9131,18 @@ class Interpreter:
             return self._make_group_from_call(
                 EXCEPTION_GROUP_CLASS if func is _HOST_EXCEPTION_GROUP
                 else BASE_EXCEPTION_GROUP_CLASS, args, kwargs)
+        if _is_generic_alias(func):
+            origin = func.__origin__
+            if isinstance(origin, PyClass):
+                return self.instantiate(origin, args, kwargs, node)
+            if _is_type_alias(origin):
+                self.error("TypeError: 'typing.TypeAliasType' "
+                           "object is not callable", node)
+            # list[int]() and friends call the origin.
+            return self.call_value(origin, args, kwargs, node)
+        if _is_type_alias(func):
+            self.error("TypeError: 'typing.TypeAliasType' object "
+                       "is not callable", node)
         if isinstance(func, PyInstance):
             call = func.cls.lookup("__call__")
             if call is not None:
@@ -9596,6 +10235,12 @@ class Interpreter:
                 return obj.name
             if name == "__qualname__":
                 return obj.qualname
+            if name == "__annotations__":
+                return obj.annotations
+            if name == "__type_params__":
+                return obj.type_params
+            if name == "__kwdefaults__":
+                return dict(obj.kwdefaults) or None
             if name == "__defaults__":
                 positional = obj.params["posonly"] + obj.params["args"]
                 defaults = [obj.defaults[param] for param in positional
@@ -9631,6 +10276,8 @@ class Interpreter:
             return _get_traceback(obj)
         try:
             return getattr(obj, name)
+        except _Raise:
+            raise
         except AttributeError:
             self.error("AttributeError: %r object has no attribute %r"
                        % (type(obj).__name__, name), node)
@@ -9707,6 +10354,22 @@ class Interpreter:
             return types.MappingProxyType(obj.namespace)
         if name == "__class__":
             return obj.metaclass if obj.metaclass is not None else type
+        if name == "__type_params__":
+            if "__type_params__" in obj.namespace:
+                return obj.namespace["__type_params__"]
+            return obj.type_params
+        if name == "__orig_bases__":
+            if "__orig_bases__" in obj.namespace:
+                return obj.namespace["__orig_bases__"]
+            if obj.orig_bases is not None:
+                return obj.orig_bases
+            self.error("AttributeError: type object %r has no "
+                       "attribute '__orig_bases__'" % obj.name, node)
+        if name == "__parameters__":
+            if "__parameters__" in obj.namespace:
+                return obj.namespace["__parameters__"]
+            self.error("AttributeError: type object %r has no "
+                       "attribute '__parameters__'" % obj.name, node)
         meta_value = _MISSING
         if obj.metaclass is not None:
             meta_value = obj.metaclass.find(name)
@@ -10038,18 +10701,63 @@ class Interpreter:
         except Exception as exc:
             raise _Raise(exc)
 
+    def _normalize_generic_key(self, key):
+        if isinstance(key, tuple):
+            return tuple(self._normalize_generic_key(item)
+                         for item in key)
+        return _resolve_type(key)
+
     def get_item(self, obj, key, node):
         if isinstance(obj, PyClass):
             # C[int] goes through __class_getitem__, which CPython
-            # treats as an implicit classmethod.
+            # treats as an implicit classmethod.  A generic class
+            # (or a subclass of one, through typing.Generic) gets
+            # a generic alias instead, with CPython's argument
+            # count check against __parameters__.
             method = obj.find("__class_getitem__")
-            if method is _MISSING:
-                self.error("TypeError: type %r is not subscriptable"
-                           % obj.name, node)
-            if isinstance(method, _StaticMethod):
-                return self.call_value(method.func, [key], {}, node)
-            return self.call_value(self._bind_for_class(method, obj),
-                                   [key], {}, node)
+            if method is not _MISSING:
+                if isinstance(method, _StaticMethod):
+                    return self.call_value(method.func, [key], {},
+                                           node)
+                return self.call_value(
+                    self._bind_for_class(method, obj), [key], {},
+                    node)
+            parameters = obj.namespace.get("__parameters__")
+            if parameters is None and obj.type_params:
+                parameters = obj.type_params
+            if parameters is not None or \
+                    _host_typing.Generic in obj._full_mro:
+                expected = len(parameters) if parameters else 0
+                actual = len(key) if isinstance(key, tuple) else 1
+                if expected and actual != expected:
+                    self.error(
+                        "TypeError: Too %s arguments for %r; "
+                        "actual %d, expected %d"
+                        % ("many" if actual > expected else "few",
+                           obj, actual, expected), node)
+                return _PyGenericAlias(
+                    obj, self._normalize_generic_key(key))
+            self.error("TypeError: type %r is not subscriptable"
+                       % obj.name, node)
+        resolved = _resolve_type(obj)
+        if resolved is not obj:
+            # list[int] and friends: the builtin type wrappers
+            # subscript like the host types they stand for.
+            if resolved in (list, tuple, dict, set, type):
+                normalized = self._normalize_generic_key(key)
+                flat = normalized if isinstance(normalized, tuple) \
+                    else (normalized,)
+                if any(isinstance(item, (PyClass, PyInstance)) or
+                       getattr(item, "_pyroboros_type_param",
+                               False) is True
+                       for item in flat):
+                    # An interpreted class/type parameter in the
+                    # arguments: our alias reprs it the CPython
+                    # way (list[__main__.C], list[T] nested).
+                    return _PyGenericAlias(resolved, normalized)
+                return types.GenericAlias(resolved, normalized)
+            self.error("TypeError: type %r is not subscriptable"
+                       % resolved.__name__, node)
         if isinstance(obj, PyInstance):
             method = obj.cls.lookup("__getitem__")
             if method is not None:
@@ -10137,11 +10845,14 @@ class Interpreter:
                     else self.container_repr(args)
             return "<%s object>" % value.cls.name
         if isinstance(value, PyClass):
-            return "<class '%s'>" % value.name
+            return repr(value)
         if isinstance(value, PyFunction):
             return "<function %s>" % value.name
         if isinstance(value, (list, tuple, dict, set, frozenset)):
             return self.container_repr(value)
+        resolved = _resolve_type(value)
+        if resolved is not value:
+            return "<class '%s'>" % resolved.__name__
         return str(value)
 
     def to_repr(self, value):
@@ -10163,6 +10874,9 @@ class Interpreter:
             return "<%s object>" % value.cls.name
         if isinstance(value, (list, tuple, dict, set, frozenset)):
             return self.container_repr(value)
+        resolved = _resolve_type(value)
+        if resolved is not value:
+            return "<class '%s'>" % resolved.__name__
         return repr(value)
 
     def container_repr(self, value):
@@ -10942,11 +11656,20 @@ def make_builtins(interp):
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None:
             return pyro_class
+        resolved = _resolve_type(value)
+        if resolved is not value:
+            return type
         return type(value)
 
     def _isinstance(value, cls):
         if isinstance(cls, tuple):
             return any(_isinstance(value, c) for c in cls)
+        if _is_generic_alias(cls):
+            raise TypeError("Subscripted generics cannot be used "
+                            "with class and instance checks")
+        if _is_type_alias(cls):
+            raise TypeError("isinstance() arg 2 must be a type, a "
+                            "tuple of types, or a union")
         if cls is _type:
             return isinstance(value, (PyClass, type))
         if cls is OBJECT_CLASS:
@@ -10987,6 +11710,11 @@ def make_builtins(interp):
     def _issubclass(cls, base):
         if isinstance(base, tuple):
             return any(_issubclass(cls, b) for b in base)
+        if _is_generic_alias(base) or _is_generic_alias(cls):
+            raise TypeError("Subscripted generics cannot be used "
+                            "with class and instance checks")
+        if _is_type_alias(base) or _is_type_alias(cls):
+            raise TypeError("issubclass() arg 1 must be a class")
         if base is _type:
             if isinstance(cls, PyClass):
                 return cls.is_metaclass
