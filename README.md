@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.26.0
+## What works in v0.27.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -205,6 +205,21 @@ python3 pyroboros.py examples/demo.py
   Generic functions still run on the bytecode VM; a nested
   generic class or a `type` statement inside a function keeps
   that function on the tree-walker
+- Dict/set membership honours interpreted `__hash__`/`__eq__`
+  everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
+  `update`, `dict.fromkeys`, set algebra and augmented assignment
+  (in place, so aliases see it), tuple keys, `frozenset`, dict
+  views, `list.remove`/`count`/`index`, `min`/`max`, and host
+  library code that hashes or compares your objects
+  (`collections.Counter`, `heapq`) all see the same equality.
+  Defining `__eq__` without `__hash__` makes instances
+  unhashable (`__hash__` is `None`, a subclass that redefines
+  `__eq__` alone loses an inherited hash, frozen dataclasses
+  still get their generated hash), `__hash__` return values are
+  validated and normalized like CPython (`-1` becomes `-2`, a
+  huge int is hashed as an int, a non-int is a `TypeError`), and
+  identity still counts as equal inside containers even when
+  `__eq__` returns `False` for the object itself
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
 - A bytecode compiler + stack VM for plain functions in the
@@ -339,7 +354,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-272 differential tests: every snippet must print exactly what CPython
+282 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

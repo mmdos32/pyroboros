@@ -25,7 +25,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.26.0"
+VERSION = "0.27.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -5428,6 +5428,15 @@ _TYPE_WRAPPERS = {}
 
 
 def _resolve_type(value):
+    # A user instance is never a type wrapper, and looking it up
+    # would run its __hash__/__eq__ -- on every `is`/`==`
+    # comparison, and recursively when Pyroboros runs Pyroboros
+    # (the inner __hash__ compares bound_self, which resolves
+    # the instance again).  Wrapper functions define neither.
+    if isinstance(value, PyInstance) and (
+            value.cls.find("__hash__") is not _MISSING or
+            value.cls.find("__eq__") is not _MISSING):
+        return value
     try:
         return _TYPE_WRAPPERS.get(value, value)
     except TypeError:
@@ -5509,6 +5518,16 @@ class PyClass:
         self.is_metaclass = is_metaclass
         self.type_params = ()
         self.orig_bases = None
+        # Defining __eq__ without __hash__ makes instances
+        # unhashable, like CPython: __hash__ becomes None in the
+        # namespace (a subclass that redefines __eq__ alone loses
+        # an inherited __hash__ the same way).  The flag lets the
+        # dataclasses shim tell this implied None apart from an
+        # explicit ``__hash__ = None`` it must not overwrite.
+        self._hash_implied_none = False
+        if "__eq__" in namespace and "__hash__" not in namespace:
+            namespace["__hash__"] = None
+            self._hash_implied_none = True
         self._subclasses = []
         self._full_mro = self._compute_mro()
         for value in namespace.values():
@@ -5688,11 +5707,185 @@ class PyClass:
         return "<class '%s.%s'>" % (module, qualname)
 
 
+def _call_bound_dunder(value, args):
+    """Call the bound form a descriptor returned for a dunder."""
+    if isinstance(value, PyFunction):
+        return value.interp.call_value(value, list(args), {}, None)
+    if isinstance(value, PyInstance):
+        call = value.cls.lookup("__call__")
+        if isinstance(call, PyFunction):
+            return call.interp.call_value(value, list(args), {}, None)
+    if callable(value):
+        return value(*args)
+    raise TypeError("%r object is not callable"
+                    % type(value).__name__)
+
+
+def _call_instance_dunder(instance, method, args):
+    """Call a class-namespace dunder value on an instance, the
+    way CPython's slot lookup does: the descriptor protocol runs
+    first (plain functions and host functions bind, staticmethod
+    gets only the arguments, classmethod gets the class), then
+    the bound form is called with args.  Shared by the
+    interpreter's compare/hash paths and by PyInstance's host
+    __eq__/__hash__ below, so both see identical semantics."""
+    if method is None:
+        raise TypeError("'NoneType' object is not callable")
+    if isinstance(method, PyFunction):
+        if method.bound_self is not None:
+            # A bound method assigned into the class stays bound,
+            # like a host method object.
+            return method.interp.call_value(method, list(args), {},
+                                            None)
+        return method.interp.call_value(method.bind(instance),
+                                        list(args), {}, None)
+    if isinstance(method, _GeneratedMethod):
+        return method.func(instance, *args)
+    if isinstance(method, _BoundClassMethod):
+        return method(*args)
+    if isinstance(method, PyInstance):
+        get = method.cls.lookup("__get__")
+        if get is not None:
+            bound = _call_instance_dunder(
+                method, get, (instance, instance.cls))
+            return _call_bound_dunder(bound, args)
+        return _call_bound_dunder(method, args)
+    get = getattr(method, "__get__", None)
+    if get is not None:
+        # Host functions, method descriptors (int.__eq__ and
+        # friends), staticmethod/classmethod/property objects
+        # and member descriptors all bind through here.
+        return _call_bound_dunder(get(instance, instance.cls), args)
+    if callable(method):
+        return method(instance, *args)
+    raise TypeError("%r object is not callable"
+                    % type(method).__name__)
+
+
+def _dunder_truthy(value):
+    """bool(value) honouring an interpreted __bool__/__len__,
+    for host-side callers that have no interpreter at hand."""
+    if isinstance(value, PyInstance):
+        method = value.cls.find("__bool__")
+        if method is not _MISSING:
+            result = _call_instance_dunder(value, method, ())
+            if not isinstance(result, bool):
+                raise TypeError(
+                    "__bool__ should return bool, returned %s"
+                    % type(result).__name__)
+            return result
+        method = value.cls.find("__len__")
+        if method is not _MISSING:
+            result = _call_instance_dunder(value, method, ())
+            if not isinstance(result, int):
+                raise TypeError(
+                    "%r object cannot be interpreted as an integer"
+                    % type(result).__name__)
+            if result < 0:
+                raise ValueError("__len__() should return >= 0")
+            return result != 0
+        return True
+    return bool(value)
+
+
+def _normalize_hash(result):
+    """A __hash__ return value the way CPython keeps it: an int
+    (bool counts) inside Py_ssize_t range passes through, with
+    -1 becoming -2; a bigger int is hashed as an int.  Anything
+    else is the TypeError CPython raises."""
+    if isinstance(result, int):
+        result = int(result)
+        if -sys.maxsize - 1 <= result <= sys.maxsize:
+            return -2 if result == -1 else result
+        return hash(result)
+    raise TypeError("__hash__ method should return an integer")
+
+
+_COMPARE_REFLECTED = {
+    "__eq__": "__eq__", "__ne__": "__ne__", "__lt__": "__gt__",
+    "__le__": "__ge__", "__gt__": "__lt__", "__ge__": "__le__",
+}
+
+
+def _host_compare(instance, name, other):
+    """PyInstance's host rich comparisons.  Delegating to the
+    interpreted dunder is what makes host containers honour it:
+    dict/set lookup, tuple keys, list.remove/count/index,
+    min/max and library code (collections.Counter and friends)
+    all compare through here.  A subclass on the right that
+    overrides the reflected comparison gets first say, and
+    __ne__ delegates to __eq__ (and vice versa) when only one
+    is defined, exactly like CPython.  Returns NotImplemented
+    when no dunder applies, so the host falls back to identity
+    for ==/!= and to the reflected side / TypeError otherwise.
+    """
+    reflected = _COMPARE_REFLECTED[name]
+    if isinstance(other, PyInstance) and \
+            other.cls is not instance.cls and \
+            other.cls.is_subclass_of(instance.cls):
+        own = instance.cls.find(reflected)
+        theirs = other.cls.find(reflected)
+        if theirs is not _MISSING and theirs is not own:
+            result = _call_instance_dunder(other, theirs,
+                                           (instance,))
+            if result is not NotImplemented:
+                return _dunder_truthy(result)
+    method = instance.cls.find(name)
+    if method is _MISSING and name in ("__eq__", "__ne__"):
+        other_name = "__ne__" if name == "__eq__" else "__eq__"
+        method = instance.cls.find(other_name)
+        if method is not _MISSING:
+            result = _call_instance_dunder(instance, method,
+                                           (other,))
+            if result is NotImplemented:
+                return NotImplemented
+            return not _dunder_truthy(result)
+        return NotImplemented
+    if method is _MISSING:
+        return NotImplemented
+    result = _call_instance_dunder(instance, method, (other,))
+    if result is NotImplemented:
+        return NotImplemented
+    return _dunder_truthy(result)
+
+
 class PyInstance:
     def __init__(self, cls):
         self.cls = cls
         self.dict = {}
         self.slot_values = {}
+
+    # Host __hash__/__eq__ (and the other comparisons) delegate
+    # to the interpreted class, so a user class's __hash__/__eq__
+    # govern real dict/set membership -- including when host
+    # library code does the lookup.  Without a user __hash__,
+    # identity hashing matches hash_value() and object's.
+    def __hash__(self):
+        method = self.cls.find("__hash__")
+        if method is _MISSING:
+            return id(self) // 16
+        if method is None:
+            raise TypeError("unhashable type: %r" % self.cls.name)
+        return _normalize_hash(
+            _call_instance_dunder(self, method, ()))
+
+    def __eq__(self, other):
+        return _host_compare(self, "__eq__", other)
+
+    def __ne__(self, other):
+        return _host_compare(self, "__ne__", other)
+
+    def __lt__(self, other):
+        return _host_compare(self, "__lt__", other)
+
+    def __le__(self, other):
+        return _host_compare(self, "__le__", other)
+
+    def __gt__(self, other):
+        return _host_compare(self, "__gt__", other)
+
+    def __ge__(self, other):
+        return _host_compare(self, "__ge__", other)
 
     def __del__(self):
         # An interpreted __del__ runs when the host collects
@@ -6550,7 +6743,7 @@ class Interpreter:
                                                  .TypeVarTuple,
                                                  _host_typing
                                                  .ParamSpec)):
-                                if arg not in parameters:
+                                if not any(arg is seen for seen in parameters):
                                     parameters.append(arg)
                 if parameters:
                     class_env.vars["__parameters__"] = \
@@ -6931,13 +7124,13 @@ class Interpreter:
         if cls is OBJECT_CLASS:
             return True
         if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
-                cls in (EXCEPTION_GROUP_CLASS,
-                        BASE_EXCEPTION_GROUP_CLASS):
+                (cls is EXCEPTION_GROUP_CLASS or
+                 cls is BASE_EXCEPTION_GROUP_CLASS):
             return cls is BASE_EXCEPTION_GROUP_CLASS or \
                 isinstance(value, _HOST_EXCEPTION_GROUP)
         if _is_group_value(value) and \
-                cls in (_HOST_EXCEPTION_GROUP,
-                        _HOST_BASE_EXCEPTION_GROUP):
+                (cls is _HOST_EXCEPTION_GROUP or
+                 cls is _HOST_BASE_EXCEPTION_GROUP):
             return cls is _HOST_BASE_EXCEPTION_GROUP or \
                 value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         cls = _resolve_type(cls)
@@ -6975,9 +7168,10 @@ class Interpreter:
             if match_args is None:
                 # Builtins like int(x) / str(s) match the value itself.
                 resolved = _resolve_type(cls)
-                if resolved in (int, float, complex, str, bool, bytes,
-                                bytearray, list, tuple, dict, set,
-                                frozenset) and len(pattern.pos) == 1:
+                if any(resolved is kind for kind in
+                       (int, float, complex, str, bool, bytes,
+                        bytearray, list, tuple, dict, set,
+                        frozenset)) and len(pattern.pos) == 1:
                     return self.match_pattern(pattern.pos[0], value, env)
                 self.error("TypeError: %s() accepts 0 positional "
                            "sub-patterns" % getattr(cls, "name",
@@ -7153,14 +7347,14 @@ class Interpreter:
         if isinstance(value, PyInstance) and isinstance(exc_type, PyClass):
             return value.cls.is_subclass_of(exc_type)
         if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
-                exc_type in (EXCEPTION_GROUP_CLASS,
-                             BASE_EXCEPTION_GROUP_CLASS):
+                (exc_type is EXCEPTION_GROUP_CLASS or
+                 exc_type is BASE_EXCEPTION_GROUP_CLASS):
             # A host group caught by the interpreted group class.
             return exc_type is BASE_EXCEPTION_GROUP_CLASS or \
                 isinstance(value, _HOST_EXCEPTION_GROUP)
         if _is_group_value(value) and \
-                exc_type in (_HOST_EXCEPTION_GROUP,
-                             _HOST_BASE_EXCEPTION_GROUP):
+                (exc_type is _HOST_BASE_EXCEPTION_GROUP or
+                 exc_type is _HOST_EXCEPTION_GROUP):
             # An interpreted group caught by the host group type.
             return exc_type is _HOST_BASE_EXCEPTION_GROUP or \
                 value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
@@ -9401,7 +9595,10 @@ class Interpreter:
         else:
             try:
                 del obj[key]
+            except _Raise:
+                raise
             except Exception as exc:
+                self._note_raised(exc)
                 raise _Raise(exc)
 
     def lookup_name(self, name, env, node):
@@ -9760,17 +9957,14 @@ class Interpreter:
 
     # -- operators ----------------------------------------------------------------
     def truthy(self, value):
-        if isinstance(value, PyInstance):
-            bool_method = value.cls.lookup("__bool__")
-            if bool_method is not None:
-                return bool(self.call_value(
-                    self.bind_maybe(bool_method, value), [], {}, None))
-            len_method = value.cls.lookup("__len__")
-            if len_method is not None:
-                return self.call_value(
-                    self.bind_maybe(len_method, value), [], {}, None) != 0
-            return True
-        return bool(value)
+        try:
+            return _dunder_truthy(value)
+        except _Raise:
+            raise
+        except Exception as exc:
+            # __bool__/__len__ validation, or a host __bool__.
+            self._note_raised(exc)
+            raise _Raise(exc)
 
     def hash_value(self, value):
         if isinstance(value, PyInstance):
@@ -9779,12 +9973,23 @@ class Interpreter:
                 raise _Raise(TypeError(
                     "unhashable type: %r" % value.cls.name))
             if method is not _MISSING:
-                return self.call_value(
-                    self.bind_maybe(method, value), [], {}, None)
+                try:
+                    return _normalize_hash(_call_instance_dunder(
+                        value, method, ()))
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    self._note_raised(exc)
+                    raise _Raise(exc)
             return id(value) // 16
         try:
             return hash(value)
+        except _Raise:
+            # A tuple/frozenset key hashing an interpreted
+            # element whose __hash__ raised.
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     def unary(self, op, value, node):
@@ -9800,7 +10005,10 @@ class Interpreter:
             if op == "+":
                 return +value
             return ~value
+        except _Raise:
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     def binary(self, op, left, right, node):
@@ -9847,18 +10055,44 @@ class Interpreter:
                 return left | right
             if op == "^":
                 return left ^ right
+        except _Raise:
+            # Set/dict arithmetic hashing or comparing an
+            # interpreted element whose dunder raised.
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
         self.error("unsupported operator %r" % op, node)
 
     def augmented(self, op, current, value, node):
-        # Keep list/dict/set += in-place so aliases see the change.
-        if op == "+" and isinstance(current, list):
-            current.extend(self.iterate(value, node))
-            return current
-        if op == "|" and isinstance(current, dict):
-            current.update(value)
-            return current
+        # Keep list/dict/set augmented assignment in-place so
+        # aliases see the change, like CPython.
+        try:
+            if op == "+" and isinstance(current, list):
+                current.extend(self.iterate(value, node))
+                return current
+            if op == "*" and isinstance(current, list):
+                current *= value
+                return current
+            if op == "|" and isinstance(current, dict):
+                current.update(value)
+                return current
+            if isinstance(current, set) and \
+                    op in ("|", "&", "-", "^"):
+                if op == "|":
+                    current |= value
+                elif op == "&":
+                    current &= value
+                elif op == "-":
+                    current -= value
+                else:
+                    current ^= value
+                return current
+        except _Raise:
+            raise
+        except Exception as exc:
+            self._note_raised(exc)
+            raise _Raise(exc)
         if isinstance(current, PyInstance):
             dunder = "__i" + _BINOP_DUNDERS[op][2:]
             method = current.cls.lookup(dunder)
@@ -9922,21 +10156,26 @@ class Interpreter:
                     return True
             return False
         if isinstance(right, (dict, set, frozenset)):
-            # Hash first, like a real lookup: an equal-but-
-            # differently-hashed key is not found, and an
+            # A real host lookup: PyInstance.__hash__/__eq__
+            # delegate to the interpreted class, so an equal key
+            # is found, a differently-hashed one is not, and an
             # unhashable left operand is a TypeError.
-            wanted = self.hash_value(left)
-            for item in right:
-                if self.hash_value(item) == wanted and \
-                        self._identity_or_equal(item, left, node):
-                    return True
-            return False
+            try:
+                return left in right
+            except _Raise:
+                raise
+            except Exception as exc:
+                self._note_raised(exc)
+                raise _Raise(exc)
         if isinstance(right, (str, bytes, bytearray, range)) or \
                 any("__contains__" in klass.__dict__
                     for klass in type(right).__mro__):
             try:
                 return left in right
+            except _Raise:
+                raise
             except Exception as exc:
+                self._note_raised(exc)
                 raise _Raise(exc)
         # Any other iterable (generators included, consumed up
         # to the match like CPython).
@@ -9953,33 +10192,49 @@ class Interpreter:
         return False
 
     def _compare_dunder(self, op, obj, other, node):
-        """obj's comparison dunder for op: True/False, or
-        NotImplemented when it is missing or declines."""
+        """obj's comparison dunder for op: True/False,
+        NotImplemented when it declines, or _MISSING when there
+        is no dunder to call (so the caller knows a host-side
+        reflected comparison would not re-call user code).  An
+        explicit ``__eq__ = None`` is not missing: calling it is
+        CPython's TypeError."""
         if not isinstance(obj, PyInstance):
-            return NotImplemented
-        method = obj.cls.lookup(_COMPARE_DUNDERS[op])
-        if method is not None:
-            result = self.call_value(self.bind_maybe(method, obj),
-                                     [other], {}, node)
+            return _MISSING
+        method = obj.cls.find(_COMPARE_DUNDERS[op])
+        if method is not _MISSING:
+            try:
+                result = _call_instance_dunder(obj, method, (other,))
+            except _Raise:
+                raise
+            except Exception as exc:
+                self._note_raised(exc)
+                raise _Raise(exc)
             return NotImplemented if result is NotImplemented \
                 else self.truthy(result)
         if op in ("==", "!="):
             # object.__ne__ delegates to __eq__ (and vice versa),
             # so a class defining only one still compares right.
-            other_method = obj.cls.lookup(
+            other_method = obj.cls.find(
                 "__ne__" if op == "==" else "__eq__")
-            if other_method is not None:
-                result = self.call_value(
-                    self.bind_maybe(other_method, obj), [other], {},
-                    node)
+            if other_method is not _MISSING:
+                try:
+                    result = _call_instance_dunder(
+                        obj, other_method, (other,))
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    self._note_raised(exc)
+                    raise _Raise(exc)
                 return NotImplemented if result is NotImplemented \
                     else not self.truthy(result)
-        return NotImplemented
+        return _MISSING
 
     def _container_equal(self, left, right, node):
         """Equality for two containers of the same kind, with
-        interpreted __eq__ honoured for the elements (the host
-        containers would only see PyInstance identity)."""
+        interpreted __eq__ honoured for the elements.  Lists and
+        tuples compare element-wise here; dict/set equality is
+        the host's own, which now sees the interpreted
+        __hash__/__eq__ through PyInstance."""
         if isinstance(left, (list, tuple)):
             if len(left) != len(right):
                 return False
@@ -9987,52 +10242,22 @@ class Interpreter:
                 if not self._identity_or_equal(a, b, node):
                     return False
             return True
-        if isinstance(left, dict):
-            if len(left) != len(right):
-                return False
-            unmatched = list(right.items())
-            for key, value in left.items():
-                wanted = self.hash_value(key)
-                for index, (other_key, other_value) in \
-                        enumerate(unmatched):
-                    if self.hash_value(other_key) == wanted and \
-                            self._identity_or_equal(key, other_key,
-                                                    node):
-                        if not self._identity_or_equal(
-                                value, other_value, node):
-                            return False
-                        del unmatched[index]
-                        break
-                else:
-                    return False
-            return True
-        # set / frozenset
-        if len(left) != len(right):
-            return False
-        unmatched = list(right)
-        for item in left:
-            wanted = self.hash_value(item)
-            for index, other in enumerate(unmatched):
-                if self.hash_value(other) == wanted and \
-                        self._identity_or_equal(item, other, node):
-                    del unmatched[index]
-                    break
-            else:
-                return False
-        return True
+        try:
+            return left == right
+        except _Raise:
+            raise
+        except Exception as exc:
+            self._note_raised(exc)
+            raise _Raise(exc)
 
     def _is_subset(self, left, right, node):
-        unmatched = list(right)
-        for item in left:
-            wanted = self.hash_value(item)
-            for index, other in enumerate(unmatched):
-                if self.hash_value(other) == wanted and \
-                        self._identity_or_equal(item, other, node):
-                    del unmatched[index]
-                    break
-            else:
-                return False
-        return True
+        try:
+            return left <= right
+        except _Raise:
+            raise
+        except Exception as exc:
+            self._note_raised(exc)
+            raise _Raise(exc)
 
     def compare(self, op, left, right, node):
         if op in ("is", "is not", "==", "!="):
@@ -10057,14 +10282,18 @@ class Interpreter:
                 right.cls.lookup(_COMPARE_DUNDERS[swapped]) is not \
                 left.cls.lookup(_COMPARE_DUNDERS[swapped]):
             result = self._compare_dunder(swapped, right, left, node)
-            if result is not NotImplemented:
+            if result is not NotImplemented and \
+                    result is not _MISSING:
                 return result
-        result = self._compare_dunder(op, left, right, node)
-        if result is not NotImplemented:
-            return result
-        result = self._compare_dunder(swapped, right, left, node)
-        if result is not NotImplemented:
-            return result
+        left_result = self._compare_dunder(op, left, right, node)
+        if left_result is not NotImplemented and \
+                left_result is not _MISSING:
+            return left_result
+        right_result = self._compare_dunder(swapped, right, left,
+                                           node)
+        if right_result is not NotImplemented and \
+                right_result is not _MISSING:
+            return right_result
         # Containers compare element-wise with interpreted
         # __eq__/__lt__ honoured.
         if type(left) is type(right) and \
@@ -10094,6 +10323,24 @@ class Interpreter:
                     return self._is_subset(right, left, node)
                 return len(left) > len(right) and \
                     self._is_subset(right, left, node)
+        if (isinstance(left, PyInstance) or
+                isinstance(right, PyInstance)) and \
+                (left_result is NotImplemented or
+                 right_result is NotImplemented):
+            # An interpreted dunder above already declined:
+            # identity for ==/!=, TypeError for ordering.  Going
+            # through the host operators here would call it a
+            # second time.  (When both are simply missing, the
+            # host fallback below still runs, so a host object's
+            # reflected comparison gets its say.)
+            if op == "==":
+                return left is right
+            if op == "!=":
+                return left is not right
+            self.error(
+                "TypeError: %r not supported between instances "
+                "of %r and %r" % (op, self._type_name(left),
+                                  self._type_name(right)), node)
         try:
             if op == "==":
                 return left == right
@@ -10106,6 +10353,8 @@ class Interpreter:
             if op == ">":
                 return left > right
             return left >= right
+        except _Raise:
+            raise
         except Exception as exc:
             if isinstance(left, (PyInstance, PyClass, PyFunction,
                                  PyModule)) or \
@@ -10252,6 +10501,16 @@ class Interpreter:
                 return special
             if name == "__name__":
                 return "type"
+        if _resolve_type(obj) is dict and name == "fromkeys":
+            # dict is a wrapper function (so it accepts
+            # interpreted iterables); its classmethod still has
+            # to exist, and insertion honours __hash__/__eq__.
+            def fromkeys(iterable, value=None):
+                return dict.fromkeys(
+                    self.iterate(iterable, node)
+                    if isinstance(iterable, PyInstance)
+                    else iterable, value)
+            return fromkeys
         if obj is sys and name in ("exception", "exc_info"):
             # The host functions would report the interpreter's
             # own _Raise wrapper; answer from the handled stack.
@@ -10282,6 +10541,7 @@ class Interpreter:
             self.error("AttributeError: %r object has no attribute %r"
                        % (type(obj).__name__, name), node)
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     def _get_attr_instance(self, obj, name, node):
@@ -10425,6 +10685,11 @@ class Interpreter:
         special = self._object_special(name)
         if special is not None and obj is OBJECT_CLASS:
             return special
+        if name in ("__eq__", "__ne__", "__hash__"):
+            # Inherited from object when the class does not
+            # define its own (an __eq__-only class has None in
+            # its namespace, found above, like CPython).
+            return self._object_special(name)
         if name == "__new__":
             return self._object_special("__new__")
         self.error("AttributeError: type object %r has no attribute %r"
@@ -10590,6 +10855,8 @@ class Interpreter:
             return
         try:
             setattr(obj, name, value)
+        except _Raise:
+            raise
         except Exception as exc:
             self._note_raised(exc)
             raise _Raise(exc)
@@ -10698,7 +10965,10 @@ class Interpreter:
                        % (obj.name, name), node)
         try:
             delattr(obj, name)
+        except _Raise:
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     def _normalize_generic_key(self, key):
@@ -10743,7 +11013,8 @@ class Interpreter:
         if resolved is not obj:
             # list[int] and friends: the builtin type wrappers
             # subscript like the host types they stand for.
-            if resolved in (list, tuple, dict, set, type):
+            if any(resolved is kind for kind in
+                   (list, tuple, dict, set, type)):
                 normalized = self._normalize_generic_key(key)
                 flat = normalized if isinstance(normalized, tuple) \
                     else (normalized,)
@@ -10767,7 +11038,12 @@ class Interpreter:
                        % obj.cls.name, node)
         try:
             return obj[key]
+        except _Raise:
+            # Dict/set lookup through an interpreted
+            # __hash__/__eq__ that raised.
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     def set_item(self, obj, key, value, node):
@@ -10781,7 +11057,10 @@ class Interpreter:
                        "assignment" % obj.cls.name, node)
         try:
             obj[key] = value
+        except _Raise:
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     def iterate(self, value, node):
@@ -10810,7 +11089,10 @@ class Interpreter:
                        % value.cls.name, node)
         try:
             return iter(value)
+        except _Raise:
+            raise
         except Exception as exc:
+            self._note_raised(exc)
             raise _Raise(exc)
 
     # -- string conversion ------------------------------------------------------------
@@ -11217,7 +11499,17 @@ class Interpreter:
                 cls.namespace[dunder] = _GeneratedMethod(
                     make_order(), dunder)
 
-        if "__hash__" not in cls.namespace:
+        # An implied __hash__ = None (from defining __eq__) is
+        # not an explicit one: frozen/unsafe_hash may replace
+        # it, while overwriting an explicit __hash__ with
+        # unsafe_hash is CPython's TypeError.
+        explicit_hash = "__hash__" in cls.namespace and \
+            not getattr(cls, "_hash_implied_none", False)
+        if unsafe_hash and explicit_hash:
+            raise _Raise(TypeError(
+                "Cannot overwrite attribute __hash__ in class %s"
+                % cls.name))
+        if not explicit_hash:
             if unsafe_hash or (eq and frozen):
                 hash_names = [
                     f.name for f in real_fields
@@ -11231,8 +11523,10 @@ class Interpreter:
 
                 cls.namespace["__hash__"] = _GeneratedMethod(
                     dc_hash, "__hash__")
+                cls._hash_implied_none = False
             elif eq:
                 cls.namespace["__hash__"] = None
+                cls._hash_implied_none = False
 
         if frozen:
             def dc_setattr(self_obj, name, value):
@@ -11631,9 +11925,17 @@ def make_builtins(interp):
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__len__")
             if method is not None:
-                return interp.call_value(interp.bind_maybe(method, value),
-                                         [], {}, None)
-            raise TypeError("object has no len()")
+                result = interp.call_value(
+                    interp.bind_maybe(method, value), [], {}, None)
+                if not isinstance(result, int):
+                    raise TypeError(
+                        "%r object cannot be interpreted as an "
+                        "integer" % type(result).__name__)
+                if result < 0:
+                    raise ValueError("__len__() should return >= 0")
+                return int(result)
+            raise TypeError(
+                "object of type %r has no len()" % value.cls.name)
         return len(value)
 
     def _str(value=""):
@@ -11675,13 +11977,13 @@ def make_builtins(interp):
         if cls is OBJECT_CLASS:
             return True
         if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
-                cls in (EXCEPTION_GROUP_CLASS,
-                        BASE_EXCEPTION_GROUP_CLASS):
+                (cls is EXCEPTION_GROUP_CLASS or
+                 cls is BASE_EXCEPTION_GROUP_CLASS):
             return cls is BASE_EXCEPTION_GROUP_CLASS or \
                 isinstance(value, _HOST_EXCEPTION_GROUP)
         if _is_group_value(value) and \
-                cls in (_HOST_EXCEPTION_GROUP,
-                        _HOST_BASE_EXCEPTION_GROUP):
+                (cls is _HOST_EXCEPTION_GROUP or
+                 cls is _HOST_BASE_EXCEPTION_GROUP):
             return cls is _HOST_BASE_EXCEPTION_GROUP or \
                 value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         cls = _resolve_type(cls)
@@ -11723,14 +12025,14 @@ def make_builtins(interp):
             return True
         if isinstance(cls, type) and \
                 issubclass(cls, _HOST_BASE_EXCEPTION_GROUP) and \
-                base in (EXCEPTION_GROUP_CLASS,
-                         BASE_EXCEPTION_GROUP_CLASS):
+                (base is EXCEPTION_GROUP_CLASS or
+                 base is BASE_EXCEPTION_GROUP_CLASS):
             return base is BASE_EXCEPTION_GROUP_CLASS or \
                 issubclass(cls, _HOST_EXCEPTION_GROUP)
         if isinstance(cls, PyClass) and \
                 cls.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS) and \
-                base in (_HOST_EXCEPTION_GROUP,
-                         _HOST_BASE_EXCEPTION_GROUP):
+                (base is _HOST_EXCEPTION_GROUP or
+                 base is _HOST_BASE_EXCEPTION_GROUP):
             return base is _HOST_BASE_EXCEPTION_GROUP or \
                 cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
         cls = _resolve_type(cls)
