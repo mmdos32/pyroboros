@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.29.0"
+VERSION = "0.30.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -5135,6 +5135,7 @@ class PyFunction:
         self.owner_class = None
         self.qualname = name
         self.bound_self = None
+        self._unbound = None
         self.is_generator = _contains_yield(body)
         self.is_async = False
         self.filename = "<pyroboros>"
@@ -5154,6 +5155,8 @@ class PyFunction:
         bound.owner_class = self.owner_class
         bound.qualname = self.qualname
         bound.bound_self = instance
+        bound._unbound = self._unbound if self._unbound is not None \
+            else self
         bound.is_async = self.is_async
         bound.filename = self.filename
         bound.line = self.line
@@ -5806,6 +5809,12 @@ def _payload_text(instance, text):
     builds the text from type(self).__name__ (OD({...}),
     DT(2026, 1, 2), MyFrozen({1}))."""
     host_base = instance.cls._host_base
+    if host_base is not None and set in host_base.__mro__:
+        # A set subclass reprs with its name (MySet({1}),
+        # MySet()), unlike list/dict subclasses.
+        if text == "set()":
+            return instance.cls.name + "()"
+        return "%s(%s)" % (instance.cls.name, text)
     if host_base is None or not _repr_uses_type_name(host_base):
         return text
     for prefix in (host_base.__module__ + "." +
@@ -7205,10 +7214,23 @@ class Interpreter:
             module = self.import_module(node.module, node) \
                 if node.module else None
             if node.star:
-                names = self.module_names(module)
-                for name in names:
-                    if not name.startswith("_"):
-                        env.vars[name] = self.get_attr(module, name, node)
+                # __all__ decides when the module defines it
+                # (copy's is Error/copy/deepcopy, not the
+                # dispatch_table it also carries); otherwise
+                # every name not starting with an underscore.
+                if isinstance(module, PyModule):
+                    all_names = module.env.vars.get("__all__")
+                else:
+                    all_names = getattr(module, "__all__", None)
+                if all_names is not None:
+                    for name in all_names:
+                        env.vars[name] = self.get_attr(
+                            module, name, node)
+                else:
+                    for name in self.module_names(module):
+                        if not name.startswith("_"):
+                            env.vars[name] = self.get_attr(
+                                module, name, node)
                 return None
             for name, alias in node.names:
                 try:
@@ -10839,6 +10861,142 @@ class Interpreter:
             raise _Raise(exc)
 
     # -- attributes / items ---------------------------------------------------------
+    def _default_getstate(self, obj):
+        """object.__getstate__ for an interpreted instance: the
+        __dict__ itself, (None, slot dict), (dict, slot dict), or
+        None when there is nothing to save, like CPython.  The
+        exception bookkeeping keys Pyroboros keeps in the dict
+        (args/__cause__/... and a group's message/exceptions)
+        are not state, exactly as in CPython where they live
+        outside __dict__."""
+        dict_state = None
+        if obj.cls.has_dict and obj.dict:
+            if _is_exception_value(obj):
+                hidden = ["args", "__cause__", "__context__",
+                          "__suppress_context__", "__traceback__"]
+                if _is_group_value(obj):
+                    hidden += ["message", "exceptions"]
+                dict_state = {key: value
+                              for key, value in obj.dict.items()
+                              if key not in hidden} or None
+            else:
+                dict_state = obj.dict
+        slot_state = {}
+        for name in obj.cls.all_slots():
+            if name in obj.slot_values:
+                slot_state[name] = obj.slot_values[name]
+        if dict_state is not None and slot_state:
+            return (dict_state, slot_state)
+        if slot_state:
+            return (None, slot_state)
+        return dict_state
+
+    def _instance_reduce_ex(self, obj, protocol):
+        """object.__reduce_ex__ for an interpreted instance, the
+        protocol copy (and pickle) build on: a user __reduce__
+        wins at every protocol, then exceptions reduce to
+        (cls, args[, state]), __getnewargs_ex__/__getnewargs__
+        feed __newobj_ex__/__newobj__, a host-type subclass
+        adapts its payload's own reduce tuple (so a list
+        subclass carries a list iterator, an int subclass its
+        value, a timedelta subclass no state at all -- CPython
+        loses the __dict__ there too), and anything else is
+        __newobj__(cls) plus state.  State comes from a user
+        __getstate__ when the class defines one."""
+        cls = obj.cls
+        reduce_method = cls.find("__reduce__")
+        if reduce_method is not _MISSING:
+            return self.call_value(
+                self.bind_maybe(reduce_method, obj), [], {}, None)
+        getstate = cls.find("__getstate__")
+        if getstate is not _MISSING:
+            state = self.call_value(
+                self.bind_maybe(getstate, obj), [], {}, None)
+        else:
+            state = self._default_getstate(obj)
+        copyreg = importlib.import_module("copyreg")
+        if _is_group_value(obj):
+            args = (obj.dict.get("message"),
+                    list(obj.dict.get("exceptions", ())))
+            if state is not None:
+                return (cls, args, state)
+            return (cls, args)
+        if _is_exception_value(obj):
+            args = tuple(obj.dict.get("args", ()))
+            if state is not None:
+                return (cls, args, state)
+            return (cls, args)
+        host_base = cls._host_base
+        payload = obj.host_value
+        # Some host bases define their own __reduce__ (set,
+        # frozenset, bytearray, the datetime family, Decimal,
+        # OrderedDict, ...): it wins over __getnewargs__ at
+        # every protocol, and when its tuple has no state slot
+        # (timedelta, Decimal) the instance __dict__ is lost,
+        # exactly as in CPython.
+        own_reduce = host_base is not None and \
+            payload is not _MISSING and any(
+                "__reduce_ex__" in klass.__dict__ or
+                "__reduce__" in klass.__dict__
+                for klass in host_base.__mro__[:-1])
+        if own_reduce or (protocol >= 2 and
+                          host_base is not None and
+                          payload is not _MISSING and
+                          cls.find("__getnewargs_ex__") is _MISSING and
+                          cls.find("__getnewargs__") is _MISSING):
+            try:
+                rv = payload.__reduce_ex__(protocol)
+            except _Raise:
+                raise
+            except Exception as exc:
+                self._note_raised(exc)
+                raise _Raise(exc)
+            func, args = rv[0], rv[1]
+            if func is host_base:
+                func = cls
+            args = tuple(cls if arg is host_base else arg
+                         for arg in args)
+            if len(rv) >= 3:
+                return (func, args, state) + tuple(rv[3:])
+            return (func, args)
+        if protocol < 2:
+            # The old _reconstructor form: the solid host base
+            # (or object) plus the payload value itself.
+            if host_base is not None and payload is not _MISSING:
+                if type(payload) in (_host_builtins.list,
+                                     _host_builtins.dict,
+                                     _host_builtins.set,
+                                     _host_builtins.bytearray):
+                    recon_state = type(payload)(payload)
+                else:
+                    recon_state = payload
+                return (copyreg._reconstructor,
+                        (cls, host_base, recon_state), state)
+            return (copyreg._reconstructor,
+                    (cls, object, None), state)
+        listiter = None
+        dictiter = None
+        if payload is not _MISSING:
+            if type(payload) is _host_builtins.list:
+                listiter = iter(payload)
+            elif type(payload) is _host_builtins.dict:
+                dictiter = iter(payload.items())
+        getnewargs_ex = cls.find("__getnewargs_ex__")
+        if getnewargs_ex is not _MISSING:
+            newargs, kwargs = self.call_value(
+                self.bind_maybe(getnewargs_ex, obj), [], {}, None)
+            return (copyreg.__newobj_ex__,
+                    (cls, tuple(newargs), dict(kwargs)),
+                    state, listiter, dictiter)
+        getnewargs = cls.find("__getnewargs__")
+        if getnewargs is not _MISSING:
+            newargs = self.call_value(
+                self.bind_maybe(getnewargs, obj), [], {}, None)
+            return (copyreg.__newobj__,
+                    (cls,) + tuple(newargs),
+                    state, listiter, dictiter)
+        return (copyreg.__newobj__, (cls,), state, None, None)
+
     def _object_special(self, name):
         """object.__new__/__init__/__setattr__/... as plain callables."""
         if name == "__new__":
@@ -10910,6 +11068,36 @@ class Interpreter:
                     return hash(payload)
                 return id(obj) // 16
             return object_hash
+        if name == "__getstate__":
+            def object_getstate(obj, *args):
+                if args:
+                    raise TypeError(
+                        "object.__getstate__() takes no arguments "
+                        "(%d given)" % len(args))
+                if isinstance(obj, PyInstance):
+                    return self._default_getstate(obj)
+                return obj.__getstate__()
+            return object_getstate
+        if name == "__reduce_ex__":
+            def object_reduce_ex(obj, *args):
+                if len(args) != 1:
+                    raise TypeError(
+                        "object.__reduce_ex__() takes exactly one "
+                        "argument (%d given)" % len(args))
+                if isinstance(obj, PyInstance):
+                    return self._instance_reduce_ex(obj, args[0])
+                return obj.__reduce_ex__(args[0])
+            return object_reduce_ex
+        if name == "__reduce__":
+            def object_reduce(obj, *args):
+                if args:
+                    raise TypeError(
+                        "object.__reduce__() takes no arguments "
+                        "(%d given)" % len(args))
+                if isinstance(obj, PyInstance):
+                    return self._instance_reduce_ex(obj, 0)
+                return obj.__reduce__()
+            return object_reduce
         return None
 
     def _type_special(self, name):
@@ -10988,6 +11176,11 @@ class Interpreter:
                 return obj.name
             if name == "__qualname__":
                 return obj.qualname
+            if name == "__self__" and obj.bound_self is not None:
+                return obj.bound_self
+            if name == "__func__" and obj.bound_self is not None:
+                return obj._unbound if obj._unbound is not None \
+                    else obj
             if name == "__annotations__":
                 return obj.annotations
             if name == "__type_params__":
@@ -11248,7 +11441,11 @@ class Interpreter:
         """The host base's attribute for a payload instance,
         or _MISSING when the host type has no such attribute."""
         if name in ("__setattr__", "__delattr__",
-                    "__getattribute__", "__new__"):
+                    "__getattribute__", "__new__",
+                    "__reduce_ex__", "__reduce__", "__getstate__"):
+            # The payload's own versions would name the host
+            # type and lose the subclass and its __dict__; the
+            # object specials below adapt the payload instead.
             return _MISSING
         host_base = obj.cls._host_base
         if host_base is None or obj.host_value is _MISSING:
@@ -11395,6 +11592,12 @@ class Interpreter:
             if get is not None:
                 return self.call_value(get, [None, obj], {}, node)
             return value
+        if name in ("__reduce_ex__", "__reduce__", "__getstate__"):
+            # object.__reduce_ex__/... unbound, like CPython's
+            # method descriptors: P.__reduce_ex__(p, 4) works,
+            # and a host base's own version (datetime's) must
+            # not shadow the subclass-aware one.
+            return self._object_special(name)
         if obj._host_base is not None and name not in (
                 "__setattr__", "__delattr__", "__getattribute__"):
             # Inherited host attributes on the class itself:
@@ -11541,6 +11744,11 @@ class Interpreter:
                             instance, instance.cls)
                     continue
                 if name not in entry.__dict__:
+                    continue
+                if name in ("__reduce_ex__", "__reduce__",
+                            "__getstate__"):
+                    # The object special below is subclass-aware;
+                    # the host entry would reduce the payload.
                     continue
                 raw = entry.__dict__[name]
                 if name == "__new__":
@@ -12125,7 +12333,9 @@ class Interpreter:
                 return self.call_value(self.bind_maybe(method, value),
                                        [], {}, None)
             if payload is not _MISSING:
-                if type(payload) in (list, tuple, dict, set):
+                if type(payload) is set:
+                    return self.to_repr(value)
+                if type(payload) in (list, tuple, dict):
                     return self.container_repr(payload)
                 return _payload_text(value, str(payload))
             if value.dict.get("args"):
@@ -12162,7 +12372,14 @@ class Interpreter:
                               value.dict.get("args", ())))
             payload = _payload(value)
             if payload is not _MISSING:
-                if type(payload) in (list, tuple, dict, set):
+                if type(payload) is set:
+                    # A set subclass reprs with its name.
+                    if not payload:
+                        return value.cls.name + "()"
+                    return "%s(%s)" % (
+                        value.cls.name,
+                        self.container_repr(payload))
+                if type(payload) in (list, tuple, dict):
                     return self.container_repr(payload)
                 return _payload_text(value, repr(payload))
             return "<%s object>" % value.cls.name
@@ -12585,6 +12802,30 @@ class Interpreter:
             cls.namespace["__delattr__"] = _GeneratedMethod(
                 dc_delattr, "__delattr__")
 
+        if frozen and slots:
+            # Like CPython: a frozen slots dataclass gets a
+            # generated __getstate__/__setstate__ pair (state is
+            # the list of field values), because the frozen
+            # __setattr__ would otherwise block copy/pickle from
+            # restoring the slots.  Each half is generated even
+            # when the class defines the other.
+            state_names = [f.name for f in real_fields]
+            if "__getstate__" not in cls.namespace:
+                def dc_getstate(self_obj):
+                    return [interp.get_attr(self_obj, name, None)
+                            for name in state_names]
+
+                cls.namespace["__getstate__"] = _GeneratedMethod(
+                    dc_getstate, "__getstate__")
+            if "__setstate__" not in cls.namespace:
+                def dc_setstate(self_obj, state):
+                    for name, value in zip(state_names, state):
+                        interp._set_attr_default(
+                            self_obj, name, value, None)
+
+                cls.namespace["__setstate__"] = _GeneratedMethod(
+                    dc_setstate, "__setstate__")
+
         for field in fields:
             if slots or field._field_type == "_FIELD_INITVAR":
                 cls.namespace.pop(field.name, None)
@@ -12603,7 +12844,16 @@ class Interpreter:
                     for klass in resolved.__mro__:
                         if "__dict__" in klass.__dict__:
                             base_has_dict = True
-            cls.own_slots = [f.name for f in real_fields]
+            # Only fields not already slotted by a base get a
+            # slot here, like CPython (T.__slots__ == ('z',)
+            # when x/y come from the base), which also makes
+            # the __getstate__ slot order match.
+            base_slots = set()
+            for base in cls.mro()[1:]:
+                base_slots.update(base.own_slots)
+            cls.own_slots = [f.name for f in real_fields
+                             if f.name not in base_slots]
+            cls.namespace["__slots__"] = tuple(cls.own_slots)
             cls.has_dict = base_has_dict
         cls.namespace["__dataclass_fields__"] = {
             f.name: f for f in fields}
@@ -13495,6 +13745,473 @@ class Interpreter:
             "json.scanner": scanner_module,
         }
 
+    def _copy_module(self):
+        # The host copy module cannot see interpreted objects:
+        # deepcopy of an instance recursed into the PyInstance
+        # bookkeeping and died with "cannot pickle 'module'
+        # object", and a shallow copy aliased the instance
+        # __dict__ instead of copying it.  `import copy`
+        # therefore returns a module implemented here, in
+        # Pyroboros itself, following CPython's copy.py: the
+        # atomic types, the list/dict/tuple dispatch, __copy__/
+        # __deepcopy__, copyreg.dispatch_table (the very same
+        # dict, so registering a reducer for an interpreted
+        # class works), and reconstruction from the reduce
+        # tuple -- which interpreted instances now produce
+        # through object.__reduce_ex__/__getstate__ above, so
+        # __getstate__/__setstate__, slots, host-type payloads
+        # and exceptions all copy the way CPython copies them.
+        # Host values reconstruct from their own reduce tuple
+        # too, so an OrderedDict or deque holding interpreted
+        # objects deep-copies instead of failing in the host.
+        interp = self
+        host_copy = importlib.import_module("copy")
+        host_copyreg = importlib.import_module("copyreg")
+        dispatch_table = host_copyreg.dispatch_table
+        copy_error = host_copy.Error
+
+        # Host types by name through _host_builtins: when
+        # Pyroboros runs Pyroboros the bare names here are the
+        # inner builtin wrappers, while type(x) still answers
+        # the host type, so identity checks must use these.
+        host = _host_builtins
+        copy_atomic = {
+            types.NoneType, host.int, host.float, host.bool,
+            host.complex, host.str, host.tuple, host.bytes,
+            host.frozenset, host.type, host.range, host.slice,
+            host.property, types.BuiltinFunctionType,
+            types.EllipsisType, types.NotImplementedType,
+            types.FunctionType, types.CodeType, weakref.ref,
+        }
+        deepcopy_atomic = {
+            types.NoneType, types.EllipsisType,
+            types.NotImplementedType, host.int, host.float,
+            host.bool, host.complex, host.bytes, host.str,
+            types.CodeType, host.type, host.range,
+            types.BuiltinFunctionType, types.FunctionType,
+            weakref.ref, host.property,
+        }
+
+        def call_any(func, args, kwargs=None):
+            """Call a user-supplied callable (a copier, a reducer,
+            the callable in a reduce tuple, ...) whatever shape
+            it has."""
+            if isinstance(func, (PyFunction, PyClass, PyInstance,
+                                 _GeneratedMethod, _StaticMethod)):
+                return interp.call_value(func, list(args),
+                                         kwargs or {}, None)
+            try:
+                return func(*args, **(kwargs or {}))
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def new_instance(cls, args, kwargs):
+            """copyreg.__newobj__/__newobj_ex__: allocate without
+            running __init__ (a host-type subclass still gets
+            its payload built from the arguments)."""
+            if isinstance(cls, PyClass):
+                instance = PyInstance(cls)
+                if cls._host_base is not None:
+                    instance.host_value = interp._host_new(
+                        cls._host_base, list(args), kwargs or {},
+                        None)
+                if _is_exception_value(instance):
+                    instance.dict.setdefault("args", ())
+                    instance.dict.setdefault("__cause__", None)
+                    instance.dict.setdefault("__context__", None)
+                    instance.dict.setdefault(
+                        "__suppress_context__", False)
+                    for base in cls._full_mro:
+                        if isinstance(base, type) and \
+                                issubclass(base, StopIteration):
+                            instance.dict.setdefault("value", None)
+                            break
+                return instance
+            try:
+                return cls.__new__(
+                    cls, *[_unwrap(arg) for arg in args],
+                    **{key: _unwrap(value)
+                       for key, value in (kwargs or {}).items()})
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def reconstructor(cls, base, recon_state):
+            """copyreg._reconstructor, the protocol 0/1 form."""
+            if isinstance(cls, PyClass):
+                instance = PyInstance(cls)
+                if cls._host_base is not None:
+                    if base is object or recon_state is None:
+                        instance.host_value = interp._host_new(
+                            cls._host_base, [], {}, None)
+                    else:
+                        try:
+                            payload = cls._host_base.__new__(
+                                cls._host_base,
+                                _unwrap(recon_state))
+                            if getattr(base, "__init__", None) \
+                                    is not object.__init__:
+                                cls._host_base.__init__(
+                                    payload, _unwrap(recon_state))
+                        except _Raise:
+                            raise
+                        except Exception as exc:
+                            interp._note_raised(exc)
+                            raise _Raise(exc)
+                        instance.host_value = payload
+                if _is_exception_value(instance):
+                    instance.dict.setdefault("args", ())
+                    instance.dict.setdefault("__cause__", None)
+                    instance.dict.setdefault("__context__", None)
+                    instance.dict.setdefault(
+                        "__suppress_context__", False)
+                return instance
+            try:
+                return host_copyreg._reconstructor(
+                    cls, base, recon_state)
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def reconstruct(x, memo, func, args, state=None,
+                        listiter=None, dictiter=None):
+            """CPython copy._reconstruct, against the interpreted
+            object model: build y from the reduce tuple, memoize
+            it before restoring state (so cycles close), then
+            __setstate__ or __dict__/slot state, then the list
+            and dict items."""
+            deep = memo is not None
+            if deep and args:
+                args = tuple(deepcopy(arg, memo) for arg in args)
+            if func is host_copyreg.__newobj__:
+                y = new_instance(args[0], args[1:], None)
+            elif func is host_copyreg.__newobj_ex__:
+                y = new_instance(args[0], args[1], args[2])
+            elif func is host_copyreg._reconstructor:
+                y = reconstructor(args[0], args[1], args[2])
+            elif func is _host_builtins.getattr and isinstance(
+                    args[0], (PyInstance, PyClass, PyModule)):
+                # A bound method reduces to getattr(obj, name).
+                y = interp.get_attr(args[0], args[1], None)
+            else:
+                y = call_any(func, list(args))
+            if deep:
+                memo[id(x)] = y
+            if state is not None:
+                if deep:
+                    state = deepcopy(state, memo)
+                setstate = _MISSING
+                if isinstance(y, PyInstance):
+                    try:
+                        setstate = interp.get_attr(
+                            y, "__setstate__", None)
+                    except _Raise as exc:
+                        if not interp._is_attribute_error(exc):
+                            raise
+                elif hasattr(y, "__setstate__"):
+                    setstate = y.__setstate__
+                if setstate is not _MISSING:
+                    call_any(setstate, [state])
+                else:
+                    if isinstance(state, tuple) and \
+                            len(state) == 2:
+                        state, slotstate = state
+                    else:
+                        slotstate = None
+                    if state is not None:
+                        if isinstance(y, PyInstance) and \
+                                not y.cls.has_dict:
+                            raise _Raise(AttributeError(
+                                "%r object has no attribute "
+                                "'__dict__'" % y.cls.name))
+                        try:
+                            if isinstance(y, PyInstance):
+                                y.dict.update(state)
+                            else:
+                                y.__dict__.update(state)
+                        except _Raise:
+                            raise
+                        except Exception as exc:
+                            interp._note_raised(exc)
+                            raise _Raise(exc)
+                    if slotstate is not None:
+                        for key, value in slotstate.items():
+                            if isinstance(y, PyInstance):
+                                interp.set_attr(y, key, value, None)
+                            else:
+                                setattr(y, key, value)
+            if listiter is not None:
+                for item in listiter:
+                    if deep:
+                        item = deepcopy(item, memo)
+                    if isinstance(y, PyInstance):
+                        call_any(
+                            interp.get_attr(y, "append", None),
+                            [item])
+                    else:
+                        y.append(item)
+            if dictiter is not None:
+                for key, value in dictiter:
+                    if deep:
+                        key = deepcopy(key, memo)
+                        value = deepcopy(value, memo)
+                    if isinstance(y, PyInstance):
+                        interp.set_item(y, key, value, None)
+                    else:
+                        y[key] = value
+            return y
+
+        def reduce_value(x, kind):
+            """The reduce tuple to reconstruct from, after the
+            __copy__/__deepcopy__ checks: a copyreg dispatch
+            entry first, then __reduce_ex__(4), then __reduce__,
+            like CPython.  kind is "shallow" or "deep" for the
+            uncopyable error message."""
+            if isinstance(x, PyInstance):
+                reductor = dispatch_table.get(x.cls)
+                if reductor is not None:
+                    return call_any(reductor, [x])
+                reduce_ex = x.cls.find("__reduce_ex__")
+                if reduce_ex is not _MISSING:
+                    if reduce_ex is not None:
+                        return call_any(
+                            interp.bind_maybe(reduce_ex, x), [4])
+                    # __reduce_ex__ = None falls back to
+                    # __reduce__ (object's, when not overridden).
+                    reduce_method = x.cls.find("__reduce__")
+                    if reduce_method is _MISSING:
+                        return interp._instance_reduce_ex(x, 0)
+                    if reduce_method is None:
+                        raise _Raise(copy_error(
+                            "un(%s)copyable object of type %s"
+                            % (kind, x.cls)))
+                    return call_any(
+                        interp.bind_maybe(reduce_method, x), [])
+                return interp._instance_reduce_ex(x, 4)
+            reductor = dispatch_table.get(type(x))
+            if reductor is not None:
+                return call_any(reductor, [x])
+            reductor = getattr(x, "__reduce_ex__", None)
+            if reductor is not None:
+                try:
+                    return reductor(4)
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    interp._note_raised(exc)
+                    raise _Raise(exc)
+            reductor = getattr(x, "__reduce__", None)
+            if reductor:
+                return call_any(reductor, [])
+            raise _Raise(copy_error(
+                "un(%s)copyable object of type %s"
+                % (kind, type(x))))
+
+        def uncopyable(x):
+            """The TypeError CPython raises for values that
+            cannot be copied at all, or None."""
+            if isinstance(x, PyModule):
+                return "cannot pickle 'module' object"
+            if isinstance(x, _ThreadGenerator):
+                return "cannot pickle 'generator' object"
+            if isinstance(x, PyroCoroutine):
+                return "cannot pickle 'coroutine' object"
+            if isinstance(x, PyroAsyncGenerator):
+                return "cannot pickle 'async_generator' object"
+            if isinstance(x, _StaticMethod):
+                return "cannot pickle 'staticmethod' object"
+            if isinstance(x, _ClassMethod):
+                return "cannot pickle 'classmethod' object"
+            return None
+
+        def copy(x):
+            if isinstance(x, PyInstance):
+                # __copy__ is looked up on the class, like
+                # CPython: an instance attribute does not count.
+                copier = x.cls.find("__copy__")
+                if copier is not _MISSING and copier is not None:
+                    return call_any(
+                        interp.bind_maybe(copier, x), [])
+                if x.host_value is not _MISSING and getattr(
+                        type(x.host_value), "__copy__",
+                        None) is not None:
+                    # A host base __copy__ (Decimal's returns
+                    # self, so a subclass copy is the instance
+                    # itself); one that builds a new host value
+                    # would lose the subclass, so only the
+                    # identity result is honoured and anything
+                    # else falls through to the reduce tuple.
+                    if x.host_value.__copy__() is x.host_value:
+                        return x
+                rv = reduce_value(x, "shallow")
+                if isinstance(rv, str):
+                    return x
+                return reconstruct(x, None, *rv)
+            if isinstance(x, (PyClass, _Property, TypeVar,
+                              TypeVarTuple, ParamSpec,
+                              TypeAliasType, _PyGenericAlias)):
+                return x
+            if isinstance(x, PyFunction):
+                if x.bound_self is not None:
+                    return x.bind(x.bound_self)
+                return x
+            if isinstance(x, _BoundClassMethod):
+                return _BoundClassMethod(interp, x.func, x.cls)
+            message = uncopyable(x)
+            if message is not None:
+                raise _Raise(TypeError(message))
+            cls = type(x)
+            if cls in copy_atomic:
+                return x
+            if cls in (host.list, host.dict, host.set,
+                       host.bytearray):
+                return x.copy()
+            if issubclass(cls, host.type):
+                # A host class (or metaclass instance) is atomic.
+                return x
+            if getattr(cls, "__copy__", None) is not None:
+                return call_any(x.__copy__, [])
+            rv = reduce_value(x, "shallow")
+            if isinstance(rv, str):
+                return x
+            return reconstruct(x, None, *rv)
+
+        def keep_alive(x, memo):
+            # CPython: x must live at least as long as the memo,
+            # since the memo is keyed by id.
+            try:
+                memo[id(memo)].append(x)
+            except KeyError:
+                memo[id(memo)] = [x]
+
+        def deepcopy(x, memo=None, _nil=[]):
+            if memo is None:
+                memo = {}
+            d = id(x)
+            y = memo.get(d, _nil)
+            if y is not _nil:
+                return y
+            # The CLI raises the host recursion limit far past
+            # CPython's, so guard the depth here: a structure
+            # nested deeper than CPython could copy raises
+            # RecursionError instead of exhausting the stack.
+            depth = getattr(interp, "_copy_depth", 0) + 1
+            if depth > 1000:
+                raise _Raise(RecursionError(
+                    "maximum recursion depth exceeded "
+                    "while deepcopying"))
+            interp._copy_depth = depth
+            try:
+                y = deepcopy_inner(x, memo)
+            finally:
+                interp._copy_depth = depth - 1
+            if y is not x:
+                memo[d] = y
+                keep_alive(x, memo)
+            return y
+
+        def deepcopy_inner(x, memo):
+            if isinstance(x, PyInstance):
+                # __deepcopy__ is looked up on the instance,
+                # like CPython: an instance attribute counts
+                # (unlike __copy__).
+                try:
+                    copier = interp.get_attr(
+                        x, "__deepcopy__", None)
+                except _Raise as exc:
+                    if not interp._is_attribute_error(exc):
+                        raise
+                    copier = None
+                if copier is not None:
+                    result = call_any(copier, [memo])
+                    if result is x.host_value and \
+                            x.host_value is not _MISSING:
+                        # A host base __deepcopy__ returning
+                        # self (Decimal): the copy is the
+                        # instance itself, not its payload.
+                        return x
+                    return result
+                rv = reduce_value(x, "deep")
+                if isinstance(rv, str):
+                    return x
+                return reconstruct(x, memo, *rv)
+            if isinstance(x, (PyClass, _Property, TypeVar,
+                              TypeVarTuple, ParamSpec,
+                              TypeAliasType, _PyGenericAlias)):
+                return x
+            if isinstance(x, PyFunction):
+                if x.bound_self is not None:
+                    return x.bind(deepcopy(x.bound_self, memo))
+                return x
+            if isinstance(x, _BoundClassMethod):
+                return _BoundClassMethod(
+                    interp, x.func, deepcopy(x.cls, memo))
+            message = uncopyable(x)
+            if message is not None:
+                raise _Raise(TypeError(message))
+            cls = type(x)
+            if cls in deepcopy_atomic:
+                return x
+            if cls is host.list:
+                y = []
+                memo[id(x)] = y
+                for item in x:
+                    y.append(deepcopy(item, memo))
+                return y
+            if cls is host.dict:
+                y = {}
+                memo[id(x)] = y
+                for key, value in x.items():
+                    y[deepcopy(key, memo)] = deepcopy(value, memo)
+                return y
+            if cls is host.tuple:
+                y = [deepcopy(item, memo) for item in x]
+                # The tuple itself is not memoized, but a
+                # recursive structure inside may have memoized
+                # a copy of it; check before rebuilding.
+                try:
+                    return memo[id(x)]
+                except KeyError:
+                    pass
+                for original, copied in zip(x, y):
+                    if original is not copied:
+                        return tuple(y)
+                return x
+            if cls is types.MethodType:
+                return cls(x.__func__,
+                           deepcopy(x.__self__, memo))
+            if issubclass(cls, host.type):
+                return x
+            copier = getattr(x, "__deepcopy__", None)
+            if copier is not None:
+                return call_any(copier, [memo])
+            rv = reduce_value(x, "deep")
+            if isinstance(rv, str):
+                return x
+            return reconstruct(x, memo, *rv)
+
+        for _func in (copy, deepcopy):
+            _func.__qualname__ = _func.__name__
+
+        env = Env()
+        env.vars["__name__"] = "copy"
+        env.vars["__package__"] = ""
+        env.vars["__all__"] = ["Error", "copy", "deepcopy"]
+        env.vars["__doc__"] = host_copy.__doc__
+        env.vars["Error"] = copy_error
+        env.vars["error"] = copy_error
+        env.vars["copy"] = copy
+        env.vars["deepcopy"] = deepcopy
+        env.vars["dispatch_table"] = dispatch_table
+        return PyModule("copy", env)
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -13540,6 +14257,14 @@ class Interpreter:
             self.modules["json"] = module
             self.modules.update(submodules)
             return self.modules[dotted]
+        if dotted == "copy":
+            # Same reason: the host module cannot see interpreted
+            # objects (deepcopy died on the instance bookkeeping,
+            # a shallow copy aliased the instance __dict__).  A
+            # local copy.py (checked just above) still wins.
+            module = self._copy_module()
+            self.modules[dotted] = module
+            return module
         try:
             module = importlib.import_module(dotted)
         except Exception as exc:

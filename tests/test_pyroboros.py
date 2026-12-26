@@ -4920,6 +4920,393 @@ class E(json.JSONEncoder):
 print(E().encode({"a": 1}), E().encode("hi"))
 print(json.dumps({"a": 1}, cls=E))
 """,
+    # copy (implemented in Pyroboros itself; the host module
+    # cannot see interpreted objects, so deepcopy died and a
+    # shallow copy aliased the instance __dict__)
+    """
+import copy
+class P:
+    def __init__(self, x): self.x = x; self.lst = [x]
+    def __repr__(self): return f"P({self.x},{self.lst})"
+p = P(1)
+q = copy.copy(p)
+print(q, q is p, q.lst is p.lst)
+q.x = 99
+print(p.x, q.x)
+r = copy.deepcopy(p)
+print(r, r.lst is p.lst)
+shared = [1]
+d = copy.deepcopy({"a": shared, "b": shared})
+print(d, d["a"] is d["b"], d["a"] is shared)
+c = []
+c.append(c)
+cc = copy.deepcopy(c)
+print(cc[0] is cc, cc is c)
+class Node:
+    def __init__(self, name): self.name = name; self.next = None
+a = Node("a"); b = Node("b"); a.next = b; b.next = a
+a2 = copy.deepcopy(a)
+print(a2.next.name, a2.next.next is a2)
+t = ([1], 2)
+print(copy.copy(t) is t, copy.deepcopy(t), copy.deepcopy(t)[0] is t[0])
+plain = (1, "x")
+print(copy.deepcopy(plain) is plain)
+for v in [1, "s", None, True, 1.5, b"x", range(3), Ellipsis]:
+    print(type(v).__name__, copy.copy(v) is v, copy.deepcopy(v) is v)
+print(copy.deepcopy({1, 2}), copy.copy(frozenset([1])) is not None)
+fs = frozenset([1])
+print(copy.copy(fs) is fs, copy.deepcopy(fs) is fs)
+sl = slice(1, [2])
+print(copy.copy(sl) is sl, copy.deepcopy(sl), copy.deepcopy(sl).stop is sl.stop)
+""",
+    """
+import copy
+class C:
+    def __copy__(self): return "copied"
+    def __deepcopy__(self, memo): return "deep"
+print(copy.copy(C()), copy.deepcopy(C()))
+class OnlyDeep:
+    def __deepcopy__(self, memo): return "deep only"
+print(type(copy.copy(OnlyDeep())).__name__, copy.deepcopy(OnlyDeep()))
+class OnlyShallow:
+    def __copy__(self): return "shallow only"
+print(copy.copy(OnlyShallow()), type(copy.deepcopy(OnlyShallow())).__name__)
+class Inst:
+    pass
+inst = Inst()
+inst.__copy__ = lambda: "instance copy"
+inst.__deepcopy__ = lambda memo: "instance deep"
+print(type(copy.copy(inst)).__name__, copy.deepcopy(inst))
+class Shared:
+    def __deepcopy__(self, memo): return Shared()
+s = Shared()
+pair = copy.deepcopy([s, s])
+print(pair[0] is pair[1])
+memo = {}
+x = [1]
+y = copy.deepcopy(x, memo)
+print(copy.deepcopy(x, memo) is y, len(memo), id(memo) in memo)
+fake = ["fake"]
+print(copy.deepcopy(x, {id(x): fake}) is fake)
+for fn in [lambda: copy.copy(), lambda: copy.copy(1, 2),
+           lambda: copy.deepcopy(1, 2, 3)]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+""",
+    """
+import copy
+class G:
+    def __init__(self): self.v = [1]
+    def __getstate__(self): return {"v": self.v, "extra": 9}
+    def __setstate__(self, state):
+        self.v = state["v"]; self.extra = state["extra"]
+g = copy.deepcopy(G())
+print(g.v, g.extra)
+class Slots:
+    __slots__ = ("x", "y")
+    def __init__(self): self.x = [1]
+s = copy.deepcopy(Slots())
+print(s.x, hasattr(s, "y"))
+class Both:
+    __slots__ = ("x", "__dict__")
+    def __init__(self): self.x = [1]; self.z = [2]
+both = copy.deepcopy(Both())
+print(both.x, both.z)
+from dataclasses import dataclass, field
+@dataclass(frozen=True)
+class Frozen:
+    x: list
+f = Frozen([1])
+fc = copy.deepcopy(f)
+print(fc, fc.x is f.x)
+@dataclass(frozen=True, slots=True)
+class FrozenSlots:
+    x: list
+    y: int = 3
+fs = FrozenSlots([1])
+print(fs.__getstate__())
+fsc = copy.deepcopy(fs)
+print(fsc, fsc.x is fs.x, copy.copy(fs))
+@dataclass(slots=True)
+class Slotted:
+    x: int
+    y: list = field(default_factory=list)
+@dataclass(slots=True)
+class SubSlotted(Slotted):
+    z: int = 3
+print(Slotted.__slots__ if hasattr(Slotted, "__slots__") else None,
+      SubSlotted(1).__getstate__())
+print(copy.deepcopy(SubSlotted(1)))
+""",
+    """
+import copy
+class MyList(list): pass
+ml = MyList([1, [2]]); ml.tag = [3]
+mlc = copy.copy(ml)
+print(type(mlc).__name__, mlc, mlc.tag is ml.tag, mlc[1] is ml[1])
+mld = copy.deepcopy(ml)
+print(type(mld).__name__, mld, mld.tag is ml.tag, mld[1] is ml[1])
+class MyDict(dict): pass
+md = MyDict(a=[1]); md.tag = 2
+print(copy.deepcopy(md), copy.deepcopy(md)["a"] is md["a"],
+      copy.deepcopy(md).tag)
+class MyInt(int): pass
+mi = MyInt(5); mi.tag = [1]
+print(copy.copy(mi), type(copy.copy(mi)).__name__,
+      copy.deepcopy(mi).tag is mi.tag)
+class MyStr(str): pass
+print(copy.deepcopy(MyStr("hi")), type(copy.deepcopy(MyStr("hi"))).__name__)
+class MySet(set): pass
+ms = MySet([1, 2]); ms.tag = [3]
+msd = copy.deepcopy(ms)
+print(type(msd).__name__, sorted(msd), msd.tag is ms.tag, repr(MySet([1])))
+class MyTuple(tuple): pass
+mt = MyTuple((1, [2])); mt.tag = 3
+mtd = copy.deepcopy(mt)
+print(mtd, mtd[1] is mt[1], mtd.tag, type(mtd).__name__)
+class MyFrozen(frozenset): pass
+print(copy.deepcopy(MyFrozen([1])), type(copy.deepcopy(MyFrozen([1]))).__name__)
+self_list = MyList()
+self_list.append(self_list)
+slc = copy.deepcopy(self_list)
+print(slc[0] is slc, type(slc).__name__)
+""",
+    """
+import copy, copyreg
+class R:
+    def __reduce_ex__(self, protocol): return (str, ("reduced",))
+print(copy.copy(R()), copy.deepcopy(R()))
+class R2:
+    def __reduce__(self): return (str, ("r2",))
+print(copy.copy(R2()), R2().__reduce_ex__(4))
+class StrReduce:
+    def __reduce__(self): return "globalname"
+sr = StrReduce()
+print(copy.copy(sr) is sr, copy.deepcopy(sr) is sr)
+class D:
+    pass
+copyreg.dispatch_table[D] = lambda x: (str, ("via dispatch",))
+print(copy.copy(D()), copy.deepcopy(D()))
+print(copy.dispatch_table is copyreg.dispatch_table)
+del copyreg.dispatch_table[D]
+print(type(copy.copy(D())).__name__)
+class GN:
+    def __new__(cls, v): obj = super().__new__(cls); obj.v = v; return obj
+    def __getnewargs__(self): return (self.v,)
+print(copy.deepcopy(GN(7)).v)
+class GNX:
+    def __new__(cls, v=0, **k):
+        obj = super().__new__(cls); obj.v = v; obj.k = k; return obj
+    def __getnewargs_ex__(self): return ((self.v,), {"extra": 1})
+gnx = copy.deepcopy(GNX(7))
+print(gnx.v, gnx.k)
+class Uncopyable:
+    __reduce_ex__ = None
+    __reduce__ = None
+for fn in [lambda: copy.copy(Uncopyable()),
+           lambda: copy.deepcopy(Uncopyable())]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+class RexNone:
+    def __init__(self): self.x = [1]
+    __reduce_ex__ = None
+print(copy.deepcopy(RexNone()).x)
+class ReduceNone:
+    __reduce__ = None
+try:
+    copy.copy(ReduceNone())
+except Exception as e:
+    print(type(e).__name__, e)
+""",
+    """
+import copy
+class MyErr(Exception): pass
+me = MyErr("a", 1); me.extra = [1]
+mec = copy.deepcopy(me)
+print(mec.args, mec.extra, mec.extra is me.extra, type(mec).__name__)
+try:
+    try:
+        raise ValueError("inner")
+    except ValueError:
+        raise RuntimeError("outer")
+except RuntimeError as outer:
+    copied = copy.deepcopy(outer)
+    print(copied.args, copied.__cause__, copied.__context__)
+g = ExceptionGroup("g", [ValueError([1]), TypeError("t")])
+gc = copy.deepcopy(g)
+print(gc.message, [type(e).__name__ for e in gc.exceptions],
+      gc.exceptions[0].args)
+from collections import OrderedDict, Counter, defaultdict, deque
+class P:
+    def __init__(self, x): self.x = [x]
+od = OrderedDict(a=[P(1)])
+odc = copy.deepcopy(od)
+print(type(odc).__name__, odc["a"][0].x, odc["a"][0] is od["a"][0])
+dd = defaultdict(list, {"a": [1]})
+ddc = copy.deepcopy(dd)
+print(type(ddc).__name__, ddc["a"], ddc["a"] is dd["a"],
+      ddc.default_factory is list)
+dq = deque([[1], P(2)])
+dqc = copy.deepcopy(dq)
+print(dqc[0], dqc[0] is dq[0], dqc[1].x)
+print(copy.deepcopy(Counter("aab")))
+import decimal, fractions, datetime
+class MyDec(decimal.Decimal): pass
+dec = MyDec("1.5")
+print(copy.copy(dec) is dec, copy.deepcopy(dec) is dec)
+class MyFrac(fractions.Fraction): pass
+frac = MyFrac(1, 3)
+print(copy.deepcopy(frac), type(copy.deepcopy(frac)).__name__,
+      copy.deepcopy(frac) is frac)
+class MyTD(datetime.timedelta): pass
+td = MyTD(days=1); td.tag = 2
+tdc = copy.deepcopy(td)
+print(tdc, type(tdc).__name__, hasattr(tdc, "tag"))
+""",
+    """
+import copy
+class M:
+    def __init__(self): self.items = [1]
+    def meth(self): return self.items
+m = M()
+bm = m.meth
+print(bm.__self__ is m, bm.__func__ is M.meth)
+print(copy.copy(bm).__self__ is m, copy.copy(bm)())
+deep_bm = copy.deepcopy(bm)
+print(deep_bm.__self__ is m, deep_bm())
+class SC:
+    @classmethod
+    def cm(cls): return cls.__name__
+print(copy.copy(SC.cm)(), copy.deepcopy(SC.cm)())
+def fn(): pass
+print(copy.copy(fn) is fn, copy.deepcopy(fn) is fn)
+print(copy.copy(M) is M, copy.deepcopy(M) is M)
+print(copy.__all__, copy.Error is copy.error,
+      issubclass(copy.Error, Exception))
+class MyCopyError(copy.Error): pass
+try:
+    raise MyCopyError("boom")
+except copy.error as e:
+    print("caught", e)
+def gen(): yield 1
+import os
+class WithSlots:
+    @staticmethod
+    def sm(): return 1
+for fn in [lambda: copy.copy(gen()), lambda: copy.deepcopy(os),
+           lambda: copy.copy(WithSlots.__dict__["sm"])]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+ns = {}
+exec("from copy import *", ns)
+print(sorted(k for k in ns if not k.startswith("_")))
+""",
+    """
+import copy
+class P:
+    def __init__(self): self.x = [1]
+p = P()
+print(p.__getstate__(), p.__getstate__() is p.__dict__)
+print(P.__getstate__(p))
+rv = p.__reduce_ex__(4)
+print(rv[0].__name__, rv[1][0].__name__, rv[2], rv[3], rv[4])
+print(object.__reduce_ex__(p, 4)[2])
+rv0 = p.__reduce_ex__(0)
+print(rv0[0].__name__, rv0[1][0].__name__, rv0[1][1].__name__, rv0[2])
+print(p.__reduce__()[0].__name__)
+class Empty: pass
+print(Empty().__getstate__())
+class Slots:
+    __slots__ = ("x", "y")
+s = Slots(); s.x = 1
+print(s.__getstate__(), Slots().__getstate__())
+class MyList(list): pass
+ml = MyList([1, 2]); ml.tag = 3
+rv = ml.__reduce_ex__(4)
+print(rv[0].__name__, rv[1][0].__name__, rv[2], list(rv[3]))
+print(ValueError("hi").__reduce_ex__(4)[1])
+e = ValueError("hi"); e.extra = 1
+print(e.__getstate__(), e.__reduce_ex__(4)[2])
+for fn in [lambda: p.__reduce_ex__(), lambda: p.__reduce_ex__(4, 5),
+           lambda: p.__getstate__(1), lambda: p.__reduce__(1)]:
+    try:
+        print(fn())
+    except Exception as err:
+        print(type(err).__name__, err)
+print(hasattr(P, "__getstate__"), hasattr(p, "__reduce_ex__"))
+""",
+    """
+import copy
+class K:
+    def __init__(self, v): self.v = v
+    def __hash__(self): return hash(self.v)
+    def __eq__(self, other):
+        return isinstance(other, K) and other.v == self.v
+    def __repr__(self): return f"K({self.v})"
+kd = {K(1): [1]}
+kd2 = copy.deepcopy(kd)
+print(kd2, list(kd2)[0] is list(kd)[0], kd2[K(1)])
+st = {K(2)}
+st2 = copy.deepcopy(st)
+print(st2, list(st2)[0] is list(st)[0])
+fs = frozenset([K(3)])
+print(copy.deepcopy(fs), list(copy.deepcopy(fs))[0] is list(fs)[0])
+ba = bytearray(b"ab")
+bac = copy.deepcopy(ba)
+print(bac, bac is ba, copy.copy(ba))
+import array, datetime, re
+print(copy.deepcopy(array.array("i", [1, 2])))
+print(copy.deepcopy(datetime.datetime(2020, 1, 2, 3, 4)))
+pattern = re.compile("a+")
+print(copy.deepcopy(pattern) is pattern, copy.copy(pattern) is pattern)
+import io
+sio = io.StringIO("hi")
+sio.read()
+sio_copy = copy.deepcopy(sio)
+print(sio_copy.getvalue(), sio_copy.tell())
+class WithGetattr:
+    def __getattr__(self, name):
+        if name == "__deepcopy__":
+            return lambda memo: "fabricated"
+        raise AttributeError(name)
+print(copy.deepcopy(WithGetattr()))
+print(type(copy.copy(WithGetattr())).__name__)
+""",
+    """
+import copy
+def work(n):
+    class Box:
+        def __init__(self, v): self.v = [v]
+        def __repr__(self): return f"Box({self.v})"
+    boxes = [Box(i) for i in range(n)]
+    copied = copy.deepcopy(boxes)
+    copied[0].v.append(99)
+    return boxes, copied, copied[0] is boxes[0]
+print(work(3))
+from dataclasses import dataclass
+@dataclass
+class Outer:
+    inner: list
+    name: str = "x"
+def clone(o):
+    result = copy.deepcopy(o)
+    result.inner.append("new")
+    return o, result
+print(clone(Outer([1, 2])))
+class Counter:
+    def __init__(self): self.count = [0]
+    def bump(self):
+        self.count[0] += 1
+        return copy.deepcopy(self).count
+print(Counter().bump())
+print([copy.deepcopy([i, [i]]) for i in range(3)])
+""",
 ]
 
 

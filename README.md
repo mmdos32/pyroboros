@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.29.0
+## What works in v0.30.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -271,8 +271,38 @@ python3 pyroboros.py examples/demo.py
   encoding error, and the decoder hooks being captured when
   the decoder is built. `json.encoder`/`json.decoder`/
   `json.scanner` are the same objects as `json`'s
+- `copy`, implemented in Pyroboros itself (the host module cannot
+  see interpreted objects, so `deepcopy` died on the instance
+  bookkeeping and a shallow copy aliased the instance `__dict__`):
+  `copy`/`deepcopy` with CPython's atomic types, list/dict/tuple
+  dispatch (shared and cyclic structures keep their shape through
+  the memo, which is honoured and kept alive like CPython's),
+  `__copy__` (looked up on the class) and `__deepcopy__` (looked
+  up on the instance, so an instance attribute counts -- the same
+  asymmetry as CPython), `copyreg.dispatch_table` (the very same
+  dict, so registering a reducer for an interpreted class works),
+  and reconstruction from the reduce tuple. Interpreted instances
+  now have `object.__reduce_ex__`/`__reduce__`/`__getstate__` like
+  CPython (they were missing before): a user `__reduce__` wins at
+  every protocol, `__getstate__`/`__setstate__`, `__slots__` state,
+  `__getnewargs__`/`__getnewargs_ex__`, exceptions and groups
+  (args plus state, `__cause__`/`__context__` not copied), and
+  host-type subclasses adapt their payload's reduce tuple (a list
+  subclass carries its items and `__dict__`, an int subclass its
+  value, a `timedelta` subclass loses its `__dict__` exactly as in
+  CPython). Host values reconstruct from their own reduce tuple
+  too, so an `OrderedDict`/`deque`/`defaultdict` holding
+  interpreted objects deep-copies, a `Decimal` subclass copy is
+  the instance itself, bound methods copy with their `__self__`
+  (deepcopy copies the instance too), and modules, generators,
+  coroutines and `staticmethod`/`classmethod` objects raise
+  CPython's `cannot pickle ...` `TypeError`. A frozen slots
+  dataclass gets the generated `__getstate__`/`__setstate__` pair
+  CPython gives it, so it deep-copies, and a `set` subclass reprs
+  with its name (`MySet({1})`)
 - Imports: standard library modules, plus local `.py` files are
-  interpreted by Pyroboros itself
+  interpreted by Pyroboros itself; `from module import *` honours
+  the module's `__all__`
 - A bytecode compiler + stack VM for plain functions in the
   supported subset (roughly 2x faster than the tree-walker alone
   on `fib`/loop benchmarks), with automatic fallback for the rest;
@@ -405,7 +435,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-302 differential tests: every snippet must print exactly what CPython
+312 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
