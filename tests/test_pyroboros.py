@@ -5604,6 +5604,345 @@ try:
 except Exception as e:
     print(type(e).__name__, e)
 """,
+    # private name mangling (v0.32.0)
+    """
+class Account:
+    __rate = 2
+    def __init__(self, balance):
+        self.__balance = balance
+    def __fee(self):
+        return self.__balance * self.__rate
+    def total(self):
+        return self.__balance + self.__fee()
+a = Account(100)
+print(a.total(), a._Account__balance, Account._Account__rate)
+print(hasattr(a, '__balance'), hasattr(Account, '__rate'))
+print(sorted(k for k in vars(Account) if 'rate' in k or 'fee' in k))
+print(Account._Account__fee.__name__, Account._Account__fee.__qualname__)
+class Sub(Account):
+    __rate = 10
+    def sub_total(self):
+        return self._Account__balance * self.__rate
+print(Sub(5).total(), Sub(5).sub_total())
+class Base:
+    def __who(self):
+        return 'base'
+    def call(self):
+        return self.__who()
+class Child(Base):
+    def __who(self):
+        return 'child'
+print(Child().call(), Child()._Child__who())
+""",
+    """
+class A:
+    __x = 1
+    __y_ = 2
+    __z__ = 3
+    ___w = 4
+    def m(self, __p=5, *, __q=6):
+        __local = 7
+        return __p, __q, __local, sorted(locals())
+a = A()
+print([k for k in sorted(vars(A)) if k in
+       ('_A__x', '_A__y_', '__z__', '_A___w')])
+print(a.m(), a.m(10, _A__q=11))
+try:
+    a.m(__p=10)
+except TypeError as e:
+    print('TypeError', str(e).split('.')[-1])
+print(dict(__x=1))
+class _B:
+    __x = 1
+class __C:
+    __x = 2
+class ___:
+    __x = 3
+print(_B._B__x, __C._C__x, [k for k in vars(___) if 'x' in k])
+class Outer:
+    class __Inner:
+        __v = 8
+        def get(self):
+            return self.__v
+    def make(self):
+        return self.__Inner
+inner = Outer().make()
+print(inner.__name__, inner.__qualname__, inner().get())
+print([k for k in vars(Outer) if 'Inner' in k],
+      [k for k in vars(inner) if 'v' in k])
+""",
+    """
+class Counter:
+    __slots__ = ('__count', 'label')
+    def __init__(self, label):
+        self.__count = 0
+        self.label = label
+    def bump(self):
+        self.__count += 1
+        return self.__count
+c = Counter('x')
+print(c.bump(), c.bump(), c.label, c._Counter__count)
+print(Counter.__slots__, sorted(k for k in vars(Counter)
+      if 'count' in k or k == 'label'))
+print(Counter._Counter__count, Counter.label)
+print(c.__getstate__())
+try:
+    print(c.__count)
+except AttributeError as e:
+    print('AttributeError', e)
+import copy, pickle
+print(copy.deepcopy(c)._Counter__count,
+      pickle.loads(pickle.dumps(c))._Counter__count)
+class A:
+    __slots__ = ('__x',)
+    def __init__(self):
+        self.__x = 1
+    def get(self):
+        return self.__x
+class B(A):
+    __slots__ = ('__x',)
+    def __init__(self):
+        A.__init__(self)
+        self.__x = 2
+    def getb(self):
+        return self.__x
+b = B()
+print(b.get(), b.getb(), b.__getstate__())
+print(copy.deepcopy(b).get(), copy.deepcopy(b).getb())
+Dyn = type('Dyn', (), {'__slots__': ('__y',)})
+d = Dyn()
+d._Dyn__y = 9
+print(d._Dyn__y, sorted(k for k in vars(Dyn) if 'y' in k))
+try:
+    class Bad:
+        __slots__ = ('__y',)
+        __y = 1
+except ValueError as e:
+    print('ValueError', e)
+class S1:
+    __slots__ = '__y'
+    def __init__(self):
+        self.__y = 1
+class S2:
+    __slots__ = {'__y': 'doc', 'z': 'doc2'}
+    def __init__(self):
+        self.__y = 2
+print(S1.__slots__, S1()._S1__y, S2.__slots__, S2()._S2__y)
+class Dup:
+    __slots__ = ('__x', '_Dup__x', '__x')
+dup = Dup()
+dup._Dup__x = 6
+print(Dup.__slots__, dup._Dup__x,
+      sorted(k for k in vars(Dup) if 'x' in k))
+""",
+    """
+__g = 10
+class E:
+    global __g
+    __g = 20
+    try:
+        raise ValueError('x')
+    except ValueError as __e:
+        saved = type(__e).__name__
+    for __i in range(2):
+        pass
+    import os as __os
+    from os import path as __path
+    __a, *__b = 1, 2, 3
+    __w = (__v := 4)
+    __ann: int = 5
+    __only: int
+print(__g, _E__g if False else globals().get('_E__g'))
+print(sorted(k for k in vars(E) if not k.startswith('__')))
+print(E.saved, E._E__i, E._E__a, E._E__b, E._E__w, E._E__v)
+print(E.__annotations__)
+class P:
+    def __init__(self, v):
+        self.__x = v
+    def test(self, obj):
+        match obj:
+            case P(__x=__cap):
+                return ('kw', __cap)
+            case _:
+                return 'no'
+print(P(1).test(P(2)))
+class Color:
+    __RED = 1
+    def test(self, v):
+        match v:
+            case Color.__RED:
+                return 'red'
+            case [__first, *__rest]:
+                return __first, __rest
+            case _:
+                return 'no'
+print(Color().test(1), Color().test([7, 8, 9]))
+""",
+    """
+class N:
+    __x = 5
+    def m(self):
+        def inner():
+            return self.__x
+        f = lambda __p=1: self.__x + __p
+        vals = [self.__x + __i for __i in range(2)]
+        total = 0
+        for __i in range(3):
+            total += __i
+        try:
+            raise ValueError
+        except ValueError as __e:
+            caught = type(__e).__name__
+        return inner(), f(), vals, total, caught, f"{self.__x=}"
+    def make(self):
+        class __Local:
+            __v = 3
+            def get(self):
+                return self.__v
+        return __Local
+print(N().m())
+local = N().make()
+print(local.__name__, local.__qualname__, local().get())
+def outer():
+    class Hidden:
+        __x = 1
+        def get(self):
+            __y = 2
+            return self.__x + __y
+    return Hidden().get()
+print(outer())
+class D:
+    __x = 1
+    def m(self):
+        self.__x += 10
+        value = self.__x
+        del self.__x
+        return value, vars(self)
+print(D().m())
+""",
+    """
+import dataclasses
+@dataclasses.dataclass
+class Point:
+    __x: int = 3
+    y: int = 4
+    def get(self):
+        return self.__x
+p = Point()
+print(p, p.get(), p._Point__x, Point.__match_args__)
+print([f.name for f in dataclasses.fields(Point)])
+@dataclasses.dataclass(slots=True)
+class SlotPoint:
+    __x: int = 3
+    def get(self):
+        return self.__x
+sp = SlotPoint(9)
+print(sp, sp.get(), SlotPoint.__slots__)
+print(sorted(k for k in vars(SlotPoint) if 'x' in k))
+import copy
+print(copy.deepcopy(sp).get())
+@dataclasses.dataclass(frozen=True, slots=True)
+class Frozen:
+    __x: int = 1
+print(copy.deepcopy(Frozen(2))._Frozen__x)
+""",
+    """
+class G[__W]:
+    __y: __W = None
+    x = __W
+    def m(self, v: __W) -> __W:
+        return v
+    def who(self):
+        return __W
+print(G.x, G.__type_params__, G.m.__annotations__)
+print(G().m(4), G().who(),
+      sorted(k for k in vars(G) if 'y' in k))
+class A:
+    def m[__U](self, v: __U) -> __U:
+        return __U
+    def shadow(self):
+        __U = 9
+        return __U, sorted(locals())
+print(A().m(1), A.m.__type_params__, A().shadow())
+class S[__W]:
+    __W = 5
+    x = __W
+    def m(self):
+        return __W
+print(S.x, S().m())
+class T:
+    type __Alias = int
+    type Alias2[__U] = list[__U]
+print([k for k in vars(T) if 'Alias' in k],
+      T._T__Alias.__name__, T.Alias2.__value__)
+__Base = int
+_Bound__Base = str
+class Bound[__T: __Base]:
+    pass
+print(Bound.__type_params__[0].__bound__)
+_Inner__Base = bytes
+class Outer2:
+    __Base = float
+    class Inner[__T: __Base]:
+        pass
+print(Outer2.Inner.__type_params__[0].__bound__)
+""",
+    """
+class Box:
+    def __init__(self, v):
+        self.__v = v
+    @property
+    def v(self):
+        return self.__v * 2
+    @v.setter
+    def v(self, value):
+        self.__v = value
+b = Box(3)
+print(b.v, vars(b))
+b.v = 10
+print(b.v, b._Box__v)
+class Registry:
+    __items = []
+    @classmethod
+    def add(cls, item):
+        cls.__items.append(item)
+        return list(cls.__items)
+    @staticmethod
+    def __secret():
+        return 'shh'
+    @classmethod
+    def reveal(cls):
+        return cls.__secret()
+print(Registry.add(1), Registry.add(2), Registry.reveal())
+print([k for k in vars(Registry) if 'items' in k
+       or 'secret' in k])
+""",
+    """
+from __future__ import annotations
+import asyncio, enum
+class A:
+    __x: __Missing = 1
+    def m(self, __p: __Missing) -> __Missing:
+        return __p
+    async def am(self):
+        __y = 2
+        return self.__x + __y
+    def gen(self):
+        yield self.__x
+print(A.__annotations__, A.m.__annotations__, A().m(2))
+print(asyncio.run(A().am()), list(A().gen()))
+class Color(enum.Enum):
+    __RED = 1
+    BLUE = 2
+print(list(Color), [k for k in vars(Color) if 'RED' in k])
+class Meta(type):
+    def __new__(mcls, name, bases, ns, **kw):
+        print('meta', name, sorted(k for k in ns if 'x' in k), kw)
+        return super().__new__(mcls, name, bases, ns)
+class B(metaclass=Meta, __opt=1):
+    __x = 1
+print(B._B__x)
+""",
 ]
 
 

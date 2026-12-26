@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.31.0"
+VERSION = "0.32.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -405,6 +405,22 @@ class Node:
             return self.fields[name]
         except KeyError:
             raise AttributeError(name)
+
+
+def _mangle_name(class_name, name):
+    """CPython private name mangling: an identifier of the form
+    __spam (at most one trailing underscore) textually inside a
+    class definition becomes _ClassName__spam, with leading
+    underscores stripped from the class name.  A class whose
+    name is all underscores mangles nothing."""
+    if not class_name or not isinstance(name, str):
+        return name
+    if not name.startswith("__") or name.endswith("__"):
+        return name
+    stripped = class_name.lstrip("_")
+    if not stripped:
+        return name
+    return "_" + stripped + name
 
 
 class Parser:
@@ -1840,7 +1856,9 @@ class Parser:
 
 def parse(source, filename="<pyroboros>"):
     tokens = Lexer(source, filename).tokenize()
-    return Parser(tokens, filename).parse_program()
+    tree = Parser(tokens, filename).parse_program()
+    _mangle_tree(tree)
+    return tree
 
 
 # --------------------------------------------------------------------------
@@ -2000,7 +2018,7 @@ def _analyze_scope(body, params):
             return
         kind = value.kind
         if kind == "def":
-            bound.add(value.name)
+            bound.add(getattr(value, "bind_name", value.name))
             walk(value.decorators, in_comp)
             walk(list(value.params["defaults"].values()), in_comp)
             walk(list(value.params["kwdefaults"].values()), in_comp)
@@ -2013,10 +2031,10 @@ def _analyze_scope(body, params):
         if kind == "typealias":
             # The value is lazy (its own scope); only the name
             # binds here.
-            bound.add(value.name)
+            bound.add(getattr(value, "bind_name", value.name))
             return
         if kind == "class":
-            bound.add(value.name)
+            bound.add(getattr(value, "bind_name", value.name))
             walk(value.decorators, in_comp)
             walk(value.bases, in_comp)
             walk(list(getattr(value, "keywords", {}).values()), in_comp)
@@ -2075,13 +2093,15 @@ def _analyze_scope(body, params):
             walk(value.finalbody, in_comp)
             return
         if kind == "import":
-            for dotted, alias in value.names:
-                bound.add(alias or dotted.split(".")[0])
+            for entry in value.names:
+                bound.add(entry[2] if len(entry) > 2
+                          else entry[1] or entry[0].split(".")[0])
             return
         if kind == "fromimport":
             if not value.star:
-                for name, alias in value.names:
-                    bound.add(alias or name)
+                for entry in value.names:
+                    bound.add(entry[2] if len(entry) > 2
+                              else entry[1] or entry[0])
             return
         if kind == "match":
             walk(value.subject, in_comp)
@@ -2180,7 +2200,7 @@ def _collect_refs(value, comp_bound, subtract, out):
         refs = set()
         _collect_refs(value.value, comp_bound, subtract, refs)
         refs.difference_update(_type_param_names(value))
-        refs.discard(value.name)
+        refs.discard(getattr(value, "bind_name", value.name))
         out.update(refs - comp_bound)
         return
     if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
@@ -2391,6 +2411,360 @@ def _captured_names(body, local_names):
 
     walk(body)
     return captured, bool(makes_functions)
+
+# --------------------------------------------------------------------------
+# Private name mangling (v0.32.0)
+#
+# CPython mangles every identifier of the form __spam textually
+# occurring in a class definition to _ClassName__spam: class
+# variables, methods, nested class/def names (the binding only --
+# __name__/__qualname__ keep the written name), attribute names,
+# bare names, parameters and locals of methods (and of functions
+# nested inside them), global/nonlocal names, import aliases,
+# except-as / match capture / walrus / annotated-assignment
+# targets.  Keyword argument names (calls, class keywords, class
+# pattern keywords) and strings are NOT mangled, and neither are
+# PEP 695 type parameter names: a load of a type parameter keeps
+# its written name unless a binding in the scope shadows it.
+# The transform runs once in parse(), so the tree-walker, the
+# bytecode compiler and every scope analysis downstream simply
+# see the mangled names.  Private __slots__ entries are mangled
+# separately in PyClass, where the class name is known even for
+# a class built by a type() call.
+# --------------------------------------------------------------------------
+
+_MANGLE_LOCAL = threading.local()
+
+
+def _pattern_capture_names(pattern, out):
+    kind = pattern.kind
+    if kind == "pat_capture":
+        out.add(pattern.name)
+    elif kind == "pat_star":
+        if pattern.name:
+            out.add(pattern.name)
+    elif kind == "pat_as":
+        _pattern_capture_names(pattern.pattern, out)
+        if pattern.name and pattern.name != "_":
+            out.add(pattern.name)
+    elif kind == "pat_seq":
+        for elt in pattern.elts:
+            _pattern_capture_names(elt, out)
+    elif kind == "pat_or":
+        for alt in pattern.alts:
+            _pattern_capture_names(alt, out)
+    elif kind == "pat_map":
+        for _key, sub in pattern.items:
+            _pattern_capture_names(sub, out)
+        if pattern.rest:
+            out.add(pattern.rest)
+    elif kind == "pat_class":
+        for sub in pattern.pos:
+            _pattern_capture_names(sub, out)
+        for _attr, sub in pattern.kw:
+            _pattern_capture_names(sub, out)
+
+
+def _mangle_params(params, class_name):
+    """Rename a parameter list's private names in place; the
+    defaults/kwdefaults/annotations dicts are keyed by the
+    written name, so their keys follow."""
+    mapping = {}
+
+    def rename(name):
+        if name is None:
+            return None
+        mangled = _mangle_name(class_name, name)
+        mapping[name] = mangled
+        return mangled
+
+    params["posonly"] = [rename(name) for name in params["posonly"]]
+    params["args"] = [rename(name) for name in params["args"]]
+    params["kwonly"] = [rename(name) for name in params["kwonly"]]
+    params["vararg"] = rename(params["vararg"])
+    params["kwarg"] = rename(params["kwarg"])
+    for key in ("defaults", "kwdefaults", "annotations"):
+        params[key] = {mapping.get(name, name): value
+                       for name, value in params[key].items()}
+
+
+def _mangle_target(target, class_name, exempt, nested):
+    """An assignment/for/with/del target: bound names mangle
+    even when a type parameter shares the written name, while
+    the object/index expressions are ordinary loads."""
+    kind = target.kind
+    if kind == "name":
+        target.fields["id"] = _mangle_name(class_name, target.id)
+    elif kind in ("tuple", "list"):
+        for elt in target.elts:
+            _mangle_target(elt, class_name, exempt, nested)
+    elif kind == "starred":
+        _mangle_target(target.value, class_name, exempt, nested)
+    elif kind == "attr":
+        _mangle_walk(target.value, class_name, exempt, nested)
+        target.fields["attr"] = _mangle_name(class_name,
+                                             target.attr)
+    elif kind == "subscript":
+        _mangle_walk(target.value, class_name, exempt, nested)
+        _mangle_walk(target.slice, class_name, exempt, nested)
+    else:
+        _mangle_walk(target, class_name, exempt, nested)
+
+
+def _mangle_pattern(pattern, class_name, exempt, nested):
+    kind = pattern.kind
+    if kind in ("pat_capture", "pat_star"):
+        if pattern.name:
+            pattern.fields["name"] = _mangle_name(class_name,
+                                                  pattern.name)
+    elif kind == "pat_as":
+        _mangle_pattern(pattern.pattern, class_name, exempt, nested)
+        if pattern.name:
+            pattern.fields["name"] = _mangle_name(class_name,
+                                                  pattern.name)
+    elif kind == "pat_seq":
+        for elt in pattern.elts:
+            _mangle_pattern(elt, class_name, exempt, nested)
+    elif kind == "pat_or":
+        for alt in pattern.alts:
+            _mangle_pattern(alt, class_name, exempt, nested)
+    elif kind == "pat_map":
+        for key, sub in pattern.items:
+            _mangle_walk(key, class_name, exempt, nested)
+            _mangle_pattern(sub, class_name, exempt, nested)
+        if pattern.rest:
+            pattern.fields["rest"] = _mangle_name(class_name,
+                                                  pattern.rest)
+    elif kind == "pat_class":
+        _mangle_walk(pattern.cls, class_name, exempt, nested)
+        for sub in pattern.pos:
+            _mangle_pattern(sub, class_name, exempt, nested)
+        # Keyword pattern names are attribute names as written,
+        # not identifiers in the class: CPython does not mangle
+        # them (case P(__x=cap) looks up __x, not _P__x).
+        for _attr, sub in pattern.kw:
+            _mangle_pattern(sub, class_name, exempt, nested)
+    elif kind in ("pat_value", "pat_literal"):
+        _mangle_walk(pattern.value, class_name, exempt, nested)
+
+
+def _mangle_walk(value, class_name, exempt, nested):
+    """Walk one AST value.  ``exempt`` holds written type
+    parameter names a load here still means (not mangled);
+    ``nested`` is the exempt set a nested function/comprehension
+    scope starts from -- it differs only directly in a class
+    body, where a class-level binding shadows the type
+    parameter for code in the body but not for methods, which
+    cannot see the class namespace."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _mangle_walk(item, class_name, exempt, nested)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _mangle_walk(item, class_name, exempt, nested)
+        return
+    if not isinstance(value, Node):
+        return
+    kind = value.kind
+    if kind == "name":
+        if value.id not in exempt:
+            value.fields["id"] = _mangle_name(class_name, value.id)
+        return
+    if kind == "attr":
+        _mangle_walk(value.value, class_name, exempt, nested)
+        value.fields["attr"] = _mangle_name(class_name, value.attr)
+        return
+    if kind == "annassign":
+        value.fields["target"] = _mangle_name(class_name,
+                                              value.target)
+        # With __future__ annotations the annotation is stored
+        # as written, private names unmangled, like CPython.
+        if not getattr(_MANGLE_LOCAL, "future", False):
+            _mangle_walk(value.annotation, class_name, exempt,
+                         nested)
+        _mangle_walk(value.value, class_name, exempt, nested)
+        return
+    if kind == "namedexpr":
+        value.fields["target"] = _mangle_name(class_name,
+                                              value.target)
+        _mangle_walk(value.value, class_name, exempt, nested)
+        return
+    if kind in ("global", "nonlocal"):
+        value.fields["names"] = [_mangle_name(class_name, name)
+                                 for name in value.names]
+        return
+    if kind == "handler":
+        _mangle_walk(value.type, class_name, exempt, nested)
+        shadow = {value.name} if value.name else set()
+        if value.name:
+            value.fields["name"] = _mangle_name(class_name,
+                                                value.name)
+        _mangle_walk(value.body, class_name, exempt - shadow,
+                     nested - shadow)
+        return
+    if kind == "import":
+        value.fields["names"] = [
+            (dotted, alias,
+             _mangle_name(class_name,
+                          alias or dotted.split(".")[0]))
+            for dotted, alias in value.names]
+        return
+    if kind == "fromimport":
+        value.fields["names"] = [
+            (name, alias, _mangle_name(class_name, alias or name))
+            for name, alias in value.names]
+        return
+    if kind == "assign":
+        for target in value.targets:
+            _mangle_target(target, class_name, exempt, nested)
+        _mangle_walk(value.value, class_name, exempt, nested)
+        return
+    if kind == "augassign":
+        _mangle_target(value.target, class_name, exempt, nested)
+        _mangle_walk(value.value, class_name, exempt, nested)
+        return
+    if kind in ("for", "asyncfor"):
+        _mangle_target(value.target, class_name, exempt, nested)
+        _mangle_walk(value.iter, class_name, exempt, nested)
+        _mangle_walk(value.body, class_name, exempt, nested)
+        _mangle_walk(value.orelse, class_name, exempt, nested)
+        return
+    if kind == "with":
+        for context, target in value.items:
+            _mangle_walk(context, class_name, exempt, nested)
+            if target is not None:
+                _mangle_target(target, class_name, exempt, nested)
+        _mangle_walk(value.body, class_name, exempt, nested)
+        return
+    if kind == "del":
+        for target in value.targets:
+            _mangle_target(target, class_name, exempt, nested)
+        return
+    if kind == "match":
+        _mangle_walk(value.subject, class_name, exempt, nested)
+        for case in value.cases:
+            captures = set()
+            _pattern_capture_names(case.pattern, captures)
+            _mangle_pattern(case.pattern, class_name, exempt,
+                            nested)
+            _mangle_walk(case.guard, class_name,
+                         exempt - captures, nested - captures)
+            _mangle_walk(case.body, class_name,
+                         exempt - captures, nested - captures)
+        return
+    if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
+        targets = set()
+        for gen in value.generators:
+            _target_names(gen.target, targets)
+        inner = nested - targets
+        for index, gen in enumerate(value.generators):
+            _mangle_target(gen.target, class_name, exempt, nested)
+            # Only the outermost iterable runs in this scope.
+            _mangle_walk(gen.iter, class_name,
+                         exempt if index == 0 else inner,
+                         nested if index == 0 else inner)
+            _mangle_walk(gen.ifs, class_name, inner, inner)
+        _mangle_walk(value.elt, class_name, inner, inner)
+        return
+    if kind == "def":
+        value.fields["bind_name"] = _mangle_name(class_name,
+                                                 value.name)
+        own = _type_param_names(value)
+        _mangle_walk(value.decorators, class_name, exempt, nested)
+        for _kind, _name, bound in value.type_params:
+            _mangle_walk(bound, class_name, exempt | own,
+                         nested | own)
+        # Defaults run in the enclosing scope (this def's type
+        # parameters are not in it); annotations run in the
+        # type-parameter scope.
+        _mangle_walk(list(value.params["defaults"].values()),
+                     class_name, exempt, nested)
+        _mangle_walk(list(value.params["kwdefaults"].values()),
+                     class_name, exempt, nested)
+        if not getattr(_MANGLE_LOCAL, "future", False):
+            _mangle_walk(
+                list(value.params["annotations"].values()),
+                class_name, exempt | own, nested | own)
+            _mangle_walk(value.return_annotation, class_name,
+                         exempt | own, nested | own)
+        local, global_names, nonlocal_names = _analyze_scope(
+            value.body, value.params)
+        bound_names = local | global_names | nonlocal_names
+        _mangle_params(value.params, class_name)
+        body_exempt = (nested | own) - bound_names
+        _mangle_walk(value.body, class_name, body_exempt,
+                     body_exempt)
+        return
+    if kind == "lambda":
+        _mangle_walk(list(value.params["defaults"].values()),
+                     class_name, exempt, nested)
+        _mangle_walk(list(value.params["kwdefaults"].values()),
+                     class_name, exempt, nested)
+        local, global_names, nonlocal_names = _analyze_scope(
+            value.body, value.params)
+        bound_names = local | global_names | nonlocal_names
+        _mangle_params(value.params, class_name)
+        body_exempt = nested - bound_names
+        _mangle_walk(value.body, class_name, body_exempt,
+                     body_exempt)
+        return
+    if kind == "class":
+        value.fields["bind_name"] = _mangle_name(class_name,
+                                                 value.name)
+        own = _type_param_names(value)
+        _mangle_walk(value.decorators, class_name, exempt, nested)
+        for _kind, _name, bound in value.type_params:
+            _mangle_walk(bound, value.name, own, own)
+        # Bases and keyword values run in the type-parameter
+        # scope; the body is a fresh class context (an outer
+        # type parameter is not visible inside it by its
+        # written name, exactly like CPython).
+        _mangle_walk(value.bases, class_name, exempt | own,
+                     nested | own)
+        _mangle_walk(list(value.keywords.values()), class_name,
+                     exempt | own, nested | own)
+        local, global_names, nonlocal_names = _analyze_scope(
+            value.body, None)
+        bound_names = local | global_names | nonlocal_names
+        _mangle_walk(value.body, value.name, own - bound_names,
+                     own)
+        return
+    if kind == "typealias":
+        value.fields["bind_name"] = _mangle_name(class_name,
+                                                 value.name)
+        own = _type_param_names(value)
+        for _kind, _name, bound in value.type_params:
+            _mangle_walk(bound, class_name, exempt | own,
+                         nested | own)
+        _mangle_walk(value.value, class_name, exempt | own,
+                     nested | own)
+        return
+    if kind.startswith("pat_"):
+        _mangle_pattern(value, class_name, exempt, nested)
+        return
+    _mangle_walk(list(value.fields.values()), class_name, exempt,
+                 nested)
+
+
+def _mangle_tree(tree):
+    future = False
+    for stmt in tree.body:
+        if stmt.kind == "expr" and stmt.value.kind == "const" \
+                and isinstance(stmt.value.value, str):
+            continue  # module docstring
+        if stmt.kind == "fromimport" and \
+                stmt.module == "__future__" and any(
+                    name == "annotations"
+                    for name, _alias in stmt.names):
+            future = True
+        break
+    _MANGLE_LOCAL.future = future
+    try:
+        _mangle_walk(tree, None, frozenset(), frozenset())
+    finally:
+        _MANGLE_LOCAL.future = False
+
 
 
 # --------------------------------------------------------------------------
@@ -2891,11 +3265,12 @@ class _BytecodeCompiler:
             # Scope was decided by _analyze_scope; nothing to run.
             return
         if kind == "import":
-            for dotted, alias in node.names:
+            for dotted, alias, bind in node.names:
                 # Without an alias CPython binds the top-level
                 # package; with one it binds the submodule itself.
+                # The bound name is the mangled one inside a class.
                 self.emit(_OP_IMPORT, (dotted, alias is None), line)
-                self.store_name(alias or dotted.split(".")[0], line)
+                self.store_name(bind, line)
             return
         if kind == "fromimport":
             if node.star:
@@ -2903,9 +3278,9 @@ class _BytecodeCompiler:
                 # (and CPython rejects them in a function anyway);
                 # keep the tree-walker's behaviour for them.
                 raise _VMUnsupported()
-            for name, alias in node.names:
+            for name, alias, bind in node.names:
                 self.emit(_OP_IMPORT_FROM, (node.module, name), line)
-                self.store_name(alias or name, line)
+                self.store_name(bind, line)
             return
         if kind == "match":
             self.stmt_match(node)
@@ -2959,7 +3334,8 @@ class _BytecodeCompiler:
             self.emit(_OP_LOAD_FAST, slot, line)
             self.emit(_OP_ROT_TWO, None, line)
             self.emit(_OP_CALL, (1, ()), line)
-        self.store_name(node.name, line)
+        self.store_name(getattr(node, "bind_name",
+                                node.name), line)
 
     def stmt_class(self, node):
         if getattr(node, "type_params", None):
@@ -2989,7 +3365,8 @@ class _BytecodeCompiler:
             self.emit(_OP_LOAD_FAST, slot, line)
             self.emit(_OP_ROT_TWO, None, line)
             self.emit(_OP_CALL, (1, ()), line)
-        self.store_name(node.name, line)
+        self.store_name(getattr(node, "bind_name",
+                                node.name), line)
 
     # -- match ---------------------------------------------------------------
     def pattern_captures(self, pattern, out):
@@ -5572,13 +5949,18 @@ class PyClass:
                 declared = [declared]
             slots = list(declared)
             for slot in slots:
-                if slot in namespace:
+                mangled = _mangle_name(name, slot)
+                if mangled in self.own_slots:
+                    continue
+                if mangled in namespace:
                     raise ValueError(
                         "%r in __slots__ conflicts with class variable"
-                        % slot)
+                        % mangled)
                 if slot not in ("__dict__", "__weakref__") and \
-                        slot not in self.own_slots:
-                    self.own_slots.append(slot)
+                        mangled not in self.own_slots:
+                    self.own_slots.append(mangled)
+                    namespace[mangled] = member_descriptor(
+                        mangled, name)
             if self.own_slots:
                 # Variable-length host types (int, tuple,
                 # bytes) do not support nonempty __slots__ in
@@ -6579,7 +6961,7 @@ class Interpreter:
             if stmt.kind == "fromimport" and \
                     stmt.module == "__future__" and any(
                         name == "annotations"
-                        for name, _alias in stmt.names):
+                        for name, _alias, _bind in stmt.names):
                 env.future_annotations = True
             break
         old_filename = getattr(self, "filename", None)
@@ -7137,8 +7519,9 @@ class Interpreter:
             func = self.make_function(node, env, node.name)
             for decorator in reversed(decorators):
                 func = self.call_value(decorator, [func], {}, node)
-            self.assign(Node("name", node.line, id=node.name), func,
-                        env)
+            self.assign(Node("name", node.line,
+                             id=getattr(node, "bind_name",
+                                        node.name)), func, env)
             return None
         if kind == "class":
             decorators = [self.evaluate(decorator, env)
@@ -7158,16 +7541,18 @@ class Interpreter:
                                    type_params, type_env)
             for decorator in reversed(decorators):
                 cls = self.call_value(decorator, [cls], {}, node)
-            self.assign(Node("name", node.line, id=node.name), cls,
-                        env)
+            self.assign(Node("name", node.line,
+                             id=getattr(node, "bind_name",
+                                        node.name)), cls, env)
             return None
         if kind == "typealias":
             type_params, type_env = self._make_type_params(node, env)
             module = env.root().vars.get("__name__", "__main__")
             alias = TypeAliasType(node.name, module, type_params,
                                   node.value, self, type_env)
-            self.assign(Node("name", node.line, id=node.name), alias,
-                        env)
+            self.assign(Node("name", node.line,
+                             id=getattr(node, "bind_name",
+                                        node.name)), alias, env)
             return None
         if kind == "match":
             subject = self.evaluate(node.subject, env)
@@ -7226,14 +7611,14 @@ class Interpreter:
                 self.delete(target, env)
             return None
         if kind == "import":
-            for dotted, alias in node.names:
+            for dotted, alias, bind in node.names:
                 module = self.import_module(dotted, node)
                 if alias:
-                    self.assign(Node("name", node.line, id=alias),
+                    self.assign(Node("name", node.line, id=bind),
                                 module, env)
                 else:
                     top = dotted.split(".")[0]
-                    self.assign(Node("name", node.line, id=top),
+                    self.assign(Node("name", node.line, id=bind),
                                 self.import_module(top, node), env)
             return None
         if kind == "fromimport":
@@ -7258,7 +7643,7 @@ class Interpreter:
                             env.vars[name] = self.get_attr(
                                 module, name, node)
                 return None
-            for name, alias in node.names:
+            for name, alias, bind in node.names:
                 try:
                     value = self.get_attr(module, name, node)
                 except (PyroborosError, _Raise):
@@ -7266,8 +7651,8 @@ class Interpreter:
                     value = self.import_module(
                         (node.module + "." + name) if node.module else name,
                         node)
-                self.assign(Node("name", node.line,
-                                 id=alias or name), value, env)
+                self.assign(Node("name", node.line, id=bind),
+                            value, env)
             return None
         self.error("unsupported statement %r" % kind, node)
 
@@ -12886,6 +13271,9 @@ class Interpreter:
                 base_slots.update(base.own_slots)
             cls.own_slots = [f.name for f in real_fields
                              if f.name not in base_slots]
+            for slot in cls.own_slots:
+                cls.namespace[slot] = member_descriptor(
+                    slot, cls.name)
             cls.namespace["__slots__"] = tuple(cls.own_slots)
             cls.has_dict = base_has_dict
         cls.namespace["__dataclass_fields__"] = {

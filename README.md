@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.31.0
+## What works in v0.32.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -322,6 +322,28 @@ python3 pyroboros.py examples/demo.py
   first -- `loads(dumps(int)) is int` -- then host modules,
   with `fix_imports` mapping protocol 0/1 names
   (`__builtin__`, `copy_reg`, ...) like CPython
+- Private name mangling like CPython: an identifier of the form
+  `__spam` (at most one trailing underscore) textually inside a
+  class definition becomes `_ClassName__spam` -- class variables,
+  methods and nested class/def names (the binding only;
+  `__name__`/`__qualname__` keep the written name), attribute
+  names, bare names, method parameters and locals (including
+  functions nested inside methods), `global`/`nonlocal` names,
+  import aliases, and `except ... as`, `match` capture, walrus
+  and annotated-assignment targets. A subclass's `__x` is a
+  different name from its base's, so private methods do not
+  override. Keyword argument names (calls, class keywords,
+  class-pattern keywords), strings, and PEP 695 type parameter
+  names are not mangled -- a load of a type parameter keeps its
+  written name unless a binding in the scope shadows it, and
+  `from __future__ import annotations` still stores annotations
+  exactly as written. Private `__slots__` entries mangle too
+  (`__slots__ = ('__x',)` installs the `_C__x` member descriptor,
+  also for a class built by a `type()` call; the conflict check
+  and the `__getstate__` slot keys use the mangled name, and a
+  base and subclass can each have their own `__x` slot), and a
+  private dataclass field is `_C__x` in `repr`, `__match_args__`,
+  `fields()` and the generated `__slots__`, exactly like CPython
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -457,7 +479,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-322 differential tests: every snippet must print exactly what CPython
+331 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
