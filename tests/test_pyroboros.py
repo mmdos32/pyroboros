@@ -4743,6 +4743,183 @@ f()
     'class MyInt(int): pass\nclass Sub(MyInt): pass\nprint(Sub(9), Sub(9) + 1, isinstance(Sub(9), MyInt), type(Sub(9)))\nclass Plain:\n    def greet(self): return "hi"\nclass Mix(MyInt, Plain): pass\nprint(Mix(9), Mix(9).greet(), [c.__name__ for c in Mix.__mro__])\nimport collections, decimal, datetime\nclass OD(collections.OrderedDict): pass\nprint(OD(a=1), type(OD(a=1)), list(OD(a=1, b=2)))\nclass Dec(decimal.Decimal): pass\nprint(Dec("1.5") + 1, type(Dec("1.5")), repr(Dec("1.5")))\nclass DT(datetime.datetime): pass\nprint(DT(2026, 1, 2, 3, 4), DT(2026, 1, 2).year, repr(DT(2026, 1, 2)))\nprint(collections.Counter(MyInt(1) for _ in range(3)))\nprint(collections.Counter([1, 1, 2]))',
     'class MyInt(int): pass\nclass MyStr(str): pass\nclass MyList(list): pass\nprint([10, 20][MyInt(1)], list(range(MyInt(3))), abs(MyInt(-5)), hex(MyInt(255)))\nprint([10, 20, 30][MyInt(0):MyInt(2)], chr(MyInt(65)), ord(MyStr("A")))\nprint(int(MyStr("4")), float(MyInt(3)), str(MyInt(5)), bool(MyStr("")))\nprint(sorted([MyInt(3), MyInt(1)]), sum([MyInt(1), MyInt(2)]), min(MyList([2, 1])))\nprint(hash(MyInt(5)) == hash(5), {MyInt(5): "x"}[5], 5 in {MyInt(5)})\nclass Idx:\n    def __index__(self): return 1\nprint([10, 20][Idx()], list(range(Idx())), int(Idx()))\ntry:\n    len(MyInt(5))\nexcept TypeError as e:\n    print("TypeError", e)\ntry:\n    hash(MyList([1]))\nexcept TypeError as e:\n    print("TypeError", e)\ntry:\n    MyInt(5) + "x"\nexcept TypeError as e:\n    print("TypeError", e)\ntry:\n    object.__new__(MyInt)\nexcept TypeError as e:\n    print("TypeError", e)',
     'class MyInt(int): pass\nclass MyList(list): pass\nclass MyDict(dict): pass\ndef work(n):\n    total = MyInt(0)\n    xs = MyList()\n    for i in range(n):\n        total += MyInt(i)\n        xs.append(total)\n    d = MyDict(total=total, xs=xs)\n    return d["total"], xs, [x * 2 for x in xs if x > MyInt(1)]\nprint(work(4))\ndef make():\n    class Local(MyInt):\n        def double(self): return self * 2\n    return Local(21).double()\nprint(make())',
+    # json (implemented in Pyroboros itself; the host encoder
+    # rejects interpreted host-type subclass instances)
+    """
+import json
+class MyInt(int): pass
+class MyStr(str): pass
+class MyList(list): pass
+class MyDict(dict): pass
+class MyFloat(float): pass
+print(json.dumps({"a": MyInt(3), "b": MyList([1, MyStr("x")]),
+                  "c": MyDict(x=1), "d": MyFloat(1.5)}))
+print(json.dumps({MyInt(2): "x", MyStr("k"): 1, MyFloat(1.5): 2,
+                  True: 3, None: 4}))
+print(json.dumps({"b": 1, "a": [1, 2]}, sort_keys=True, indent=2))
+print(json.dumps([1e16, 0.1, -0.0, float("nan"), float("inf")]))
+print(json.dumps({"é": "✓"}, ensure_ascii=False), json.dumps({"é": 1}))
+""",
+    """
+import json
+print(list(json.JSONEncoder(indent=2).iterencode(
+    {"a": [1, 2], "b": {"c": 3}})))
+print(list(json.JSONEncoder().iterencode(
+    [1, "x", None, True, 1.5, [], {}])))
+print(list(json.JSONEncoder(default=lambda o: [1, 2]).iterencode(
+    [object()])))
+print(repr(json.dumps({"a": (1, 2)}, indent="\t",
+                      separators=(",", " = "))))
+print(repr(json.dumps([], indent=2)), repr(json.dumps({}, indent=2)))
+""",
+    """
+import json
+class Point:
+    def __init__(self, x): self.x = x
+print(json.dumps(Point(5), default=lambda o: {"x": o.x}))
+class E(json.JSONEncoder):
+    def default(self, o):
+        if isinstance(o, Point): return {"point": o.x}
+        return super().default(o)
+print(json.dumps([Point(1)], cls=E), E().encode(Point(2)))
+print(json.dumps(Point(3), cls=E, default=lambda o: "arg"))
+try:
+    json.dumps(object(), cls=E)
+except TypeError as e:
+    print("TypeError", e)
+class Callable:
+    def __call__(self, o): return "called"
+print(json.dumps(object(), default=Callable()))
+""",
+    """
+import json
+class L(list):
+    def __iter__(self): return iter([9])
+class D(dict):
+    def items(self): return [("z", 9)]
+    def keys(self): return ["q"]
+print(json.dumps(L([1, 2])), json.dumps(D(a=1)))
+from collections import OrderedDict, Counter, namedtuple
+print(json.dumps(OrderedDict(b=1, a=2)), json.dumps(Counter("aab")))
+P = namedtuple("P", "x y")
+print(json.dumps(P(1, 2)), json.dumps({"t": (1, 2)}))
+s = [1]
+print(json.dumps([s, s]))
+""",
+    """
+import json
+for fn in [lambda: json.dumps(object()),
+           lambda: json.dumps({(1,): 2}),
+           lambda: json.dumps(float("nan"), allow_nan=False),
+           lambda: json.dumps({"b": 1, 2: 2}, sort_keys=True),
+           lambda: json.dumps({"a": 1}, bogus=1),
+           lambda: json.JSONEncoder(1),
+           lambda: json.dumps(object(), default=42)]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+x = []
+x.append(x)
+try:
+    json.dumps(x)
+except ValueError as e:
+    print("ValueError", e)
+try:
+    json.dumps(x, check_circular=False)
+except RecursionError as e:
+    print("RecursionError", e)
+print(json.dumps({(1,): 2, "a": 3}, skipkeys=True))
+print(json.dumps({(1,): 2}, indent=2, skipkeys=True))
+""",
+    """
+import json
+print(json.loads('{"a": [1, 2.5, null, true]}'))
+print(json.loads('{"a": 1}', object_hook=lambda d: ("hook", d)))
+print(json.loads('[1, 2]', parse_int=lambda s: int(s) * 10))
+from decimal import Decimal
+print(json.loads('[1.5]', parse_float=Decimal))
+print(json.loads('[NaN, Infinity]',
+                 parse_constant=lambda c: c.upper()))
+print(json.loads(b'[1]'), json.loads('[1]'.encode('utf-16')))
+print(json.loads('{"a": 1, "a": 2}'))
+print(json.JSONDecoder(strict=False).decode('"a\x01b"'))
+print(json.JSONDecoder().raw_decode('[1] extra'))
+""",
+    """
+import json
+try:
+    json.loads('{bad')
+except json.JSONDecodeError as e:
+    print(e.msg, e.pos, e.lineno, e.colno, str(e))
+for fn in [lambda: json.loads(''), lambda: json.loads(123),
+           lambda: json.loads('[1] x'),
+           lambda: json.JSONDecoder().decode(b'[1]'),
+           lambda: json.loads('{}', object_hook=42)]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+class D(json.JSONDecoder):
+    def decode(self, s): return ("custom", s)
+print(json.loads('[1]', cls=D), D().decode('[1]'))
+d = json.JSONDecoder()
+d.object_hook = lambda o: ("mutated", o)
+print(d.decode('{"a": 1}'))
+""",
+    """
+import json, io
+f = io.StringIO()
+json.dump({"a": [1, 2]}, f, indent=2)
+print(repr(f.getvalue()))
+print(json.load(io.StringIO('[1, 2]')))
+class W:
+    def __init__(self): self.parts = []
+    def write(self, s): self.parts.append(s)
+w = W()
+try:
+    json.dump({"a": [1, object()]}, w)
+except TypeError as e:
+    print("TypeError", e, w.parts)
+class R:
+    def read(self): return '{"x": [1]}'
+print(json.load(R()))
+for fn in [lambda: json.dump(object(), None),
+           lambda: json.load(None)]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+""",
+    """
+import json
+import json.decoder, json.encoder, json.scanner
+print(json.decoder.JSONDecodeError is json.JSONDecodeError)
+print(json.encoder.JSONEncoder is json.JSONEncoder)
+print(json.JSONEncoder, json.JSONDecoder)
+print(isinstance(json.JSONEncoder(), json.JSONEncoder))
+print(json.scanner.make_scanner(json.JSONDecoder())('[1]', 0))
+from json import dumps, loads
+print(dumps({"a": 1}), loads('[2]'), json.__version__)
+e = json.JSONEncoder(indent=2, sort_keys=True)
+print(e.indent, e.sort_keys, e.item_separator, e.key_separator)
+e.indent = 4
+print(e.encode({"a": 1}))
+""",
+    """
+import json
+def work(n):
+    class MyInt(int): pass
+    rows = [{"n": MyInt(i), "sq": [MyInt(i * i)]} for i in range(n)]
+    return json.dumps(rows, sort_keys=True)
+print(work(3))
+print(json.loads(work(2)))
+class E(json.JSONEncoder):
+    def iterencode(self, o, _one_shot=False):
+        return iter(["custom"])
+print(E().encode({"a": 1}), E().encode("hi"))
+print(json.dumps({"a": 1}, cls=E))
+""",
 ]
 
 

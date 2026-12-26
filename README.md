@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.28.0
+## What works in v0.29.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -251,6 +251,26 @@ python3 pyroboros.py examples/demo.py
   constructors accept the instances (`collections.Counter`,
   `math.sqrt`). The `__index__` protocol works too
   (`[10, 20][obj]`, `range(obj)`)
+- `json`, implemented in Pyroboros itself (the host encoder
+  cannot see interpreted objects, so it rejected host-type
+  subclass instances): `dump`/`dumps`/`load`/`loads`,
+  `JSONEncoder`/`JSONDecoder` (subclassable -- an overridden
+  `default`/`encode`/`iterencode`/`decode` is honoured, and an
+  explicit `default=` still wins over the class method),
+  `JSONDecodeError` with CPython's messages and positions.
+  Host-type subclass instances encode as their host value
+  (`MyInt(3)` as `3`, including as dict keys), a dict
+  subclass's `items()` and a list/tuple subclass's `__iter__`
+  override are honoured the way CPython honours them (a
+  `keys()` override is ignored), `default`/`object_hook`/
+  `object_pairs_hook`/`parse_int`/`parse_float`/
+  `parse_constant` may be interpreted callables, and
+  `indent`/`separators`/`sort_keys`/`skipkeys`/`ensure_ascii`/
+  `allow_nan`/`check_circular` behave like CPython -- down to
+  `iterencode`'s chunk boundaries, partial writes before an
+  encoding error, and the decoder hooks being captured when
+  the decoder is built. `json.encoder`/`json.decoder`/
+  `json.scanner` are the same objects as `json`'s
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself
 - A bytecode compiler + stack VM for plain functions in the
@@ -385,7 +405,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-292 differential tests: every snippet must print exactly what CPython
+302 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

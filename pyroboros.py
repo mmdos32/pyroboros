@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.28.0"
+VERSION = "0.29.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -12824,6 +12824,677 @@ class Interpreter:
         env.vars["KW_ONLY"] = _KW_ONLY
         return PyModule("dataclasses", env)
 
+    def _json_module(self):
+        # The host json module cannot see interpreted objects: a
+        # host-type subclass instance is a PyInstance to it, so
+        # json.dumps(MyInt(3)) failed even though CPython encodes
+        # an int subclass as an int.  `import json` therefore
+        # returns a module implemented here, in Pyroboros itself,
+        # against the interpreted object model -- payloads encode
+        # as their host value, a subclass's items()/__iter__
+        # override is honoured the way CPython honours it, and
+        # default/object_hook/parse_* may be interpreted
+        # callables.  Decoding still runs on the host scanner, so
+        # JSONDecodeError messages and positions are CPython's.
+        interp = self
+        host_json = importlib.import_module("json")
+        host_encoder = importlib.import_module("json.encoder")
+        host_decoder = importlib.import_module("json.decoder")
+        quote_ascii = host_encoder.encode_basestring_ascii
+        quote_plain = host_encoder.encode_basestring
+        decode_error = host_decoder.JSONDecodeError
+        host_int = _host_builtins.int
+        host_float = _host_builtins.float
+
+        def type_name(value):
+            name = interp._type_name(value)
+            if name == "_ThreadGenerator":
+                return "generator"
+            if name == "PyroCoroutine":
+                return "coroutine"
+            if name == "PyroAsyncGenerator":
+                return "async_generator"
+            return name
+
+        def call_any(func, args, kwargs=None):
+            """Call a user-supplied callable (default, a hook, a
+            cls, fp.write, ...) whatever shape it has."""
+            if isinstance(func, (PyFunction, PyClass, PyInstance,
+                                 _GeneratedMethod, _StaticMethod)):
+                return interp.call_value(func, list(args),
+                                         kwargs or {}, None)
+            if func is str:
+                return interp.to_str(args[0])
+            if func is repr:
+                return interp.to_repr(args[0])
+            try:
+                return func(*args, **(kwargs or {}))
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def wrap_hook(hook, none_means_none=True):
+            if hook is None and none_means_none:
+                return None
+            return lambda arg: call_any(hook, [arg])
+
+        def kind_of(value):
+            """'scalar', 'list', 'dict' or 'other' (goes through
+            default), by the value CPython would see."""
+            payload = _payload(value)
+            seen = value if payload is _MISSING else payload
+            if seen is None or isinstance(seen, (bool, int, float,
+                                                 str)):
+                return "scalar"
+            if isinstance(seen, (list, tuple)):
+                return "list"
+            if isinstance(seen, dict):
+                return "dict"
+            return "other"
+
+        def float_text(value, allow_nan):
+            if value != value:
+                text = "NaN"
+            elif value == float("inf"):
+                text = "Infinity"
+            elif value == float("-inf"):
+                text = "-Infinity"
+            else:
+                return host_float.__repr__(value)
+            if not interp.truthy(allow_nan):
+                raise _Raise(ValueError(
+                    "Out of range float values are not JSON "
+                    "compliant: " + repr(value)))
+            return text
+
+        def scalar_text(value, quote, allow_nan):
+            payload = _payload(value)
+            seen = value if payload is _MISSING else payload
+            if seen is None:
+                return "null"
+            if seen is True:
+                return "true"
+            if seen is False:
+                return "false"
+            if isinstance(seen, str):
+                return quote(seen)
+            if isinstance(seen, int):
+                return host_int.__repr__(seen)
+            return float_text(seen, allow_nan)
+
+        def list_items(value):
+            if isinstance(value, PyInstance):
+                return list(interp.iterate(value, None))
+            return list(value)
+
+        def dict_items(value):
+            if isinstance(value, PyInstance):
+                # CPython's encoder calls items() on a dict
+                # subclass (but ignores a keys() override).
+                if value.cls.lookup("items") is not None:
+                    pairs = call_any(
+                        interp.get_attr(value, "items", None), [])
+                    return [tuple(interp.iterate(pair, None))
+                            if isinstance(pair, PyInstance)
+                            else tuple(pair)
+                            for pair in interp.iterate(pairs, None)]
+                return list(_payload(value).items())
+            return list(value.items())
+
+        def make_chunks(instance, obj):
+            # Options are read now, like CPython's iterencode;
+            # the encoding itself is lazy, chunk by chunk, with
+            # CPython's chunk boundaries (a scalar element is
+            # merged with its prefix, a container is not).
+            check_circular = interp.get_attr(
+                instance, "check_circular", None)
+            ensure_ascii = interp.get_attr(
+                instance, "ensure_ascii", None)
+            allow_nan = interp.get_attr(instance, "allow_nan", None)
+            indent = interp.get_attr(instance, "indent", None)
+            key_separator = interp.get_attr(
+                instance, "key_separator", None)
+            item_separator = interp.get_attr(
+                instance, "item_separator", None)
+            sort_keys = interp.get_attr(instance, "sort_keys", None)
+            skipkeys = interp.get_attr(instance, "skipkeys", None)
+            default = interp.get_attr(instance, "default", None)
+            quote = quote_ascii if interp.truthy(ensure_ascii) \
+                else quote_plain
+            if indent is None:
+                indent_text = None
+            elif isinstance(_unwrap(indent), str):
+                indent_text = _unwrap(indent)
+            else:
+                count = interp._index_value(indent, None)
+                try:
+                    indent_text = " " * count
+                except TypeError:
+                    raise _Raise(TypeError(
+                        "can't multiply sequence by non-int of "
+                        "type '%s'" % type_name(indent)))
+            markers = {} if interp.truthy(check_circular) else None
+
+            def convert_key(key):
+                payload = _payload(key)
+                seen = key if payload is _MISSING else payload
+                if isinstance(seen, str):
+                    return quote(seen)
+                if seen is True:
+                    return '"true"'
+                if seen is False:
+                    return '"false"'
+                if seen is None:
+                    return '"null"'
+                if isinstance(seen, int):
+                    return '"' + host_int.__repr__(seen) + '"'
+                if isinstance(seen, float):
+                    return '"' + float_text(seen, allow_nan) + '"'
+                if interp.truthy(skipkeys):
+                    return None
+                raise _Raise(TypeError(
+                    "keys must be str, int, float, bool or None, "
+                    "not %s" % type_name(key)))
+
+            def mark(value):
+                if markers is None:
+                    return
+                if id(value) in markers:
+                    raise _Raise(ValueError(
+                        "Circular reference detected"))
+                markers[id(value)] = value
+
+            def unmark(value):
+                if markers is not None:
+                    markers.pop(id(value), None)
+
+            def chunks(value, level, depth=0):
+                # The CLI raises the host recursion limit far
+                # past CPython's, so a circular structure with
+                # check_circular=False needs the encoder's own
+                # depth cap to raise RecursionError like
+                # CPython instead of recursing for minutes.
+                if depth > 5000:
+                    raise _Raise(RecursionError(
+                        "maximum recursion depth exceeded while "
+                        "encoding a JSON object"))
+                kind = kind_of(value)
+                if kind == "scalar":
+                    yield scalar_text(value, quote, allow_nan)
+                    return
+                if kind == "list":
+                    items = list_items(value)
+                    if not items:
+                        yield "[]"
+                        return
+                    mark(value)
+                    try:
+                        for index, item in enumerate(items):
+                            prefix = "[" if index == 0 \
+                                else item_separator
+                            if indent_text is not None:
+                                prefix += "\n" + indent_text * (
+                                    level + 1)
+                            if kind_of(item) == "scalar":
+                                yield prefix + scalar_text(
+                                    item, quote, allow_nan)
+                            else:
+                                yield prefix
+                                yield from chunks(item, level + 1, depth + 1)
+                        if indent_text is not None:
+                            yield "\n" + indent_text * level
+                        yield "]"
+                    finally:
+                        unmark(value)
+                    return
+                if kind == "dict":
+                    items = dict_items(value)
+                    if not items:
+                        yield "{}"
+                        return
+                    mark(value)
+                    try:
+                        yield "{"
+                        if indent_text is not None:
+                            yield "\n" + indent_text * (level + 1)
+                        if interp.truthy(sort_keys):
+                            try:
+                                items = sorted(items)
+                            except _Raise:
+                                raise
+                            except Exception as exc:
+                                interp._note_raised(exc)
+                                raise _Raise(exc)
+                        first = True
+                        for key, item in items:
+                            converted = convert_key(key)
+                            if converted is None:
+                                continue
+                            if not first:
+                                prefix = item_separator
+                                if indent_text is not None:
+                                    prefix += "\n" + indent_text * (
+                                        level + 1)
+                                yield prefix
+                            first = False
+                            yield converted
+                            yield key_separator
+                            if kind_of(item) == "scalar":
+                                yield scalar_text(
+                                    item, quote, allow_nan)
+                            else:
+                                yield from chunks(item, level + 1, depth + 1)
+                        if indent_text is not None:
+                            yield "\n" + indent_text * level
+                        yield "}"
+                    finally:
+                        unmark(value)
+                    return
+                mark(value)
+                try:
+                    yield from chunks(call_any(default, [value]),
+                                      level, depth + 1)
+                finally:
+                    unmark(value)
+
+            def guarded():
+                try:
+                    yield from chunks(obj, 0)
+                except RecursionError as exc:
+                    if "while" in str(exc):
+                        raise
+                    raise _Raise(RecursionError(
+                        "maximum recursion depth exceeded while "
+                        "encoding a JSON object"))
+
+            return guarded()
+
+        def check_no_positional(name, args, allowed=0):
+            # args excludes the instance; CPython's message
+            # counts it.
+            if len(args) > allowed:
+                raise _Raise(TypeError(
+                    "%s takes %d positional argument%s but %d "
+                    "were given" % (
+                        name, allowed + 1,
+                        "" if allowed == 0 else "s",
+                        len(args) + 1)))
+
+        def check_kwargs(name, kwargs, allowed):
+            for key in kwargs:
+                if key not in allowed:
+                    raise _Raise(TypeError(
+                        "%s got an unexpected keyword argument "
+                        "%r" % (name, key)))
+
+        def encoder_init(instance, *args, **kwargs):
+            check_no_positional("JSONEncoder.__init__()", args)
+            check_kwargs("JSONEncoder.__init__()", kwargs, (
+                "skipkeys", "ensure_ascii", "check_circular",
+                "allow_nan", "sort_keys", "indent", "separators",
+                "default"))
+            instance.dict["skipkeys"] = kwargs.get("skipkeys", False)
+            instance.dict["ensure_ascii"] = kwargs.get(
+                "ensure_ascii", True)
+            instance.dict["check_circular"] = kwargs.get(
+                "check_circular", True)
+            instance.dict["allow_nan"] = kwargs.get("allow_nan", True)
+            instance.dict["sort_keys"] = kwargs.get(
+                "sort_keys", False)
+            indent = kwargs.get("indent", None)
+            instance.dict["indent"] = indent
+            separators = kwargs.get("separators", None)
+            if separators is not None:
+                if isinstance(separators, PyInstance) and \
+                        _payload(separators) is _MISSING:
+                    separators = list(
+                        interp.iterate(separators, None))
+                else:
+                    separators = _unwrap(separators)
+                try:
+                    item_separator, key_separator = separators
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    interp._note_raised(exc)
+                    raise _Raise(exc)
+                instance.dict["item_separator"] = item_separator
+                instance.dict["key_separator"] = key_separator
+            elif indent is not None:
+                instance.dict["item_separator"] = ","
+            default = kwargs.get("default", None)
+            if default is not None:
+                instance.dict["default"] = default
+            return None
+
+        def encoder_default(instance, *args):
+            if not args:
+                raise _Raise(TypeError(
+                    "JSONEncoder.default() missing 1 required "
+                    "positional argument: 'o'"))
+            check_no_positional("JSONEncoder.default()", args, 1)
+            raise _Raise(TypeError(
+                "Object of type %s is not JSON serializable"
+                % type_name(args[0])))
+
+        def encoder_iterencode(instance, *args, **kwargs):
+            if not args:
+                raise _Raise(TypeError(
+                    "JSONEncoder.iterencode() missing 1 required "
+                    "positional argument: 'o'"))
+            check_no_positional(
+                "JSONEncoder.iterencode()", args, 2)
+            check_kwargs("JSONEncoder.iterencode()", kwargs,
+                         ("_one_shot",))
+            one_shot = args[1] if len(args) > 1 else kwargs.get(
+                "_one_shot", False)
+            chunks = make_chunks(instance, args[0])
+            if interp.truthy(one_shot):
+                return iter(["".join(chunks)])
+            return chunks
+
+        def encoder_encode(instance, *args):
+            if not args:
+                raise _Raise(TypeError(
+                    "JSONEncoder.encode() missing 1 required "
+                    "positional argument: 'o'"))
+            check_no_positional("JSONEncoder.encode()", args, 1)
+            obj = args[0]
+            if kind_of(obj) == "scalar" and isinstance(
+                    _unwrap(obj), str):
+                # CPython's fast path, bypassing an iterencode
+                # override for a plain string.
+                ensure_ascii = interp.get_attr(
+                    instance, "ensure_ascii", None)
+                quote = quote_ascii if interp.truthy(ensure_ascii) \
+                    else quote_plain
+                return quote(_unwrap(obj))
+            iterencode = interp.get_attr(instance, "iterencode", None)
+            chunks = call_any(iterencode, [obj], {"_one_shot": True})
+            if isinstance(chunks, (list, tuple)):
+                return "".join(_unwrap(chunk) for chunk in chunks)
+            return "".join(
+                _unwrap(chunk)
+                for chunk in interp.iterate(chunks, None))
+
+        encoder_class = interp.make_class("JSONEncoder", [], {
+            "__module__": "json.encoder",
+            "__qualname__": "JSONEncoder",
+            "item_separator": ", ",
+            "key_separator": ": ",
+            "__init__": _GeneratedMethod(encoder_init, "__init__"),
+            "default": _GeneratedMethod(encoder_default, "default"),
+            "iterencode": _GeneratedMethod(
+                encoder_iterencode, "iterencode"),
+            "encode": _GeneratedMethod(encoder_encode, "encode"),
+        })
+
+        def make_scan_once(instance):
+            # CPython's scanner captures the hooks when the
+            # decoder is built; mutating object_hook afterwards
+            # has no effect, so snapshot them here too.
+            snapshot = {
+                name: interp.get_attr(instance, name, None)
+                for name in ("object_hook", "parse_float",
+                             "parse_int", "parse_constant",
+                             "strict", "object_pairs_hook", "memo")}
+
+            def scan_once(s, idx=0):
+                host = host_decoder.JSONDecoder(
+                    object_hook=wrap_hook(snapshot["object_hook"]),
+                    parse_float=wrap_hook(
+                        snapshot["parse_float"], False),
+                    parse_int=wrap_hook(snapshot["parse_int"], False),
+                    parse_constant=wrap_hook(
+                        snapshot["parse_constant"], False),
+                    strict=interp.truthy(snapshot["strict"]),
+                    object_pairs_hook=wrap_hook(
+                        snapshot["object_pairs_hook"]))
+                if isinstance(snapshot["memo"], dict):
+                    host.memo = snapshot["memo"]
+                return host.raw_decode(
+                    _unwrap(s), interp._index_value(idx, None))
+
+            return scan_once
+
+        def decoder_init(instance, *args, **kwargs):
+            check_no_positional("JSONDecoder.__init__()", args)
+            check_kwargs("JSONDecoder.__init__()", kwargs, (
+                "object_hook", "parse_float", "parse_int",
+                "parse_constant", "strict", "object_pairs_hook"))
+            instance.dict["object_hook"] = kwargs.get(
+                "object_hook", None)
+            instance.dict["parse_float"] = kwargs.get(
+                "parse_float", None) or float
+            instance.dict["parse_int"] = kwargs.get(
+                "parse_int", None) or int
+            instance.dict["parse_constant"] = kwargs.get(
+                "parse_constant", None) or \
+                host_decoder._CONSTANTS.__getitem__
+            instance.dict["strict"] = kwargs.get("strict", True)
+            instance.dict["object_pairs_hook"] = kwargs.get(
+                "object_pairs_hook", None)
+            instance.dict["parse_object"] = host_decoder.JSONObject
+            instance.dict["parse_array"] = host_decoder.JSONArray
+            instance.dict["parse_string"] = host_decoder.scanstring
+            instance.dict["memo"] = {}
+            instance.dict["scan_once"] = make_scan_once(instance)
+            return None
+
+        def decoder_raw_decode(instance, *args, **kwargs):
+            if not args:
+                raise _Raise(TypeError(
+                    "JSONDecoder.raw_decode() missing 1 required "
+                    "positional argument: 's'"))
+            check_no_positional(
+                "JSONDecoder.raw_decode()", args, 2)
+            check_kwargs("JSONDecoder.raw_decode()", kwargs,
+                         ("idx",))
+            s = args[0]
+            idx = args[1] if len(args) > 1 else kwargs.get("idx", 0)
+            scan_once = interp.get_attr(instance, "scan_once", None)
+            try:
+                result = call_any(scan_once, [s, idx])
+            except _Raise as exc:
+                if interp.exception_matches(exc.value, StopIteration):
+                    raise _Raise(decode_error(
+                        "Expecting value", _unwrap(s),
+                        _stop_value(exc.value)))
+                raise
+            except StopIteration as exc:
+                raise _Raise(decode_error(
+                    "Expecting value", _unwrap(s), exc.value))
+            obj, end = result
+            return obj, _unwrap(end)
+
+        def decoder_decode(instance, *args):
+            if not args:
+                raise _Raise(TypeError(
+                    "JSONDecoder.decode() missing 1 required "
+                    "positional argument: 's'"))
+            check_no_positional("JSONDecoder.decode()", args, 2)
+            s = _unwrap(args[0])
+            if isinstance(s, (bytes, bytearray)):
+                raise _Raise(TypeError(
+                    "cannot use a string pattern on a bytes-like "
+                    "object"))
+            if not isinstance(s, str):
+                raise _Raise(TypeError(
+                    "cannot use a string pattern on a %s object"
+                    % type_name(args[0])))
+            if len(args) > 1:
+                matcher = args[1]
+                start = call_any(matcher, [s, 0]).end()
+            else:
+                start = 0
+                while start < len(s) and s[start] in " \t\n\r":
+                    start += 1
+            raw_decode = interp.get_attr(
+                instance, "raw_decode", None)
+            obj, end = call_any(raw_decode, [s], {"idx": start})
+            end = _unwrap(end)
+            if len(args) > 1:
+                end = call_any(matcher, [s, end]).end()
+            else:
+                while end < len(s) and s[end] in " \t\n\r":
+                    end += 1
+            if end != len(s):
+                raise _Raise(decode_error("Extra data", s, end))
+            return obj
+
+        decoder_class = interp.make_class("JSONDecoder", [], {
+            "__module__": "json.decoder",
+            "__qualname__": "JSONDecoder",
+            "__init__": _GeneratedMethod(decoder_init, "__init__"),
+            "decode": _GeneratedMethod(decoder_decode, "decode"),
+            "raw_decode": _GeneratedMethod(
+                decoder_raw_decode, "raw_decode"),
+        })
+
+        def dump(obj, fp, *, skipkeys=False, ensure_ascii=True,
+                 check_circular=True, allow_nan=True, cls=None,
+                 indent=None, separators=None, default=None,
+                 sort_keys=False, **kw):
+            if cls is None:
+                cls = encoder_class
+            encoder = call_any(cls, [], dict(
+                skipkeys=skipkeys, ensure_ascii=ensure_ascii,
+                check_circular=check_circular, allow_nan=allow_nan,
+                indent=indent, separators=separators,
+                default=default, sort_keys=sort_keys, **kw))
+            iterable = call_any(
+                interp.get_attr(encoder, "iterencode", None), [obj])
+            for chunk in interp.iterate(iterable, None):
+                call_any(interp.get_attr(fp, "write", None), [chunk])
+
+        def dumps(obj, *, skipkeys=False, ensure_ascii=True,
+                  check_circular=True, allow_nan=True, cls=None,
+                  indent=None, separators=None, default=None,
+                  sort_keys=False, **kw):
+            if cls is None:
+                cls = encoder_class
+            encoder = call_any(cls, [], dict(
+                skipkeys=skipkeys, ensure_ascii=ensure_ascii,
+                check_circular=check_circular, allow_nan=allow_nan,
+                indent=indent, separators=separators,
+                default=default, sort_keys=sort_keys, **kw))
+            return call_any(
+                interp.get_attr(encoder, "encode", None), [obj])
+
+        def load(fp, *, cls=None, object_hook=None, parse_float=None,
+                 parse_int=None, parse_constant=None,
+                 object_pairs_hook=None, **kw):
+            return loads(
+                call_any(interp.get_attr(fp, "read", None), []),
+                cls=cls, object_hook=object_hook,
+                parse_float=parse_float, parse_int=parse_int,
+                parse_constant=parse_constant,
+                object_pairs_hook=object_pairs_hook, **kw)
+
+        def loads(s, *, cls=None, object_hook=None, parse_float=None,
+                  parse_int=None, parse_constant=None,
+                  object_pairs_hook=None, **kw):
+            seen = _unwrap(s)
+            if isinstance(seen, str):
+                if seen.startswith("\ufeff"):
+                    raise _Raise(decode_error(
+                        "Unexpected UTF-8 BOM (decode using "
+                        "utf-8-sig)", seen, 0))
+                text = seen
+            elif isinstance(seen, (bytes, bytearray)):
+                text = seen.decode(
+                    host_json.detect_encoding(seen), "surrogatepass")
+            else:
+                raise _Raise(TypeError(
+                    "the JSON object must be str, bytes or "
+                    "bytearray, not %s" % type_name(s)))
+            if cls is None:
+                cls = decoder_class
+            if object_hook is not None:
+                kw["object_hook"] = object_hook
+            if object_pairs_hook is not None:
+                kw["object_pairs_hook"] = object_pairs_hook
+            if parse_float is not None:
+                kw["parse_float"] = parse_float
+            if parse_int is not None:
+                kw["parse_int"] = parse_int
+            if parse_constant is not None:
+                kw["parse_constant"] = parse_constant
+            decoder = call_any(cls, [], kw)
+            return call_any(
+                interp.get_attr(decoder, "decode", None), [text])
+
+        for _func in (dump, dumps, load, loads):
+            _func.__qualname__ = _func.__name__
+
+        def make_scanner(context):
+            if isinstance(context, PyInstance) and \
+                    "scan_once" in context.dict:
+                return context.dict["scan_once"]
+            return importlib.import_module(
+                "json.scanner").make_scanner(context)
+
+        encoder_env = Env()
+        encoder_env.vars["__name__"] = "json.encoder"
+        encoder_env.vars["__package__"] = "json"
+        encoder_env.vars["JSONEncoder"] = encoder_class
+        encoder_env.vars["encode_basestring"] = quote_plain
+        encoder_env.vars["encode_basestring_ascii"] = quote_ascii
+        encoder_env.vars["py_encode_basestring"] = quote_plain
+        encoder_env.vars["py_encode_basestring_ascii"] = quote_ascii
+        encoder_env.vars["c_encode_basestring"] = quote_plain
+        encoder_env.vars["c_encode_basestring_ascii"] = quote_ascii
+        encoder_env.vars["INFINITY"] = float("inf")
+        encoder_module = PyModule("json.encoder", encoder_env)
+
+        decoder_env = Env()
+        decoder_env.vars["__name__"] = "json.decoder"
+        decoder_env.vars["__package__"] = "json"
+        decoder_env.vars["JSONDecoder"] = decoder_class
+        decoder_env.vars["JSONDecodeError"] = decode_error
+        decoder_env.vars["JSONObject"] = host_decoder.JSONObject
+        decoder_env.vars["JSONArray"] = host_decoder.JSONArray
+        decoder_env.vars["scanstring"] = host_decoder.scanstring
+        decoder_env.vars["py_scanstring"] = host_decoder.scanstring
+        decoder_env.vars["c_scanstring"] = host_decoder.scanstring
+        decoder_module = PyModule("json.decoder", decoder_env)
+
+        scanner_env = Env()
+        scanner_env.vars["__name__"] = "json.scanner"
+        scanner_env.vars["__package__"] = "json"
+        scanner_env.vars["make_scanner"] = make_scanner
+        scanner_env.vars["py_make_scanner"] = make_scanner
+        scanner_env.vars["c_make_scanner"] = make_scanner
+        scanner_module = PyModule("json.scanner", scanner_env)
+
+        env = Env()
+        env.vars["__name__"] = "json"
+        env.vars["__package__"] = "json"
+        env.vars["__all__"] = [
+            "dump", "dumps", "load", "loads", "JSONDecoder",
+            "JSONDecodeError", "JSONEncoder"]
+        env.vars["__author__"] = "Bob Ippolito <bob@redivi.com>"
+        env.vars["__version__"] = "2.0.9"
+        env.vars["dump"] = dump
+        env.vars["dumps"] = dumps
+        env.vars["load"] = load
+        env.vars["loads"] = loads
+        env.vars["JSONDecoder"] = decoder_class
+        env.vars["JSONDecodeError"] = decode_error
+        env.vars["JSONEncoder"] = encoder_class
+        env.vars["encoder"] = encoder_module
+        env.vars["decoder"] = decoder_module
+        env.vars["scanner"] = scanner_module
+        env.vars["detect_encoding"] = host_json.detect_encoding
+        module = PyModule("json", env)
+        return module, {
+            "json.encoder": encoder_module,
+            "json.decoder": decoder_module,
+            "json.scanner": scanner_module,
+        }
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -12860,6 +13531,15 @@ class Interpreter:
             module = self._dataclasses_module()
             self.modules[dotted] = module
             return module
+        if dotted in ("json", "json.encoder", "json.decoder",
+                      "json.scanner"):
+            # Same reason: the host encoder rejects interpreted
+            # host-type subclass instances.  A local json.py
+            # (checked just above) still wins.
+            module, submodules = self._json_module()
+            self.modules["json"] = module
+            self.modules.update(submodules)
+            return self.modules[dotted]
         try:
             module = importlib.import_module(dotted)
         except Exception as exc:
