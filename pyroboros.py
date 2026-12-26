@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.30.0"
+VERSION = "0.31.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -6222,14 +6222,35 @@ class _GeneratedMethod:
         self.__qualname__ = name
 
     def bind(self, instance):
-        func = self.func
-        return lambda *args, **kwargs: func(instance, *args, **kwargs)
+        return _BoundGeneratedMethod(self, instance)
 
     def __call__(self, *args, **kwargs):
         return self.func(*args, **kwargs)
 
     def __repr__(self):
         return "<function %s>" % self.name
+
+
+class _BoundGeneratedMethod:
+    """A generated method bound to an instance (the bound form
+    of _GeneratedMethod): callable like the lambda it replaces,
+    but with __self__/__func__/__name__ like a real bound
+    method, so copy and pickle can reduce it to
+    getattr(instance, name)."""
+
+    def __init__(self, method, instance):
+        self.method = method
+        self.__self__ = instance
+        self.__func__ = method
+        self.__name__ = method.name
+        self.__qualname__ = method.__qualname__
+
+    def __call__(self, *args, **kwargs):
+        return self.method.func(self.__self__, *args, **kwargs)
+
+    def __repr__(self):
+        return "<bound method %s of %r>" % (
+            self.__qualname__, self.__self__)
 
 
 # -- dataclasses shim -------------------------------------------------------
@@ -6545,6 +6566,11 @@ class Interpreter:
             env = Env()
             env.vars["__name__"] = "__main__"
             env.vars["__file__"] = filename
+        if env.vars.get("__name__") == "__main__":
+            # So `import __main__` and pickle's global lookup
+            # find the interpreted main module, like CPython's
+            # sys.modules["__main__"], instead of the host's.
+            self.modules["__main__"] = PyModule("__main__", env)
         tree = parse(source, filename)
         for stmt in tree.body:
             if stmt.kind == "expr" and stmt.value.kind == "const" \
@@ -11176,6 +11202,13 @@ class Interpreter:
                 return obj.name
             if name == "__qualname__":
                 return obj.qualname
+            if name == "__module__":
+                # The module the function was defined in, from
+                # its closure root -- not the host class's
+                # __module__, which is wherever pyroboros.py
+                # itself was loaded from.
+                return obj.closure.root().vars.get(
+                    "__name__", "__main__")
             if name == "__self__" and obj.bound_self is not None:
                 return obj.bound_self
             if name == "__func__" and obj.bound_self is not None:
@@ -13830,6 +13863,7 @@ class Interpreter:
                             instance.dict.setdefault("value", None)
                             break
                 return instance
+            cls = _resolve_type(cls)
             try:
                 return cls.__new__(
                     cls, *[_unwrap(arg) for arg in args],
@@ -13873,7 +13907,8 @@ class Interpreter:
                 return instance
             try:
                 return host_copyreg._reconstructor(
-                    cls, base, recon_state)
+                    _resolve_type(cls), _resolve_type(base),
+                    recon_state)
             except _Raise:
                 raise
             except Exception as exc:
@@ -14064,6 +14099,8 @@ class Interpreter:
                 return x
             if isinstance(x, _BoundClassMethod):
                 return _BoundClassMethod(interp, x.func, x.cls)
+            if isinstance(x, _BoundGeneratedMethod):
+                return x.method.bind(x.__self__)
             message = uncopyable(x)
             if message is not None:
                 raise _Raise(TypeError(message))
@@ -14153,6 +14190,8 @@ class Interpreter:
             if isinstance(x, _BoundClassMethod):
                 return _BoundClassMethod(
                     interp, x.func, deepcopy(x.cls, memo))
+            if isinstance(x, _BoundGeneratedMethod):
+                return x.method.bind(deepcopy(x.__self__, memo))
             message = uncopyable(x)
             if message is not None:
                 raise _Raise(TypeError(message))
@@ -14212,6 +14251,1787 @@ class Interpreter:
         env.vars["dispatch_table"] = dispatch_table
         return PyModule("copy", env)
 
+    def _pickle_module(self):
+        # The host pickle module cannot see interpreted objects:
+        # dumps() of an instance recursed into the PyInstance
+        # bookkeeping and died with "cannot pickle 'module'
+        # object".  `import pickle` therefore returns a module
+        # implemented here, in Pyroboros itself, speaking the
+        # real pickle protocols 0-5 (the same opcodes, framing
+        # and memoization as CPython, so the bytes match for
+        # ordinary values): interpreted classes and functions
+        # pickle by module + qualname (looked up in the
+        # interpreted modules, __main__ included), instances
+        # through the reduce protocol copy already uses
+        # (__reduce__/__reduce_ex__, __getstate__/__setstate__,
+        # slots, host-type payloads, exceptions), bound methods
+        # through getattr, and host values through their own
+        # __reduce_ex__ -- whose arguments and state may hold
+        # interpreted objects.  Loading resolves globals in the
+        # interpreted modules first (builtins answers with the
+        # interpreter's own wrappers, so loads(dumps(int)) is
+        # int), then host modules, and calls reduce callables
+        # through the interpreter, with copyreg.__newobj__ /
+        # __newobj_ex__ / _reconstructor allocating interpreted
+        # instances without __init__.
+        interp = self
+        host_pickle = importlib.import_module("pickle")
+        host_copyreg = importlib.import_module("copyreg")
+        host_io = importlib.import_module("io")
+        host_struct = importlib.import_module("struct")
+        host_operator = importlib.import_module("_operator")
+        try:
+            compat = importlib.import_module("_compat_pickle")
+            name_mapping = compat.NAME_MAPPING
+            import_mapping = compat.IMPORT_MAPPING
+            reverse_name_mapping = compat.REVERSE_NAME_MAPPING
+            reverse_import_mapping = \
+                compat.REVERSE_IMPORT_MAPPING
+        except Exception:
+            name_mapping = {}
+            import_mapping = {}
+            reverse_name_mapping = {}
+            reverse_import_mapping = {}
+        pickle_error = host_pickle.PickleError
+        pickling_error = host_pickle.PicklingError
+        unpickling_error = host_pickle.UnpicklingError
+        pickle_buffer_type = host_pickle.PickleBuffer
+        host = _host_builtins
+        # Opcode bytes by name, from the host module so they
+        # stay right when Pyroboros runs Pyroboros.
+        op = {}
+        for _name in host_pickle.__all__:
+            _value = getattr(host_pickle, _name, None)
+            if isinstance(_value, bytes):
+                op[_name] = _value
+
+        def call_any(func, args, kwargs=None):
+            """Call a reduce callable / hook / file method
+            whatever shape it has, allocating interpreted
+            instances for the copyreg constructors."""
+            if func is host_copyreg.__newobj__:
+                return new_instance(args[0], args[1:], None)
+            if func is host_copyreg.__newobj_ex__:
+                return new_instance(args[0], args[1], args[2])
+            if func is host_copyreg._reconstructor:
+                return reconstructor(args[0], args[1], args[2])
+            if func is host.getattr or \
+                    func is interp.builtins.get("getattr"):
+                return interp.get_attr(args[0], args[1], None)
+            if func is host_operator.getitem and isinstance(
+                    args[0], (PyClass, PyInstance, TypeAliasType)):
+                return interp.get_item(args[0], args[1], None)
+            return interp.call_value(func, list(args),
+                                     kwargs or {}, None)
+
+        def new_instance(cls, args, kwargs):
+            """copyreg.__newobj__/__newobj_ex__: allocate
+            without running __init__ (a host-type subclass
+            still gets its payload built from the arguments)."""
+            if isinstance(cls, PyClass):
+                instance = PyInstance(cls)
+                if cls._host_base is not None:
+                    instance.host_value = interp._host_new(
+                        cls._host_base, list(args), kwargs or {},
+                        None)
+                if _is_exception_value(instance):
+                    instance.dict.setdefault("args", ())
+                    instance.dict.setdefault("__cause__", None)
+                    instance.dict.setdefault("__context__", None)
+                    instance.dict.setdefault(
+                        "__suppress_context__", False)
+                    for base in cls._full_mro:
+                        if isinstance(base, type) and \
+                                issubclass(base, StopIteration):
+                            instance.dict.setdefault("value", None)
+                            break
+                return instance
+            try:
+                return cls.__new__(
+                    cls, *[_unwrap(arg) for arg in args],
+                    **{key: _unwrap(value)
+                       for key, value in (kwargs or {}).items()})
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def reconstructor(cls, base, recon_state):
+            """copyreg._reconstructor, the protocol 0/1 form."""
+            if isinstance(cls, PyClass):
+                instance = PyInstance(cls)
+                if cls._host_base is not None:
+                    if base is object or recon_state is None:
+                        instance.host_value = interp._host_new(
+                            cls._host_base, [], {}, None)
+                    else:
+                        try:
+                            payload = cls._host_base.__new__(
+                                cls._host_base,
+                                _unwrap(recon_state))
+                            if getattr(base, "__init__", None) \
+                                    is not object.__init__:
+                                cls._host_base.__init__(
+                                    payload, _unwrap(recon_state))
+                        except _Raise:
+                            raise
+                        except Exception as exc:
+                            interp._note_raised(exc)
+                            raise _Raise(exc)
+                        instance.host_value = payload
+                if _is_exception_value(instance):
+                    instance.dict.setdefault("args", ())
+                    instance.dict.setdefault("__cause__", None)
+                    instance.dict.setdefault("__context__", None)
+                    instance.dict.setdefault(
+                        "__suppress_context__", False)
+                return instance
+            try:
+                return host_copyreg._reconstructor(
+                    cls, base, recon_state)
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def build_state(obj, state):
+            """The BUILD opcode: __setstate__ when defined,
+            else __dict__ update plus slot state."""
+            setstate = _MISSING
+            if isinstance(obj, PyInstance):
+                try:
+                    setstate = interp.get_attr(
+                        obj, "__setstate__", None)
+                except _Raise as exc:
+                    if not interp._is_attribute_error(exc):
+                        raise
+            elif hasattr(obj, "__setstate__"):
+                setstate = obj.__setstate__
+            if setstate is not _MISSING:
+                call_any(setstate, [state])
+                return obj
+            if isinstance(state, tuple) and len(state) == 2:
+                dict_state, slot_state = state
+            else:
+                dict_state, slot_state = state, None
+            if dict_state is not None:
+                if isinstance(obj, PyInstance):
+                    if not obj.cls.has_dict:
+                        raise _Raise(AttributeError(
+                            "%r object has no attribute '__dict__'"
+                            % obj.cls.name))
+                    obj.dict.update(dict_state)
+                else:
+                    try:
+                        obj.__dict__.update(dict_state)
+                    except Exception as exc:
+                        interp._note_raised(exc)
+                        raise _Raise(exc)
+            if slot_state is not None:
+                for key, value in slot_state.items():
+                    interp.set_attr(obj, key, value, None)
+            return obj
+
+        def repr_obj(obj):
+            try:
+                return interp.to_repr(obj)
+            except Exception:
+                return repr(obj)
+
+        # -- global lookup ------------------------------------------------
+        def traverse(module, qualname):
+            """module.qualname through the interpreter, or
+            _MISSING when any step is absent."""
+            parts = qualname.split(".")
+            if "<locals>" in parts:
+                return _MISSING
+            if isinstance(module, PyModule):
+                if parts[0] not in module.env.vars:
+                    return _MISSING
+                value = module.env.vars[parts[0]]
+            else:
+                value = getattr(module, parts[0], _MISSING)
+                if value is _MISSING:
+                    return _MISSING
+            for part in parts[1:]:
+                try:
+                    value = interp.get_attr(value, part, None)
+                except (_Raise, PyroborosError):
+                    return _MISSING
+            return value
+
+        def find_global(module_name, qualname):
+            """The object a GLOBAL/STACK_GLOBAL names, or raise
+            ModuleNotFoundError / AttributeError like CPython's
+            Unpickler.find_class."""
+            if module_name == "builtins":
+                if "." not in qualname and \
+                        qualname in interp.builtins:
+                    return interp.builtins[qualname]
+                value = traverse(_host_builtins, qualname)
+                if value is _MISSING:
+                    raise _Raise(AttributeError(
+                        "Can't get attribute %r on <module "
+                        "'builtins' (built-in)>" % qualname))
+                return value
+            if module_name == "_pickle":
+                # CPython's pickle functions and Pickler /
+                # Unpickler live in _pickle; ours are the shim.
+                module_name = "pickle"
+            module = interp.modules.get(module_name)
+            if module is None:
+                try:
+                    module = interp.import_module(module_name, None)
+                except (_Raise, PyroborosError):
+                    raise _Raise(ModuleNotFoundError(
+                        "No module named %r" % module_name))
+            value = traverse(module, qualname)
+            if value is _MISSING:
+                raise _Raise(AttributeError(
+                    "Can't get attribute %r on %s"
+                    % (qualname, repr_obj(module))))
+            return value
+
+        def scan_modules(obj, only_shims=False):
+            """(module, qualname) when obj sits in an
+            interpreted module (top level, or in a class
+            namespace there) -- how the shim functions and
+            classes, whose host closures carry no useful
+            __module__, pickle by their real names."""
+            shims = ("dataclasses", "json", "json.encoder",
+                     "json.decoder", "json.scanner", "copy",
+                     "pickle")
+            for module_name, module in list(
+                    interp.modules.items()):
+                if only_shims and module_name not in shims:
+                    continue
+                if not isinstance(module, PyModule):
+                    continue
+                for attr, value in list(module.env.vars.items()):
+                    if value is obj:
+                        if module_name == "pickle" and attr in (
+                                "dump", "dumps", "load", "loads",
+                                "Pickler", "Unpickler"):
+                            return "_pickle", attr
+                        return module_name, attr
+                    if isinstance(value, PyClass):
+                        for sub, sub_value in list(
+                                value.namespace.items()):
+                            if sub_value is obj:
+                                qualname = value.namespace.get(
+                                    "__qualname__", value.name)
+                                return module_name, \
+                                    qualname + "." + sub
+            return None
+
+        def equivalent(found, obj):
+            if found is obj:
+                return True
+            # The interpreter's own object / exception-group
+            # classes stand for the host types of the same name.
+            pairs = ((OBJECT_CLASS, object),
+                     (EXCEPTION_GROUP_CLASS,
+                      _HOST_EXCEPTION_GROUP),
+                     (BASE_EXCEPTION_GROUP_CLASS,
+                      _HOST_BASE_EXCEPTION_GROUP))
+            for interpreted, host_type in pairs:
+                if (found is interpreted and obj is host_type) or \
+                        (found is host_type and
+                         obj is interpreted):
+                    return True
+            if _resolve_type(found) is _resolve_type(obj) and \
+                    (_resolve_type(found) is not found or
+                     _resolve_type(obj) is not obj):
+                return True
+            for attr, value in interp.builtins.items():
+                host_value = getattr(_host_builtins, attr, None)
+                if (value is found and host_value is obj) or \
+                        (value is obj and host_value is found):
+                    return True
+            if isinstance(found, _BoundClassMethod) and \
+                    isinstance(obj, _BoundClassMethod):
+                return found.cls is obj.cls and \
+                    found.func is obj.func
+            if isinstance(found, _BoundGeneratedMethod) and \
+                    isinstance(obj, _BoundGeneratedMethod):
+                return found.__self__ is obj.__self__ and \
+                    found.method is obj.method
+            return False
+
+        def verify_global(obj, module_name, qualname):
+            """Check module.qualname really is obj, raising
+            CPython's PicklingError / local-object
+            AttributeError when it is not."""
+            if "<locals>" in qualname.split("."):
+                raise _Raise(AttributeError(
+                    "Can't pickle local object %r" % qualname))
+            try:
+                found = find_global(module_name, qualname)
+            except _Raise as exc:
+                if isinstance(exc.value, ModuleNotFoundError):
+                    raise _Raise(pickling_error(
+                        "Can't pickle %s: import of module %r "
+                        "failed" % (repr_obj(obj), module_name)))
+                raise _Raise(pickling_error(
+                    "Can't pickle %s: attribute lookup %s on %s "
+                    "failed" % (repr_obj(obj), qualname,
+                                module_name)))
+            if not equivalent(found, obj):
+                raise _Raise(pickling_error(
+                    "Can't pickle %s: it's not the same object "
+                    "as %s.%s" % (repr_obj(obj), module_name,
+                                  qualname)))
+            return module_name, qualname
+
+        def global_name(obj):
+            """(module, qualname) to pickle obj by reference,
+            verified against the interpreted modules."""
+            if obj is host.open:
+                # open is _io.open in CPython, not builtins.
+                return verify_global(obj, "_io", "open")
+            for attr, value in interp.builtins.items():
+                if value is obj:
+                    return "builtins", attr
+            resolved = _resolve_type(obj)
+            if resolved is not obj:
+                return verify_global(
+                    obj, resolved.__module__,
+                    resolved.__qualname__)
+            found = scan_modules(obj, only_shims=True)
+            if found is not None:
+                return found
+            if isinstance(obj, PyClass):
+                return verify_global(
+                    obj,
+                    obj.namespace.get("__module__", "__main__"),
+                    obj.namespace.get("__qualname__", obj.name))
+            if isinstance(obj, PyFunction):
+                return verify_global(
+                    obj,
+                    obj.closure.root().vars.get(
+                        "__name__", "__main__"),
+                    obj.qualname)
+            if isinstance(obj, TypeAliasType):
+                try:
+                    return verify_global(obj, obj._module,
+                                         obj._name)
+                except _Raise:
+                    found = scan_modules(obj)
+                    if found is not None:
+                        return found
+                    raise
+            module_name = getattr(obj, "__module__", None)
+            qualname = getattr(obj, "__qualname__", None)
+            if module_name is not None and qualname is not None:
+                try:
+                    return verify_global(obj, module_name,
+                                         qualname)
+                except _Raise:
+                    # A TypeVar and friends: declared in typing,
+                    # bound in the user's module.
+                    found = scan_modules(obj)
+                    if found is not None:
+                        return found
+                    raise
+            found = scan_modules(obj)
+            if found is not None:
+                return found
+            raise _Raise(pickling_error(
+                "Can't pickle %r object: %s"
+                % (interp._type_name(obj), repr_obj(obj))))
+
+        # -- pickling -----------------------------------------------------
+        def check_protocol(protocol):
+            if protocol is None:
+                return host_pickle.DEFAULT_PROTOCOL
+            protocol = _unwrap(protocol)
+            if isinstance(protocol, PyInstance):
+                protocol = interp._index_value(protocol, None)
+            if not isinstance(protocol, int):
+                raise _Raise(TypeError(
+                    "%r object cannot be interpreted as an "
+                    "integer" % interp._type_name(protocol)))
+            if protocol < 0:
+                protocol = host_pickle.HIGHEST_PROTOCOL
+            if protocol > host_pickle.HIGHEST_PROTOCOL:
+                raise _Raise(ValueError(
+                    "pickle protocol must be <= %d"
+                    % host_pickle.HIGHEST_PROTOCOL))
+            return int(protocol)
+
+        def pickler_state(instance, file, protocol, fix_imports,
+                          buffer_callback):
+            return {
+                "instance": instance,
+                "file": file,
+                "proto": check_protocol(protocol),
+                "fix_imports": interp.truthy(fix_imports),
+                "buffer_callback": buffer_callback,
+                "memo": {},
+                "dispatch_table": _MISSING,
+                "fast": 0,
+                "frame": None,
+                "framing": False,
+            }
+
+        def write(state, data):
+            if state["framing"]:
+                state["frame"].extend(data)
+                if len(state["frame"]) >= 64 * 1024:
+                    commit_frame(state)
+                return
+            write_raw(state, data)
+
+        def write_raw(state, data):
+            file = state["file"]
+            try:
+                writer = interp.get_attr(file, "write", None)
+            except _Raise:
+                raise _Raise(AttributeError(
+                    "%r object has no attribute 'write'"
+                    % interp._type_name(file)))
+            result = call_any(writer, [data])
+            if isinstance(result, int) and result < len(data):
+                # A short write: keep going, like CPython's
+                # file write loop is the caller's problem --
+                # but a text file returns a count for str and
+                # rejects bytes before this point.
+                pass
+
+        def write_large(state, header, data):
+            """A big str/bytes payload: CPython writes it
+            outside any frame when it reaches the frame
+            target size."""
+            if state["framing"] and len(data) >= 64 * 1024:
+                commit_frame(state, force=True)
+                write_raw(state, header)
+                write_raw(state, data)
+                state["frame"] = bytearray()
+            else:
+                write(state, header + data)
+
+        def commit_frame(state, force=False):
+            frame = state["frame"]
+            if frame is None:
+                return
+            if len(frame) >= 64 * 1024 or force:
+                if len(frame) >= 4:
+                    write_raw(state, op["FRAME"] +
+                              len(frame).to_bytes(8, "little"))
+                write_raw(state, bytes(frame))
+                state["frame"] = bytearray()
+
+        def memoize(state, obj):
+            if state["fast"]:
+                return
+            memo = state["memo"]
+            if id(obj) not in memo:
+                memo[id(obj)] = (len(memo), obj)
+                write(state, put(state, len(memo) - 1))
+
+        def put(state, index):
+            proto = state["proto"]
+            if proto >= 4:
+                return op["MEMOIZE"]
+            if proto >= 1:
+                if index < 256:
+                    return op["BINPUT"] + bytes([index])
+                return op["LONG_BINPUT"] + \
+                    index.to_bytes(4, "little")
+            return op["PUT"] + str(index).encode("ascii") + b"\n"
+
+        def get_op(state, index):
+            proto = state["proto"]
+            if proto >= 1:
+                if index < 256:
+                    return op["BINGET"] + bytes([index])
+                return op["LONG_BINGET"] + \
+                    index.to_bytes(4, "little")
+            return op["GET"] + str(index).encode("ascii") + b"\n"
+
+        def save_global(state, obj, name=None):
+            if name is not None:
+                # __reduce__ returned a string: a global in the
+                # object's own module.
+                if isinstance(obj, PyInstance):
+                    module_name = obj.cls.namespace.get(
+                        "__module__", "__main__")
+                elif isinstance(obj, PyClass):
+                    module_name = obj.namespace.get(
+                        "__module__", "__main__")
+                else:
+                    module_name = getattr(
+                        obj, "__module__", "__main__")
+                qualname = name
+                # The object's declared module may be the host
+                # caller's (a TypeVar created by interpreted
+                # code); when the object itself sits in an
+                # interpreted module under this name, that
+                # module is the right one.
+                for mod_name, module in list(
+                        interp.modules.items()):
+                    if isinstance(module, PyModule) and \
+                            module.env.vars.get(name) is obj:
+                        module_name = mod_name
+                        break
+                # Verify the named global is the object, like
+                # CPython.
+                try:
+                    found = find_global(module_name, qualname)
+                except _Raise:
+                    raise _Raise(pickling_error(
+                        "Can't pickle %s: attribute lookup %s on "
+                        "%s failed" % (repr_obj(obj), qualname,
+                                       module_name)))
+                if not equivalent(found, obj):
+                    raise _Raise(pickling_error(
+                        "Can't pickle %s: it's not the same "
+                        "object as %s.%s"
+                        % (repr_obj(obj), module_name, qualname)))
+            else:
+                module_name, qualname = global_name(obj)
+            if state["proto"] < 3 and state["fix_imports"]:
+                if (module_name, qualname) in \
+                        reverse_name_mapping:
+                    module_name, qualname = reverse_name_mapping[
+                        (module_name, qualname)]
+                elif module_name in reverse_import_mapping:
+                    module_name = reverse_import_mapping[
+                        module_name]
+            proto = state["proto"]
+            if proto >= 4:
+                save(state, module_name)
+                save(state, qualname)
+                write(state, op["STACK_GLOBAL"])
+            else:
+                write(state, op["GLOBAL"] +
+                      module_name.encode("utf-8") + b"\n" +
+                      qualname.encode("utf-8") + b"\n")
+            memoize(state, obj)
+
+        def save_pers(state, pid):
+            if isinstance(pid, str):
+                write(state, op["PERSID"] +
+                      pid.encode("utf-8") + b"\n")
+            else:
+                save(state, pid)
+                write(state, op["BINPERSID"])
+
+        def batch_appends(state, items):
+            items = list(items)
+            if not items:
+                return
+            proto = state["proto"]
+            if proto > 0 and len(items) > 1:
+                for start in range(0, len(items), 1000):
+                    batch = items[start:start + 1000]
+                    write(state, op["MARK"])
+                    for item in batch:
+                        save(state, item)
+                    write(state, op["APPENDS"])
+            else:
+                for item in items:
+                    save(state, item)
+                    write(state, op["APPEND"])
+
+        def batch_setitems(state, items):
+            items = list(items)
+            if not items:
+                return
+            proto = state["proto"]
+            if proto > 0 and len(items) > 1:
+                for start in range(0, len(items), 1000):
+                    batch = items[start:start + 1000]
+                    write(state, op["MARK"])
+                    for key, value in batch:
+                        save(state, key)
+                        save(state, value)
+                    write(state, op["SETITEMS"])
+            else:
+                for key, value in items:
+                    save(state, key)
+                    save(state, value)
+                    write(state, op["SETITEM"])
+
+        def batch_additems(state, items):
+            items = list(items)
+            if not items:
+                return
+            for start in range(0, len(items), 1000):
+                batch = items[start:start + 1000]
+                write(state, op["MARK"])
+                for item in batch:
+                    save(state, item)
+                write(state, op["ADDITEMS"])
+
+        def save_reduce(state, obj, func, args, state_arg=None,
+                        listitems=None, dictitems=None,
+                        state_setter=None):
+            if not isinstance(args, tuple):
+                raise _Raise(pickling_error(
+                    "args from save_reduce() must be a tuple"))
+            proto = state["proto"]
+            func_name = getattr(func, "__name__", None)
+            if isinstance(func, PyFunction):
+                func_name = func.name
+            if proto >= 4 and func is host_copyreg.__newobj_ex__:
+                cls, new_args, kwargs = args
+                save(state, cls)
+                save(state, tuple(new_args))
+                save(state, dict(kwargs))
+                write(state, op["NEWOBJ_EX"])
+            elif proto >= 2 and func is host_copyreg.__newobj__:
+                cls = args[0]
+                save(state, cls)
+                save(state, tuple(args[1:]))
+                write(state, op["NEWOBJ"])
+            else:
+                save(state, func)
+                save(state, args)
+                write(state, op["REDUCE"])
+            if obj is not None:
+                if id(obj) in state["memo"]:
+                    write(state, op["POP"] + get_op(
+                        state, state["memo"][id(obj)][0]))
+                else:
+                    memoize(state, obj)
+            if listitems is not None:
+                batch_appends(state, listitems)
+            if dictitems is not None:
+                batch_setitems(state, dictitems)
+            if state_arg is not None:
+                if state_setter is None:
+                    save(state, state_arg)
+                    write(state, op["BUILD"])
+                else:
+                    save(state, state_setter)
+                    save(state, obj)
+                    save(state, state_arg)
+                    write(state, op["TUPLE2"])
+                    write(state, op["REDUCE"])
+                    write(state, op["POP"])
+
+        def reduce_tuple(state, obj):
+            """The reduce tuple for a non-exact-dispatch
+            object, or a string, or NotImplemented when the
+            object pickles by global reference."""
+            proto = state["proto"]
+            # A dispatch table entry first, like CPython:
+            # the Pickler's own when set, else copyreg's.
+            table = state["dispatch_table"]
+            if table is _MISSING:
+                table = host_copyreg.dispatch_table
+            if isinstance(obj, PyInstance):
+                key = obj.cls
+            elif isinstance(obj, PyClass):
+                key = None
+            else:
+                key = type(obj)
+            if key is not None and isinstance(table, dict):
+                reductor = table.get(key)
+                if reductor is None:
+                    # A table keyed by a builtin wrapper
+                    # (complex, int, ...) means the host type.
+                    for table_key, table_value in table.items():
+                        if _resolve_type(table_key) is key:
+                            reductor = table_value
+                            break
+                if reductor is not None:
+                    return call_any(reductor, [obj])
+            if isinstance(obj, (PyClass, TypeAliasType)):
+                return NotImplemented
+            if isinstance(obj, PyFunction):
+                if obj.bound_self is not None:
+                    return (interp.builtins["getattr"],
+                            (obj.bound_self, obj.name))
+                return NotImplemented
+            if isinstance(obj, _BoundClassMethod):
+                return (interp.builtins["getattr"],
+                        (obj.cls, obj.__name__))
+            if isinstance(obj, _BoundGeneratedMethod):
+                return (interp.builtins["getattr"],
+                        (obj.__self__, obj.__name__))
+            if isinstance(obj, _GeneratedMethod):
+                return NotImplemented
+            if isinstance(obj, _PyGenericAlias):
+                args = obj.__args__
+                key_arg = args[0] if len(args) == 1 else args
+                return (host_operator.getitem,
+                        (obj.__origin__, key_arg))
+            if isinstance(obj, PyModule):
+                raise _Raise(TypeError(
+                    "cannot pickle 'module' object"))
+            if isinstance(obj, _ThreadGenerator):
+                raise _Raise(TypeError(
+                    "cannot pickle 'generator' object"))
+            if isinstance(obj, PyroCoroutine):
+                raise _Raise(TypeError(
+                    "cannot pickle 'coroutine' object"))
+            if isinstance(obj, PyroAsyncGenerator):
+                raise _Raise(TypeError(
+                    "cannot pickle 'async_generator' object"))
+            if isinstance(obj, _StaticMethod):
+                raise _Raise(TypeError(
+                    "cannot pickle 'staticmethod' object"))
+            if isinstance(obj, _ClassMethod):
+                raise _Raise(TypeError(
+                    "cannot pickle 'classmethod' object"))
+            if isinstance(obj, PyInstance):
+                reduce_ex = obj.cls.find("__reduce_ex__")
+                if reduce_ex is not _MISSING and \
+                        reduce_ex is not None:
+                    return call_any(
+                        interp.bind_maybe(reduce_ex, obj), [proto])
+                if reduce_ex is None:
+                    reduce_method = obj.cls.find("__reduce__")
+                    if reduce_method is _MISSING:
+                        return interp._instance_reduce_ex(obj, 0)
+                    if reduce_method is None:
+                        raise _Raise(pickling_error(
+                            "Can't pickle %r object: %s"
+                            % (obj.cls.name, repr_obj(obj))))
+                    return call_any(
+                        interp.bind_maybe(reduce_method, obj), [])
+                if proto < 2 and obj.cls.all_slots() and \
+                        obj.cls.find("__getstate__") is _MISSING \
+                        and obj.cls.find("__reduce__") is _MISSING:
+                    raise _Raise(TypeError(
+                        "a class that defines __slots__ without "
+                        "defining __getstate__ cannot be pickled"))
+                return interp._instance_reduce_ex(obj, proto)
+            if isinstance(obj, type) or \
+                    isinstance(obj, types.BuiltinFunctionType) or \
+                    isinstance(obj, types.FunctionType):
+                return NotImplemented
+            if obj is Ellipsis or obj is NotImplemented:
+                return NotImplemented
+            # Host values: their own reduce protocol.  A bound
+            # method reduces to getattr, a class to a global.
+            reductor = getattr(obj, "__reduce_ex__", None)
+            if reductor is not None:
+                try:
+                    return reductor(proto)
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    interp._note_raised(exc)
+                    raise _Raise(exc)
+            reductor = getattr(obj, "__reduce__", None)
+            if reductor is not None:
+                return call_any(reductor, [])
+            raise _Raise(pickling_error(
+                "Can't pickle %r object: %s"
+                % (interp._type_name(obj), repr_obj(obj))))
+
+        def save(state, obj):
+            proto = state["proto"]
+            instance = state["instance"]
+            # persistent_id, when a subclass overrides it.
+            if instance is not None:
+                method = instance.cls.find("persistent_id")
+                if method is not _MISSING and \
+                        method is not generated["persistent_id"]:
+                    pid = call_any(
+                        interp.bind_maybe(method, instance), [obj])
+                    if pid is not None:
+                        save_pers(state, pid)
+                        return
+            memo = state["memo"]
+            if not state["fast"] and id(obj) in memo:
+                write(state, get_op(state, memo[id(obj)][0]))
+                return
+            exact = type(obj)
+            dispatch = (
+                obj is None or exact is host.bool or
+                exact is host.int or exact is host.float or
+                exact is host.str or exact is host.bytes or
+                exact is host.tuple or exact is host.list or
+                exact is host.dict or exact is host.set or
+                exact is host.frozenset or
+                exact is host.bytearray)
+            if not dispatch and instance is not None:
+                method = instance.cls.find("reducer_override")
+                if method is not _MISSING:
+                    rv = call_any(
+                        interp.bind_maybe(method, instance), [obj])
+                    if rv is not NotImplemented:
+                        save_reduced(state, obj, rv,
+                                     "reducer_override")
+                        return
+            if obj is None:
+                write(state, op["NONE"])
+                return
+            if exact is host.bool:
+                if proto >= 2:
+                    write(state, op["NEWTRUE"] if obj
+                          else op["NEWFALSE"])
+                else:
+                    write(state, op["INT"] +
+                          (b"01\n" if obj else b"00\n"))
+                return
+            if exact is host.int:
+                save_int(state, obj)
+                return
+            if exact is host.float:
+                if proto >= 1:
+                    write(state, op["BINFLOAT"] +
+                          host_struct.pack(">d", obj))
+                else:
+                    write(state, op["FLOAT"] +
+                          repr(obj).encode("ascii") + b"\n")
+                return
+            if exact is host.str:
+                save_str(state, obj)
+                memoize(state, obj)
+                return
+            if exact is host.bytes:
+                if not obj and proto < 3:
+                    # CPython pickles b"" as bytes() there.
+                    save_reduce(state, obj, host.bytes, ())
+                else:
+                    save_bytes(state, obj)
+                    memoize(state, obj)
+                return
+            if exact is host.bytearray:
+                if proto >= 5:
+                    data = bytes(obj)
+                    write_large(
+                        state,
+                        op["BYTEARRAY8"] +
+                        len(data).to_bytes(8, "little"), data)
+                    memoize(state, obj)
+                else:
+                    save_reduce(state, obj, host.bytearray,
+                                (bytes(obj),))
+                return
+            if exact is host.tuple:
+                save_tuple(state, obj)
+                return
+            if exact is host.list:
+                if proto >= 1:
+                    write(state, op["EMPTY_LIST"])
+                else:
+                    write(state, op["MARK"] + op["LIST"])
+                memoize(state, obj)
+                batch_appends(state, obj)
+                return
+            if exact is host.dict:
+                if proto >= 1:
+                    write(state, op["EMPTY_DICT"])
+                else:
+                    write(state, op["MARK"] + op["DICT"])
+                memoize(state, obj)
+                batch_setitems(state, list(obj.items()))
+                return
+            if exact is host.set and proto >= 4:
+                write(state, op["EMPTY_SET"])
+                memoize(state, obj)
+                batch_additems(state, list(obj))
+                return
+            if exact is host.frozenset and proto >= 4:
+                write(state, op["MARK"])
+                for item in obj:
+                    save(state, item)
+                write(state, op["FROZENSET"])
+                memoize(state, obj)
+                return
+            if isinstance(obj, pickle_buffer_type):
+                save_pickle_buffer(state, obj)
+                return
+            rv = reduce_tuple(state, obj)
+            if rv is NotImplemented:
+                save_global(state, obj)
+                return
+            save_reduced(state, obj, rv, "__reduce__")
+
+        def save_reduced(state, obj, rv, source):
+            if isinstance(rv, str):
+                save_global(state, obj, rv)
+                return
+            if not isinstance(rv, tuple):
+                raise _Raise(pickling_error(
+                    "%s must return a string or tuple" % source))
+            if not 2 <= len(rv) <= 6:
+                raise _Raise(pickling_error(
+                    "tuple returned by %s must contain 2 "
+                    "through 6 elements" % source))
+            save_reduce(state, obj, *rv)
+
+        def save_pickle_buffer(state, obj):
+            if state["proto"] < 5:
+                raise _Raise(pickling_error(
+                    "PickleBuffer can only be pickled with "
+                    "protocol >= 5"))
+            callback = state["buffer_callback"]
+            if callback is not None:
+                call_any(callback, [obj])
+                write(state, op["NEXT_BUFFER"] +
+                      op["READONLY_BUFFER"])
+                return
+            data = bytes(obj.raw()) \
+                if hasattr(obj, "raw") else bytes(obj)
+            save_bytes(state, data)
+            memoize(state, obj)
+
+        def save_int(state, obj):
+            proto = state["proto"]
+            if proto == 0:
+                if -(2 ** 31) <= obj < 2 ** 31:
+                    write(state, op["INT"] +
+                          str(obj).encode("ascii") + b"\n")
+                else:
+                    write(state, op["LONG"] +
+                          str(obj).encode("ascii") + b"L\n")
+                return
+            if 0 <= obj < 256:
+                write(state, op["BININT1"] + bytes([obj]))
+            elif 0 <= obj < 65536:
+                write(state, op["BININT2"] +
+                      obj.to_bytes(2, "little"))
+            elif -(2 ** 31) <= obj < 2 ** 31:
+                write(state, op["BININT"] +
+                      obj.to_bytes(4, "little", signed=True))
+            elif proto >= 2:
+                # LONG1: little-endian two's complement, the
+                # shortest form with the sign bit right.
+                length = 1
+                while not (-(1 << (8 * length - 1)) <= obj <
+                           (1 << (8 * length - 1))):
+                    length += 1
+                data = obj.to_bytes(length, "little",
+                                    signed=True)
+                if length < 256:
+                    write(state, op["LONG1"] + bytes([length]) +
+                          data)
+                else:
+                    write(state, op["LONG4"] +
+                          length.to_bytes(4, "little") + data)
+            else:
+                write(state, op["LONG"] +
+                      str(obj).encode("ascii") + b"L\n")
+
+        def save_str(state, obj):
+            proto = state["proto"]
+            if proto >= 4:
+                data = obj.encode("utf-8", "surrogatepass")
+                if len(data) < 256:
+                    write(state, op["SHORT_BINUNICODE"] +
+                          bytes([len(data)]) + data)
+                elif len(data) <= 0xFFFFFFFF:
+                    write_large(
+                        state,
+                        op["BINUNICODE"] +
+                        len(data).to_bytes(4, "little"), data)
+                else:
+                    write_large(
+                        state,
+                        op["BINUNICODE8"] +
+                        len(data).to_bytes(8, "little"), data)
+            elif proto >= 1:
+                data = obj.encode("utf-8", "surrogatepass")
+                write(state, op["BINUNICODE"] +
+                      len(data).to_bytes(4, "little") + data)
+            else:
+                # UNICODE: raw-unicode-escape, with backslash
+                # and control characters escaped the way
+                # CPython's encoder does.
+                pieces = []
+                for char in obj:
+                    code = ord(char)
+                    if char in ("\\", "\n", "\r", "\x00"):
+                        pieces.append("\\u%04x" % code)
+                    elif code <= 0xFF:
+                        pieces.append(char)
+                    elif code <= 0xFFFF:
+                        pieces.append("\\u%04x" % code)
+                    else:
+                        pieces.append("\\U%08x" % code)
+                data = "".join(pieces).encode("latin-1")
+                write(state, op["UNICODE"] + data + b"\n")
+
+        def save_bytes(state, obj):
+            proto = state["proto"]
+            if proto >= 3:
+                if len(obj) < 256:
+                    write(state, op["SHORT_BINBYTES"] +
+                          bytes([len(obj)]) + obj)
+                elif len(obj) <= 0xFFFFFFFF:
+                    write_large(
+                        state,
+                        op["BINBYTES"] +
+                        len(obj).to_bytes(4, "little"), obj)
+                else:
+                    write_large(
+                        state,
+                        op["BINBYTES8"] +
+                        len(obj).to_bytes(8, "little"), obj)
+            else:
+                # _codecs.encode(str, 'latin1'), like CPython.
+                codecs = importlib.import_module("_codecs")
+                save_reduce(
+                    state, obj, codecs.encode,
+                    (obj.decode("latin-1"), "latin1"))
+                # save_reduce memoized obj; the caller would
+                # memoize again, which is a no-op.
+
+        def save_tuple(state, obj):
+            proto = state["proto"]
+            if not obj:
+                if proto >= 1:
+                    write(state, op["EMPTY_TUPLE"])
+                else:
+                    write(state, op["MARK"] + op["TUPLE"])
+                return
+            if proto >= 2 and len(obj) <= 3:
+                for item in obj:
+                    save(state, item)
+                write(state, op["TUPLE%d" % len(obj)])
+            else:
+                write(state, op["MARK"])
+                for item in obj:
+                    save(state, item)
+                write(state, op["TUPLE"])
+            memoize(state, obj)
+
+        def dump_with_state(state, obj):
+            if state["proto"] >= 2:
+                write_raw(state, op["PROTO"] +
+                          bytes([state["proto"]]))
+            if state["proto"] >= 4:
+                state["framing"] = True
+                state["frame"] = bytearray()
+            try:
+                save(state, obj)
+                write(state, op["STOP"])
+            finally:
+                if state["framing"]:
+                    commit_frame(state, force=True)
+                    state["framing"] = False
+                    state["frame"] = None
+
+        # -- unpickling ---------------------------------------------------
+        def unpickler_state(instance, file, fix_imports, encoding,
+                            errors, buffers):
+            return {
+                "instance": instance,
+                "file": file,
+                "data": None,
+                "pos": 0,
+                "fix_imports": interp.truthy(fix_imports),
+                "encoding": encoding,
+                "errors": errors,
+                "buffers": iter(buffers)
+                if buffers is not None else None,
+                "memo": {},
+                "stack": [],
+                "marks": [],
+                "proto": 0,
+            }
+
+        def read_exact(state, count):
+            if count == 0:
+                return b""
+            if state["data"] is not None:
+                start = state["pos"]
+                chunk = state["data"][start:start + count]
+                state["pos"] = start + len(chunk)
+                if len(chunk) < count:
+                    raise _Raise(EOFError("Ran out of input"))
+                return bytes(chunk)
+            pieces = []
+            remaining = count
+            while remaining > 0:
+                reader = interp.get_attr(
+                    state["file"], "read", None)
+                chunk = call_any(reader, [remaining])
+                chunk = _unwrap(chunk)
+                if isinstance(chunk, str):
+                    raise _Raise(TypeError(
+                        "a bytes-like object is required, not "
+                        "'str'"))
+                if not chunk:
+                    raise _Raise(EOFError("Ran out of input"))
+                pieces.append(bytes(chunk))
+                remaining -= len(chunk)
+            return b"".join(pieces)
+
+        def read_line(state):
+            if state["data"] is not None:
+                start = state["pos"]
+                end = state["data"].find(b"\n", start)
+                if end < 0:
+                    raise _Raise(EOFError("Ran out of input"))
+                state["pos"] = end + 1
+                return bytes(state["data"][start:end + 1])
+            try:
+                reader = interp.get_attr(
+                    state["file"], "readline", None)
+            except _Raise:
+                reader = None
+            if reader is not None:
+                line = _unwrap(call_any(reader, []))
+                if isinstance(line, str):
+                    raise _Raise(TypeError(
+                        "a bytes-like object is required, not "
+                        "'str'"))
+                if not line:
+                    raise _Raise(EOFError("Ran out of input"))
+                return bytes(line)
+            pieces = []
+            while True:
+                char = read_exact(state, 1)
+                pieces.append(char)
+                if char == b"\n":
+                    return b"".join(pieces)
+
+        def load_find_class(state, module_name, qualname):
+            instance = state["instance"]
+            if instance is not None:
+                method = instance.cls.find("find_class")
+                if method is not _MISSING and \
+                        method is not generated["find_class"]:
+                    return call_any(
+                        interp.bind_maybe(method, instance),
+                        [module_name, qualname])
+            return find_class(state, module_name, qualname)
+
+        def find_class(state, module_name, qualname):
+            if state["fix_imports"]:
+                if (module_name, qualname) in name_mapping:
+                    module_name, qualname = name_mapping[
+                        (module_name, qualname)]
+                elif module_name in import_mapping:
+                    module_name = import_mapping[module_name]
+            return find_global(module_name, qualname)
+
+        def load_persistent(state, pid):
+            instance = state["instance"]
+            if instance is not None:
+                method = instance.cls.find("persistent_load")
+                if method is not _MISSING and \
+                        method is not generated["persistent_load"]:
+                    return call_any(
+                        interp.bind_maybe(method, instance), [pid])
+            raise _Raise(unpickling_error(
+                "A load persistent id instruction was "
+                "encountered, but no persistent_load function "
+                "was specified."))
+
+        def mark_items(state):
+            index = state["marks"].pop()
+            items = state["stack"][index:]
+            del state["stack"][index:]
+            return items
+
+        def append_items(obj, items):
+            if isinstance(obj, PyInstance):
+                append = interp.get_attr(obj, "append", None)
+                for item in items:
+                    call_any(append, [item])
+            else:
+                for item in items:
+                    obj.append(item)
+
+        def set_items(obj, items):
+            for key, value in items:
+                interp.set_item(obj, key, value, None)
+
+        def decode_string(state, data):
+            # STRING / BINSTRING: a repr-style quoted string in
+            # protocol 0/1 pickles of str; bytes when the
+            # encoding says so.
+            if data[:1] in (b"'", b'"') and \
+                    data[-1:] == data[:1] and len(data) >= 2:
+                data = data[1:-1]
+            encoding = _unwrap(state["encoding"])
+            errors = _unwrap(state["errors"])
+            if encoding == "bytes":
+                return data
+            return data.decode(encoding, errors)
+
+        def load_with_state(state):
+            stack = state["stack"]
+            memo = state["memo"]
+            while True:
+                key = read_exact(state, 1)
+                code = key[0]
+                if key == op["STOP"]:
+                    if not stack:
+                        raise _Raise(unpickling_error(
+                            "unpickling stack underflow"))
+                    return stack.pop()
+                elif key == op["PROTO"]:
+                    proto = read_exact(state, 1)[0]
+                    if proto > host_pickle.HIGHEST_PROTOCOL:
+                        raise _Raise(ValueError(
+                            "unsupported pickle protocol: %d"
+                            % proto))
+                    state["proto"] = proto
+                elif key == op["FRAME"]:
+                    read_exact(state, 8)
+                elif key == op["MARK"]:
+                    state["marks"].append(len(stack))
+                elif key == op["POP"]:
+                    if state["marks"] and \
+                            len(stack) == state["marks"][-1]:
+                        state["marks"].pop()
+                    else:
+                        stack.pop()
+                elif key == op["POP_MARK"]:
+                    mark_items(state)
+                elif key == op["DUP"]:
+                    stack.append(stack[-1])
+                elif key == op["NONE"]:
+                    stack.append(None)
+                elif key == op["NEWTRUE"]:
+                    stack.append(True)
+                elif key == op["NEWFALSE"]:
+                    stack.append(False)
+                elif key == op["INT"]:
+                    line = read_line(state).strip()
+                    if line == b"01":
+                        stack.append(True)
+                    elif line == b"00":
+                        stack.append(False)
+                    else:
+                        stack.append(int(line))
+                elif key == op["BININT"]:
+                    stack.append(int.from_bytes(
+                        read_exact(state, 4), "little",
+                        signed=True))
+                elif key == op["BININT1"]:
+                    stack.append(read_exact(state, 1)[0])
+                elif key == op["BININT2"]:
+                    stack.append(int.from_bytes(
+                        read_exact(state, 2), "little"))
+                elif key == op["LONG"]:
+                    line = read_line(state).strip()
+                    if line.endswith(b"L"):
+                        line = line[:-1]
+                    stack.append(int(line))
+                elif key == op["LONG1"]:
+                    length = read_exact(state, 1)[0]
+                    stack.append(int.from_bytes(
+                        read_exact(state, length), "little",
+                        signed=True))
+                elif key == op["LONG4"]:
+                    length = int.from_bytes(
+                        read_exact(state, 4), "little",
+                        signed=True)
+                    if length < 0:
+                        raise _Raise(unpickling_error(
+                            "LONG pickle has negative byte "
+                            "count"))
+                    stack.append(int.from_bytes(
+                        read_exact(state, length), "little",
+                        signed=True))
+                elif key == op["FLOAT"]:
+                    stack.append(float(read_line(state)))
+                elif key == op["BINFLOAT"]:
+                    stack.append(host_struct.unpack(
+                        ">d", read_exact(state, 8))[0])
+                elif key == op["STRING"]:
+                    stack.append(decode_string(
+                        state, read_line(state).rstrip(b"\n")))
+                elif key == op["BINSTRING"]:
+                    length = int.from_bytes(
+                        read_exact(state, 4), "little",
+                        signed=True)
+                    if length < 0:
+                        raise _Raise(unpickling_error(
+                            "BINSTRING pickle has negative byte "
+                            "count"))
+                    stack.append(decode_string(
+                        state, read_exact(state, length)))
+                elif key == op["SHORT_BINSTRING"]:
+                    length = read_exact(state, 1)[0]
+                    stack.append(decode_string(
+                        state, read_exact(state, length)))
+                elif key == op["UNICODE"]:
+                    line = read_line(state)
+                    if line.endswith(b"\n"):
+                        line = line[:-1]
+                    stack.append(line.decode(
+                        "raw-unicode-escape"))
+                elif key == op["BINUNICODE"]:
+                    length = int.from_bytes(
+                        read_exact(state, 4), "little")
+                    stack.append(read_exact(
+                        state, length).decode(
+                            "utf-8", "surrogatepass"))
+                elif key == op["SHORT_BINUNICODE"]:
+                    length = read_exact(state, 1)[0]
+                    stack.append(read_exact(
+                        state, length).decode(
+                            "utf-8", "surrogatepass"))
+                elif key == op["BINUNICODE8"]:
+                    length = int.from_bytes(
+                        read_exact(state, 8), "little")
+                    stack.append(read_exact(
+                        state, length).decode(
+                            "utf-8", "surrogatepass"))
+                elif key == op["BINBYTES"]:
+                    length = int.from_bytes(
+                        read_exact(state, 4), "little")
+                    stack.append(read_exact(state, length))
+                elif key == op["SHORT_BINBYTES"]:
+                    length = read_exact(state, 1)[0]
+                    stack.append(read_exact(state, length))
+                elif key == op["BINBYTES8"]:
+                    length = int.from_bytes(
+                        read_exact(state, 8), "little")
+                    stack.append(read_exact(state, length))
+                elif key == op["BYTEARRAY8"]:
+                    length = int.from_bytes(
+                        read_exact(state, 8), "little")
+                    stack.append(bytearray(
+                        read_exact(state, length)))
+                elif key == op["EMPTY_LIST"]:
+                    stack.append([])
+                elif key == op["EMPTY_DICT"]:
+                    stack.append({})
+                elif key == op["EMPTY_TUPLE"]:
+                    stack.append(())
+                elif key == op["EMPTY_SET"]:
+                    stack.append(set())
+                elif key == op["LIST"]:
+                    stack.append(list(mark_items(state)))
+                elif key == op["DICT"]:
+                    items = mark_items(state)
+                    result = {}
+                    for index in range(0, len(items), 2):
+                        result[items[index]] = items[index + 1]
+                    stack.append(result)
+                elif key == op["TUPLE"]:
+                    stack.append(tuple(mark_items(state)))
+                elif key in (op["TUPLE1"], op["TUPLE2"],
+                             op["TUPLE3"]):
+                    count = code - op["TUPLE1"][0] + 1
+                    items = stack[-count:]
+                    del stack[-count:]
+                    stack.append(tuple(items))
+                elif key == op["FROZENSET"]:
+                    stack.append(frozenset(mark_items(state)))
+                elif key == op["APPEND"]:
+                    item = stack.pop()
+                    append_items(stack[-1], [item])
+                elif key == op["APPENDS"]:
+                    items = mark_items(state)
+                    append_items(stack[-1], items)
+                elif key == op["SETITEM"]:
+                    value = stack.pop()
+                    item_key = stack.pop()
+                    set_items(stack[-1], [(item_key, value)])
+                elif key == op["SETITEMS"]:
+                    items = mark_items(state)
+                    pairs = [(items[i], items[i + 1])
+                             for i in range(0, len(items), 2)]
+                    set_items(stack[-1], pairs)
+                elif key == op["ADDITEMS"]:
+                    items = mark_items(state)
+                    target = stack[-1]
+                    if isinstance(target, PyInstance):
+                        add = interp.get_attr(target, "add", None)
+                        for item in items:
+                            call_any(add, [item])
+                    else:
+                        for item in items:
+                            target.add(item)
+                elif key == op["GET"]:
+                    index = int(read_line(state))
+                    stack.append(memo[index])
+                elif key == op["BINGET"]:
+                    stack.append(memo[read_exact(state, 1)[0]])
+                elif key == op["LONG_BINGET"]:
+                    index = int.from_bytes(
+                        read_exact(state, 4), "little")
+                    stack.append(memo[index])
+                elif key == op["PUT"]:
+                    memo[int(read_line(state))] = stack[-1]
+                elif key == op["BINPUT"]:
+                    memo[read_exact(state, 1)[0]] = stack[-1]
+                elif key == op["LONG_BINPUT"]:
+                    index = int.from_bytes(
+                        read_exact(state, 4), "little")
+                    memo[index] = stack[-1]
+                elif key == op["MEMOIZE"]:
+                    memo[len(memo)] = stack[-1]
+                elif key == op["GLOBAL"]:
+                    module_name = read_line(state).strip() \
+                        .decode("utf-8")
+                    qualname = read_line(state).strip() \
+                        .decode("utf-8")
+                    stack.append(load_find_class(
+                        state, module_name, qualname))
+                elif key == op["STACK_GLOBAL"]:
+                    qualname = stack.pop()
+                    module_name = stack.pop()
+                    stack.append(load_find_class(
+                        state, _unwrap(module_name),
+                        _unwrap(qualname)))
+                elif key in (op["EXT1"], op["EXT2"], op["EXT4"]):
+                    if key == op["EXT1"]:
+                        ext_code = read_exact(state, 1)[0]
+                    elif key == op["EXT2"]:
+                        ext_code = int.from_bytes(
+                            read_exact(state, 2), "little")
+                    else:
+                        ext_code = int.from_bytes(
+                            read_exact(state, 4), "little",
+                            signed=True)
+                    cache = host_copyreg.__extension_cache__
+                    if ext_code in cache:
+                        stack.append(cache[ext_code])
+                    else:
+                        registry = \
+                            host_copyreg._inverted_registry
+                        if ext_code not in registry:
+                            raise _Raise(ValueError(
+                                "unregistered extension code %d"
+                                % ext_code))
+                        module_name, qualname = \
+                            registry[ext_code]
+                        value = load_find_class(
+                            state, module_name, qualname)
+                        cache[ext_code] = value
+                        stack.append(value)
+                elif key == op["REDUCE"]:
+                    args = stack.pop()
+                    func = stack.pop()
+                    stack.append(call_any(func, list(args)))
+                elif key == op["NEWOBJ"]:
+                    args = stack.pop()
+                    cls = stack.pop()
+                    stack.append(new_instance(
+                        cls, list(args), None))
+                elif key == op["NEWOBJ_EX"]:
+                    kwargs = stack.pop()
+                    args = stack.pop()
+                    cls = stack.pop()
+                    stack.append(new_instance(
+                        cls, list(args), dict(kwargs)))
+                elif key == op["BUILD"]:
+                    state_arg = stack.pop()
+                    build_state(stack[-1], state_arg)
+                elif key == op["INST"]:
+                    module_name = read_line(state).strip() \
+                        .decode("utf-8")
+                    qualname = read_line(state).strip() \
+                        .decode("utf-8")
+                    cls = load_find_class(
+                        state, module_name, qualname)
+                    args = mark_items(state)
+                    stack.append(call_any(cls, args))
+                elif key == op["OBJ"]:
+                    items = mark_items(state)
+                    cls, args = items[0], items[1:]
+                    stack.append(call_any(cls, args))
+                elif key == op["PERSID"]:
+                    pid = read_line(state)
+                    if pid.endswith(b"\n"):
+                        pid = pid[:-1]
+                    stack.append(load_persistent(
+                        state, pid.decode("utf-8")))
+                elif key == op["BINPERSID"]:
+                    stack.append(load_persistent(
+                        state, stack.pop()))
+                elif key == op["NEXT_BUFFER"]:
+                    if state["buffers"] is None:
+                        raise _Raise(unpickling_error(
+                            "pickle stream refers to "
+                            "out-of-band data but no *buffers* "
+                            "argument was given"))
+                    try:
+                        stack.append(next(state["buffers"]))
+                    except StopIteration:
+                        raise _Raise(unpickling_error(
+                            "not enough out-of-band buffers"))
+                elif key == op["READONLY_BUFFER"]:
+                    value = stack[-1]
+                    if isinstance(value, pickle_buffer_type):
+                        pass
+                    elif isinstance(value, (bytes, bytearray)):
+                        stack[-1] = memoryview(bytes(value))
+                    elif isinstance(value, memoryview):
+                        if not value.readonly:
+                            stack[-1] = memoryview(
+                                value.tobytes())
+                else:
+                    raise _Raise(unpickling_error(
+                        "invalid load key, %r."
+                        % chr(code)))
+
+        # -- Pickler / Unpickler classes ----------------------------------
+        generated = {}
+
+        def state_of(instance, kind):
+            state = instance.dict.get("_pickle_state") \
+                if isinstance(instance, PyInstance) else None
+            if state is None:
+                raise _Raise(pickling_error(
+                    "%s.__init__() was not called by %s.__init__()"
+                    % (kind, instance.cls.name
+                       if isinstance(instance, PyInstance)
+                       else type(instance).__name__)))
+            return state
+
+        def check_kwargs(func_name, kwargs, allowed):
+            for key in kwargs:
+                if key not in allowed:
+                    raise _Raise(TypeError(
+                        "%s got an unexpected keyword argument "
+                        "%r" % (func_name, key)))
+
+        def pickler_init(instance, *args, **kwargs):
+            check_kwargs("Pickler()", kwargs,
+                         ("protocol", "fix_imports",
+                          "buffer_callback"))
+            if not args:
+                raise _Raise(TypeError(
+                    "Pickler() missing required argument 'file' "
+                    "(pos 1)"))
+            if len(args) > 2:
+                raise _Raise(TypeError(
+                    "Pickler() takes at most 2 arguments "
+                    "(%d given)" % len(args)))
+            protocol = args[1] if len(args) > 1 else \
+                kwargs.get("protocol")
+            instance.dict["_pickle_state"] = pickler_state(
+                instance, args[0], protocol,
+                kwargs.get("fix_imports", True),
+                kwargs.get("buffer_callback"))
+            return None
+
+        def pickler_dump(instance, *args, **kwargs):
+            if len(args) != 1 or kwargs:
+                raise _Raise(TypeError(
+                    "dump() takes exactly one argument "
+                    "(%d given)" % len(args)))
+            dump_with_state(state_of(instance, "Pickler"),
+                            args[0])
+            return None
+
+        def pickler_clear_memo(instance, *args, **kwargs):
+            state_of(instance, "Pickler")["memo"].clear()
+            return None
+
+        def pickler_persistent_id(instance, *args, **kwargs):
+            return None
+
+        def pickler_bin_get(instance):
+            return 1 if state_of(instance, "Pickler")["proto"] \
+                > 0 else 0
+
+        def pickler_bin_set(instance, value):
+            state = state_of(instance, "Pickler")
+            if interp.truthy(value):
+                if state["proto"] == 0:
+                    state["proto"] = 1
+            else:
+                state["proto"] = 0
+
+        def pickler_fast_get(instance):
+            return state_of(instance, "Pickler")["fast"]
+
+        def pickler_fast_set(instance, value):
+            state_of(instance, "Pickler")["fast"] = \
+                1 if interp.truthy(value) else 0
+
+        def pickler_memo_get(instance):
+            return state_of(instance, "Pickler")["memo"]
+
+        def pickler_dispatch_get(instance):
+            state = state_of(instance, "Pickler")
+            if state["dispatch_table"] is _MISSING:
+                raise _Raise(AttributeError("dispatch_table"))
+            return state["dispatch_table"]
+
+        def pickler_dispatch_set(instance, value):
+            state_of(instance, "Pickler")["dispatch_table"] = \
+                _MISSING if value is None else value
+
+        generated["persistent_id"] = _GeneratedMethod(
+            pickler_persistent_id, "persistent_id")
+        pickler_class = interp.make_class("Pickler", [], {
+            "__module__": "_pickle",
+            "__qualname__": "Pickler",
+            "__init__": _GeneratedMethod(
+                pickler_init, "__init__"),
+            "dump": _GeneratedMethod(pickler_dump, "dump"),
+            "clear_memo": _GeneratedMethod(
+                pickler_clear_memo, "clear_memo"),
+            "persistent_id": generated["persistent_id"],
+            "bin": _Property(pickler_bin_get, pickler_bin_set),
+            "fast": _Property(pickler_fast_get,
+                              pickler_fast_set),
+            "memo": _Property(pickler_memo_get),
+            "dispatch_table": _Property(
+                pickler_dispatch_get, pickler_dispatch_set),
+        })
+
+        def unpickler_init(instance, *args, **kwargs):
+            check_kwargs("Unpickler()", kwargs,
+                         ("fix_imports", "encoding", "errors",
+                          "buffers"))
+            if not args:
+                raise _Raise(TypeError(
+                    "Unpickler() missing required argument "
+                    "'file' (pos 1)"))
+            if len(args) > 1:
+                raise _Raise(TypeError(
+                    "Unpickler() takes at most 1 argument "
+                    "(%d given)" % len(args)))
+            instance.dict["_pickle_state"] = unpickler_state(
+                instance, args[0],
+                kwargs.get("fix_imports", True),
+                kwargs.get("encoding", "ASCII"),
+                kwargs.get("errors", "strict"),
+                kwargs.get("buffers"))
+            return None
+
+        def unpickler_load(instance, *args, **kwargs):
+            if args or kwargs:
+                raise _Raise(TypeError(
+                    "load() takes no arguments (%d given)"
+                    % len(args)))
+            return load_with_state(
+                state_of(instance, "Unpickler"))
+
+        def unpickler_find_class(instance, *args, **kwargs):
+            if len(args) != 2:
+                raise _Raise(TypeError(
+                    "find_class() takes exactly two arguments "
+                    "(%d given)" % len(args)))
+            state = state_of(instance, "Unpickler")
+            return find_class(state, _unwrap(args[0]),
+                              _unwrap(args[1]))
+
+        def unpickler_persistent_load(instance, *args, **kwargs):
+            raise _Raise(unpickling_error(
+                "A load persistent id instruction was "
+                "encountered, but no persistent_load function "
+                "was specified."))
+
+        def unpickler_memo_get(instance):
+            return state_of(instance, "Unpickler")["memo"]
+
+        generated["find_class"] = _GeneratedMethod(
+            unpickler_find_class, "find_class")
+        generated["persistent_load"] = _GeneratedMethod(
+            unpickler_persistent_load, "persistent_load")
+        unpickler_class = interp.make_class("Unpickler", [], {
+            "__module__": "_pickle",
+            "__qualname__": "Unpickler",
+            "__init__": _GeneratedMethod(
+                unpickler_init, "__init__"),
+            "load": _GeneratedMethod(unpickler_load, "load"),
+            "find_class": generated["find_class"],
+            "persistent_load": generated["persistent_load"],
+            "memo": _Property(unpickler_memo_get),
+        })
+
+        # -- module functions ---------------------------------------------
+        def dumps(obj, protocol=None, *args, **kwargs):
+            if args:
+                raise _Raise(TypeError(
+                    "dumps() takes at most 2 positional "
+                    "arguments (%d given)" % (len(args) + 2)))
+            check_kwargs("dumps()", kwargs,
+                         ("fix_imports", "buffer_callback"))
+            buffer = host_io.BytesIO()
+            state = pickler_state(
+                None, buffer, protocol,
+                kwargs.get("fix_imports", True),
+                kwargs.get("buffer_callback"))
+            dump_with_state(state, obj)
+            return buffer.getvalue()
+
+        def dump(obj, file, protocol=None, *args, **kwargs):
+            if args:
+                raise _Raise(TypeError(
+                    "dump() takes at most 3 positional "
+                    "arguments (%d given)" % (len(args) + 3)))
+            check_kwargs("dump()", kwargs,
+                         ("fix_imports", "buffer_callback"))
+            state = pickler_state(
+                None, file, protocol,
+                kwargs.get("fix_imports", True),
+                kwargs.get("buffer_callback"))
+            dump_with_state(state, obj)
+            return None
+
+        def loads(data, *args, **kwargs):
+            if args:
+                raise _Raise(TypeError(
+                    "loads() takes 1 positional argument but "
+                    "%d were given" % (len(args) + 1)))
+            check_kwargs("loads()", kwargs,
+                         ("fix_imports", "encoding", "errors",
+                          "buffers"))
+            data = _unwrap(data)
+            if isinstance(data, str):
+                raise _Raise(TypeError(
+                    "a bytes-like object is required, not "
+                    "'str'"))
+            if isinstance(data, (bytearray, memoryview)):
+                data = bytes(data)
+            if not isinstance(data, bytes):
+                raise _Raise(TypeError(
+                    "a bytes-like object is required, not %r"
+                    % interp._type_name(data)))
+            state = unpickler_state(
+                None, None, kwargs.get("fix_imports", True),
+                kwargs.get("encoding", "ASCII"),
+                kwargs.get("errors", "strict"),
+                kwargs.get("buffers"))
+            state["data"] = data
+            return load_with_state(state)
+
+        def load(file, *args, **kwargs):
+            if args:
+                raise _Raise(TypeError(
+                    "load() takes 1 positional argument but "
+                    "%d were given" % (len(args) + 1)))
+            check_kwargs("load()", kwargs,
+                         ("fix_imports", "encoding", "errors",
+                          "buffers"))
+            state = unpickler_state(
+                None, file, kwargs.get("fix_imports", True),
+                kwargs.get("encoding", "ASCII"),
+                kwargs.get("errors", "strict"),
+                kwargs.get("buffers"))
+            return load_with_state(state)
+
+        for _func in (dump, dumps, load, loads):
+            _func.__module__ = "_pickle"
+            _func.__qualname__ = _func.__name__
+        env = Env()
+        env.vars["__name__"] = "pickle"
+        env.vars["__package__"] = ""
+        env.vars["__all__"] = list(host_pickle.__all__)
+        env.vars["__doc__"] = host_pickle.__doc__
+        env.vars["PickleError"] = pickle_error
+        env.vars["PicklingError"] = pickling_error
+        env.vars["UnpicklingError"] = unpickling_error
+        env.vars["Pickler"] = pickler_class
+        env.vars["Unpickler"] = unpickler_class
+        env.vars["_Pickler"] = pickler_class
+        env.vars["_Unpickler"] = unpickler_class
+        env.vars["dump"] = dump
+        env.vars["dumps"] = dumps
+        env.vars["load"] = load
+        env.vars["loads"] = loads
+        env.vars["PickleBuffer"] = pickle_buffer_type
+        env.vars["DEFAULT_PROTOCOL"] = \
+            host_pickle.DEFAULT_PROTOCOL
+        env.vars["HIGHEST_PROTOCOL"] = \
+            host_pickle.HIGHEST_PROTOCOL
+        for _name, _value in op.items():
+            env.vars[_name] = _value
+        return PyModule("pickle", env)
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -14265,6 +16085,13 @@ class Interpreter:
             module = self._copy_module()
             self.modules[dotted] = module
             return module
+        if dotted == "pickle":
+            # Same reason: the host module cannot see interpreted
+            # objects (dumps died on the instance bookkeeping).
+            # A local pickle.py (checked just above) still wins.
+            module = self._pickle_module()
+            self.modules[dotted] = module
+            return module
         try:
             module = importlib.import_module(dotted)
         except Exception as exc:
@@ -14278,10 +16105,23 @@ class _BoundClassMethod:
         self.interp = interp
         self.func = func
         self.cls = cls
+        # Like a real bound method, so copy/pickle can reduce
+        # it to getattr(cls, name).
+        self.__self__ = cls
+        self.__func__ = func
+        self.__name__ = func.name if isinstance(func, PyFunction) \
+            else getattr(func, "__name__", None)
+        self.__qualname__ = func.qualname \
+            if isinstance(func, PyFunction) \
+            else getattr(func, "__qualname__", self.__name__)
 
     def __call__(self, *args, **kwargs):
         return self.interp.call_value(self.func, [self.cls] + list(args),
                                       kwargs, None)
+
+    def __repr__(self):
+        return "<bound method %s of %r>" % (
+            self.__qualname__, self.cls)
 
 
 class _PyIterator:
@@ -15006,6 +16846,7 @@ def make_builtins(interp):
         "property": lambda fget=None, fset=None, fdel=None:
             _Property(fget, fset, fdel),
         "all": _all, "any": _any, "slice": slice,
+        "memoryview": memoryview,
         "eval": _evaluate_builtin, "exec": _execute_builtin,
         "__import__": lambda name, *a, **k: interp.import_module(name, None),
         "range": _range, "int": _int, "float": _float, "bool": _bool,
@@ -15029,6 +16870,18 @@ def make_builtins(interp):
         "ExceptionGroup": EXCEPTION_GROUP_CLASS,
         "BaseExceptionGroup": BASE_EXCEPTION_GROUP_CLASS,
     }
+    # The wrappers above are the builtins as far as the
+    # interpreted program is concerned: len.__name__ is 'len',
+    # not '_len', and pickle writes builtins.len.
+    for _builtin_name, _builtin_value in builtins.items():
+        if callable(_builtin_value) and not isinstance(
+                _builtin_value, (type, PyClass)):
+            try:
+                _builtin_value.__name__ = _builtin_name
+                _builtin_value.__qualname__ = _builtin_name
+                _builtin_value.__module__ = "builtins"
+            except Exception:
+                pass
     for exc_name in (
             "BaseException", "Exception", "ArithmeticError", "AssertionError",
             "AttributeError", "EOFError", "ImportError", "IndexError",

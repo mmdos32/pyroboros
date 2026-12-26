@@ -20,8 +20,18 @@ def run_pyroboros(source):
 
 def run_cpython(source):
     buffer = io.StringIO()
-    with redirect_stdout(buffer):
-        exec(compile(source, "<test>", "exec"), {"__name__": "__main__"})
+    # Register a real __main__ module for the snippet, like a
+    # script run: pickle's global lookup finds the snippet's
+    # classes and functions there.
+    import types
+    module = types.ModuleType("__main__")
+    old_main = sys.modules.get("__main__")
+    sys.modules["__main__"] = module
+    try:
+        with redirect_stdout(buffer):
+            exec(compile(source, "<test>", "exec"), module.__dict__)
+    finally:
+        sys.modules["__main__"] = old_main
     return buffer.getvalue()
 
 
@@ -5306,6 +5316,293 @@ class Counter:
         return copy.deepcopy(self).count
 print(Counter().bump())
 print([copy.deepcopy([i, [i]]) for i in range(3)])
+""",
+    # pickle: protocols 0-5, byte for byte like CPython
+    """
+import pickle
+objs = [None, True, False, 0, 1, 255, 256, 65535, 65536, -1,
+        -2**31, 2**31 - 1, 2**70, -(2**70), 1.5, -0.0,
+        float('inf'), 'hi', 'hi \\u00e9', 'a\\nb', '\\\\', '',
+        'x' * 300, b'ab', b'\\xff\\x00', b'', bytearray(b'ab'),
+        [], [1, 2], [1], (), (1,), (1, 2, 3), (1, 2, 3, 4),
+        {}, {'a': 1}, {'a': 1, 'b': 2}, {1, 2}, set(),
+        frozenset([1]), frozenset(), 1 + 2j, Ellipsis,
+        NotImplemented, slice(1, 2), range(3), range(1, 9, 2)]
+for p in range(6):
+    for o in objs:
+        b = pickle.dumps(o, p)
+        r = pickle.loads(b)
+        print(p, repr(o)[:40], b, repr(r)[:40], r == o)
+print(pickle.DEFAULT_PROTOCOL, pickle.HIGHEST_PROTOCOL)
+print(pickle.dumps(256, -1), pickle.dumps(256, None))
+""",
+    """
+import pickle
+class C:
+    def __init__(self, x): self.x = x
+    def __repr__(self): return f'C({self.x})'
+class S:
+    __slots__ = ('a', 'b')
+    def __init__(self): self.a = 1; self.b = 2
+    def __repr__(self): return f'S({self.a},{self.b})'
+class Both:
+    __slots__ = ('a', '__dict__')
+    def __init__(self): self.a = 1; self.b = 2
+    def __repr__(self): return f'Both({self.a},{self.b})'
+for p in range(6):
+    for o in [C(3), S(), Both()]:
+        try:
+            b = pickle.dumps(o, p)
+            print(p, b, pickle.loads(b))
+        except Exception as e:
+            print(p, type(e).__name__, e)
+""",
+    """
+import pickle
+class MyInt(int): pass
+class MyStr(str): pass
+class MyList(list): pass
+class MyDict(dict): pass
+class MySet(set): pass
+objs = [MyInt(5), MyStr('hi'), MyList([1, 2]), MyDict(a=1),
+        MySet([1, 2])]
+objs[2].extra = 'e'
+objs[3].extra = 'd'
+for p in range(6):
+    for o in objs:
+        b = pickle.dumps(o, p)
+        r = pickle.loads(b)
+        print(p, type(o).__name__, b, type(r).__name__, r,
+              getattr(r, 'extra', None))
+""",
+    """
+import pickle
+def f(x): return x + 1
+class C:
+    def m(self, x): return x * 2
+    @classmethod
+    def cm(cls, x): return x * 3
+    @staticmethod
+    def sm(x): return x * 4
+print(pickle.loads(pickle.dumps(f))(4))
+print(pickle.loads(pickle.dumps(C)) is C,
+      pickle.loads(pickle.dumps(C.m))(C(), 5))
+print(pickle.loads(pickle.dumps(C().m))(5),
+      pickle.loads(pickle.dumps(C.cm))(5),
+      pickle.loads(pickle.dumps(C.sm))(5))
+for o in [int, str, list, dict, len, print, getattr, object,
+          ValueError, slice, property, open]:
+    print(o.__name__, pickle.loads(pickle.dumps(o)) is o,
+          pickle.dumps(o, 4))
+import math
+print(pickle.loads(pickle.dumps(math.sqrt))(16),
+      pickle.dumps(math.sqrt, 4))
+class Outer:
+    class Inner:
+        def __init__(self): self.v = 9
+print(pickle.loads(pickle.dumps(Outer.Inner))().v,
+      pickle.dumps(Outer.Inner, 4))
+""",
+    """
+import pickle
+x = []
+x.append(x)
+x.append(1)
+for p in range(6):
+    y = pickle.loads(pickle.dumps(x, p))
+    print(p, y[0] is y, y[1], pickle.dumps(x, p))
+d = {}
+d['self'] = d
+print(pickle.loads(pickle.dumps(d))['self'] is
+      pickle.loads(pickle.dumps(d)))
+shared = [1, 2]
+y = pickle.loads(pickle.dumps([shared, shared]))
+print(y[0] is y[1])
+s = 'hello world hello'
+y = pickle.loads(pickle.dumps([s, s]))
+print(y[0] is y[1], pickle.dumps([s, s], 4))
+class Node:
+    def __init__(self): self.child = None
+a = Node(); b = Node(); a.child = b; b.child = a
+print(pickle.loads(pickle.dumps(a)).child.child is
+      pickle.loads(pickle.dumps(a)).child.child)
+r = pickle.loads(pickle.dumps(a))
+print(r.child.child is r)
+""",
+    """
+import pickle
+class C:
+    def __init__(self): self.x = 1
+    def __getstate__(self): return {'x': self.x * 10}
+    def __setstate__(self, state): self.x = state['x'] + 1
+print(pickle.loads(pickle.dumps(C())).x, pickle.dumps(C(), 4))
+class R:
+    def __reduce__(self): return (len, ([1, 2, 3],))
+print(pickle.loads(pickle.dumps(R())), pickle.dumps(R(), 4))
+class R2:
+    def __reduce_ex__(self, proto): return (str, (proto,))
+print([pickle.loads(pickle.dumps(R2(), p)) for p in range(6)])
+class Bad:
+    def __reduce__(self): return 42
+try:
+    pickle.dumps(Bad())
+except Exception as e:
+    print(type(e).__name__, e)
+class Bad2:
+    def __reduce__(self): return (len,)
+try:
+    pickle.dumps(Bad2())
+except Exception as e:
+    print(type(e).__name__, e)
+class G:
+    def __getnewargs__(self): return (7,)
+    def __new__(cls, x):
+        o = super().__new__(cls); o.x = x; return o
+for p in range(6):
+    b = pickle.dumps(G(7), p)
+    print(p, b, pickle.loads(b).x)
+class H:
+    def __getnewargs_ex__(self): return (1,), {'y': 2}
+    def __new__(cls, x, y=0):
+        o = super().__new__(cls); o.x = x; o.y = y; return o
+for p in (4, 5):
+    b = pickle.dumps(H(1, y=2), p)
+    r = pickle.loads(b)
+    print(p, b, r.x, r.y)
+""",
+    """
+import pickle, io
+buf = io.BytesIO()
+pickle.dump([1, 2], buf)
+pickle.dump({'a': 3}, buf, protocol=0)
+buf.seek(0)
+print(pickle.load(buf), pickle.load(buf))
+buf = io.BytesIO()
+p = pickle.Pickler(buf, protocol=2)
+p.dump('x'); p.dump('x')
+print(buf.getvalue(), p.bin, p.fast)
+buf.seek(0)
+u = pickle.Unpickler(buf)
+print(u.load(), u.load())
+print(issubclass(pickle.PicklingError, pickle.PickleError),
+      issubclass(pickle.UnpicklingError, pickle.PickleError))
+class P(pickle.Pickler):
+    def persistent_id(self, obj):
+        return ('id', 1) if obj == 42 else None
+class U(pickle.Unpickler):
+    def persistent_load(self, pid):
+        print('pid', pid)
+        return 99
+buf = io.BytesIO()
+P(buf).dump([42, 43])
+print(buf.getvalue(), U(io.BytesIO(buf.getvalue())).load())
+try:
+    pickle.loads(buf.getvalue())
+except Exception as e:
+    print(type(e).__name__, e)
+class Blocker(pickle.Unpickler):
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError('blocked ' + module)
+try:
+    Blocker(io.BytesIO(pickle.dumps(len))).load()
+except Exception as e:
+    print(type(e).__name__, e)
+""",
+    """
+import pickle
+for bad in [pickle]:
+    try:
+        pickle.dumps(bad)
+    except Exception as e:
+        print(type(e).__name__, e)
+def make():
+    class C: pass
+    return C
+for o in [make(), make()()]:
+    try:
+        pickle.dumps(o)
+    except Exception as e:
+        print(type(e).__name__, e)
+for data in [b'', b'x', b'\\x80\\x63N.']:
+    try:
+        pickle.loads(data)
+    except Exception as e:
+        print(type(e).__name__, e)
+try:
+    pickle.loads('hi')
+except Exception as e:
+    print(type(e).__name__, e)
+try:
+    pickle.dumps(1, 99)
+except Exception as e:
+    print(type(e).__name__, e)
+print(pickle.loads(b'I42\\n.'))
+print(pickle.loads(b'(lp0\\nI1\\naI2\\na.'))
+print(pickle.loads(
+    b'c__builtin__\\nset\\np0\\n((lp1\\nI1\\naI2\\natp2\\nRp3\\n.'))
+print(pickle.loads(b"S'hi'\\n."), pickle.loads(b"S'hi'\\n.",
+      encoding='bytes'))
+try:
+    pickle.loads(b'c__builtin__\\nset\\np0\\n((lp1\\nI1\\natp2\\nRp3\\n.',
+                 fix_imports=False)
+except Exception as e:
+    print(type(e).__name__, e)
+""",
+    """
+import pickle, dataclasses, enum
+@dataclasses.dataclass
+class P:
+    x: int
+    y: int = 2
+for p in range(6):
+    b = pickle.dumps(P(1), p)
+    print(p, b, pickle.loads(b))
+@dataclasses.dataclass(frozen=True, slots=True)
+class Q:
+    x: int
+print(pickle.loads(pickle.dumps(Q(3))), pickle.dumps(Q(3), 4))
+class Color(enum.Enum):
+    RED = 1
+    BLUE = 2
+for p in (0, 4):
+    b = pickle.dumps(Color.RED, p)
+    print(p, b, pickle.loads(b), pickle.loads(b) is Color.RED)
+class E(Exception): pass
+for o in [ValueError('bad'), E('oops', 2), KeyError('k')]:
+    for p in (0, 4):
+        b = pickle.dumps(o, p)
+        r = pickle.loads(b)
+        print(p, b, type(r).__name__, r.args)
+""",
+    """
+import pickle, json, copy
+print(pickle.loads(pickle.dumps(json.dumps))({'a': 1}))
+print(pickle.loads(pickle.dumps(copy.deepcopy))([1, [2]]))
+print(pickle.dumps(pickle.dumps, 4))
+print(pickle.loads(pickle.dumps(pickle.dumps))([3]))
+print(pickle.loads(pickle.dumps(json.JSONEncoder))()
+      .encode({'a': 1}))
+print(pickle.loads(pickle.dumps(json.JSONEncoder().encode))
+      ({'b': 2}))
+type Alias = int
+print(pickle.dumps(Alias, 4),
+      pickle.loads(pickle.dumps(Alias)) is Alias)
+class C[T]: pass
+print(pickle.dumps(C[int], 4), pickle.loads(pickle.dumps(C[int])))
+from typing import TypeVar
+T = TypeVar('T')
+print(pickle.dumps(T, 4), pickle.loads(pickle.dumps(T)) is T)
+pb = pickle.PickleBuffer(b'abc')
+print(bytes(pb), pickle.dumps(pb, 5),
+      pickle.loads(pickle.dumps(pb, 5)))
+bufs = []
+data = pickle.dumps(pb, 5, buffer_callback=bufs.append)
+print(data, len(bufs),
+      bytes(pickle.loads(data, buffers=bufs).raw()))
+try:
+    pickle.loads(data)
+except Exception as e:
+    print(type(e).__name__, e)
 """,
 ]
 

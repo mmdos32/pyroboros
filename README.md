@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.30.0
+## What works in v0.31.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -300,6 +300,28 @@ python3 pyroboros.py examples/demo.py
   dataclass gets the generated `__getstate__`/`__setstate__` pair
   CPython gives it, so it deep-copies, and a `set` subclass reprs
   with its name (`MySet({1})`)
+- `pickle`, implemented in Pyroboros itself (the host module
+  cannot see interpreted objects, so `dumps` died on the instance
+  bookkeeping): protocols 0-5 with CPython's opcodes, framing and
+  memoization, so the bytes match for ordinary values.
+  Interpreted classes and functions pickle by module + qualname
+  (looked up in the interpreted modules, `__main__` included;
+  local objects are rejected like CPython), instances through
+  the reduce protocol (`__reduce__`/`__reduce_ex__`,
+  `__getstate__`/`__setstate__`, `__slots__` -- unpicklable
+  before protocol 2 without `__getstate__`, as in CPython --
+  host-type payloads, exceptions, dataclasses, enum members),
+  bound methods through `getattr`, and host values through
+  their own `__reduce_ex__`, whose arguments and state may hold
+  interpreted objects. `Pickler`/`Unpickler` are subclassable
+  (`persistent_id`/`persistent_load`, `reducer_override`,
+  `find_class`, `dispatch_table`, `fast`, `clear_memo`),
+  `copyreg.pickle` registrations are honoured, out-of-band
+  buffers (`PickleBuffer`, `buffer_callback`, `buffers`) work,
+  and loading resolves globals in the interpreted modules
+  first -- `loads(dumps(int)) is int` -- then host modules,
+  with `fix_imports` mapping protocol 0/1 names
+  (`__builtin__`, `copy_reg`, ...) like CPython
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -435,7 +457,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-312 differential tests: every snippet must print exactly what CPython
+322 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
