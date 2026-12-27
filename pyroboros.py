@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.35.0"
+VERSION = "0.36.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -34,6 +34,7 @@ VERSION = "0.35.0"
 # group classes below).
 _HOST_EXCEPTION_GROUP = _host_builtins.ExceptionGroup
 _HOST_BASE_EXCEPTION_GROUP = _host_builtins.BaseExceptionGroup
+_HOST_THREADING_EXCEPTHOOK = threading.excepthook
 
 
 class PyroborosError(Exception):
@@ -3422,13 +3423,13 @@ class _BytecodeCompiler:
         for decorator in node.decorators:
             self.expr(decorator)
             slot = self.alloc_slot(".decorator")
-            self.emit(_OP_STORE_FAST, slot, line)
-            decorator_slots.append(slot)
+            self.emit(_OP_STORE_FAST, slot, decorator.line)
+            decorator_slots.append((slot, decorator.line))
         self.make_function_code(node)
-        for slot in reversed(decorator_slots):
-            self.emit(_OP_LOAD_FAST, slot, line)
-            self.emit(_OP_ROT_TWO, None, line)
-            self.emit(_OP_CALL, (1, ()), line)
+        for slot, deco_line in reversed(decorator_slots):
+            self.emit(_OP_LOAD_FAST, slot, deco_line)
+            self.emit(_OP_ROT_TWO, None, deco_line)
+            self.emit(_OP_CALL, (1, ()), deco_line)
         self.store_name(getattr(node, "bind_name",
                                 node.name), line)
 
@@ -3447,8 +3448,8 @@ class _BytecodeCompiler:
         for decorator in node.decorators:
             self.expr(decorator)
             slot = self.alloc_slot(".decorator")
-            self.emit(_OP_STORE_FAST, slot, line)
-            decorator_slots.append(slot)
+            self.emit(_OP_STORE_FAST, slot, decorator.line)
+            decorator_slots.append((slot, decorator.line))
         for base in node.bases:
             self.expr(base)
         keyword_names = list(getattr(node, "keywords", {}))
@@ -3456,10 +3457,10 @@ class _BytecodeCompiler:
             self.expr(node.keywords[keyword])
         self.emit(_OP_MAKE_CLASS,
                   (node, len(node.bases), tuple(keyword_names)), line)
-        for slot in reversed(decorator_slots):
-            self.emit(_OP_LOAD_FAST, slot, line)
-            self.emit(_OP_ROT_TWO, None, line)
-            self.emit(_OP_CALL, (1, ()), line)
+        for slot, deco_line in reversed(decorator_slots):
+            self.emit(_OP_LOAD_FAST, slot, deco_line)
+            self.emit(_OP_ROT_TWO, None, deco_line)
+            self.emit(_OP_CALL, (1, ()), deco_line)
         self.store_name(getattr(node, "bind_name",
                                 node.name), line)
 
@@ -4646,14 +4647,60 @@ def _is_traceback(value):
 
 
 def _traceback_entries(value):
-    """The frame snapshot an exception carries, or None."""
+    """The traceback entries an exception carries, or None.
+
+    _pyro_frames is the full frame snapshot taken where the
+    exception was raised; _pyro_tb_start is where its
+    traceback begins within that snapshot.  CPython builds a
+    traceback as the exception propagates -- a frame joins it
+    only once the exception reaches that frame's handler,
+    finally or with block (or leaves the frame) -- so the
+    ancestors above the catching frame are not in it, while
+    a stored exception re-raised later keeps its old entries
+    with the new propagation frames in front.  The start
+    index (and, on re-raise, a merged entry list) is updated
+    by Interpreter._tb_arrive at those points; see there."""
     entries = getattr(value, "_pyro_frames", None)
     if entries:
+        start = getattr(value, "_pyro_tb_start", None)
+        if start:
+            return entries[start:]
         return entries
     entries = getattr(value, "pyro_frames", None)
     if entries:
         return entries
     return None
+
+
+def _tb_record_index(entries, record):
+    if record is None:
+        return None
+    for index, entry in enumerate(entries):
+        if len(entry) > 3 and entry[3] is record:
+            return index
+    return None
+
+
+def _set_tb_entries(value, entries, start):
+    try:
+        value._pyro_frames = entries
+        value._pyro_tb_start = start
+    except Exception:
+        pass
+
+
+def _mark_tb_caught(value):
+    """The exception was caught (a handler matched, a with
+    block suppressed it): its traceback is final until it is
+    raised again, when the new propagation frames merge in
+    front of these entries instead of replacing them."""
+    if not _is_exception_value(value):
+        return
+    try:
+        value._pyro_tb_caught = True
+        value._pyro_tb_old = None
+    except Exception:
+        pass
 
 
 def _get_traceback(value):
@@ -4669,14 +4716,23 @@ def _get_traceback(value):
             return parked
     entries = _traceback_entries(value)
     if entries:
+        # The cache key is the full snapshot plus the start
+        # index: the sliced entry list is a fresh list on
+        # every call, but __traceback__ must be the same
+        # object until the traceback itself grows.
+        full = getattr(value, "_pyro_frames", None) or entries
+        start = getattr(value, "_pyro_tb_start", None) or 0
         tb = getattr(value, "_pyro_tb_cache", None)
         if tb is None or \
                 getattr(value, "_pyro_tb_cache_entries", None) \
-                is not entries:
+                is not full or \
+                getattr(value, "_pyro_tb_cache_start", None) \
+                != start:
             tb = traceback(entries)
             try:
                 value._pyro_tb_cache = tb
-                value._pyro_tb_cache_entries = entries
+                value._pyro_tb_cache_entries = full
+                value._pyro_tb_cache_start = start
             except Exception:
                 pass
         return tb
@@ -4882,6 +4938,18 @@ class _ThreadGenerator:
                 caller = self.interp._snapshot_frames()
                 if caller and payload.pyro_frames[:len(caller)] != caller:
                     payload.pyro_frames = caller + payload.pyro_frames
+            if self.interp is not None and \
+                    self._kind == "generator":
+                # The resumer's frame joins the traceback,
+                # like CPython, even if no handler there
+                # catches it.  A coroutine/async-generator
+                # body (kind None) is driven by the event
+                # loop or an awaiter: the awaiter's frame
+                # joins when the exception is thrown into it,
+                # and the loop's caller frame never does.
+                self.interp._tb_arrive(
+                    payload.value, payload.pyro_frames,
+                    bare=payload.bare)
             raise payload
         raise _Raise(payload)
 
@@ -9218,6 +9286,7 @@ class Interpreter:
         # sys._current_frames().
         self._thread_frames = {}
         self.builtins = make_builtins(self)
+        _install_threading_hook(self)
 
     @property
     def exception_stack(self):
@@ -9257,10 +9326,11 @@ class Interpreter:
         if getattr(value, "_pyro_frames", None) is None:
             frames = self._frames()
             if frames:
-                try:
-                    value._pyro_frames = self._snapshot_frames()
-                except Exception:
-                    pass
+                # The traceback starts at the innermost frame
+                # and grows outward as the exception
+                # propagates (see _tb_arrive).
+                _set_tb_entries(value, self._snapshot_frames(),
+                                len(frames) - 1)
         if _context_noted(value):
             return
         if handled is _UNBOUND:
@@ -9287,6 +9357,115 @@ class Interpreter:
         value = exc.value if isinstance(exc, (_Raise, _PyroRaised)) \
             else exc
         self._note_context(value, handled, force)
+
+    def _tb_arrive(self, value, wrapper_frames=None, bare=False,
+                   top=False):
+        """The exception has reached this frame's try/finally/
+        with block (or, with top=True, the top level): grow
+        its traceback to include this frame, like CPython,
+        where a frame joins the traceback only once the
+        exception propagates into or through it.  Ancestors
+        above the catching frame never join.
+
+        wrapper_frames is the travelling wrapper's snapshot
+        of the whole stack where the exception was raised.
+        A previously caught exception being raised again
+        keeps its old entries, with the new propagation
+        frames merged in front; a bare re-raise does not add
+        a second entry for the frame it re-raises from,
+        while an explicit raise of the handled instance
+        does, both like CPython."""
+        if not _is_exception_value(value):
+            return
+        if top:
+            record = wrapper_frames[0][3] \
+                if wrapper_frames and len(wrapper_frames[0]) > 3 \
+                else None
+        else:
+            record = self._current_record()
+        entries = getattr(value, "_pyro_frames", None)
+        start = getattr(value, "_pyro_tb_start", None)
+        old = getattr(value, "_pyro_tb_old", None)
+        if old is None and entries and \
+                getattr(value, "_pyro_tb_caught", False):
+            # First arrival of a re-raised stored exception:
+            # remember its finished traceback; every arrival
+            # on this propagation re-merges the (growing)
+            # new segment in front of it.
+            old = list(entries[start or 0:])
+            try:
+                value._pyro_tb_old = old
+                value._pyro_tb_caught = False
+                value._pyro_tb_bare = bare
+            except Exception:
+                pass
+        if old is not None:
+            bare = getattr(value, "_pyro_tb_bare", bare)
+            segment = self._tb_segment(wrapper_frames, record,
+                                       top)
+            if bare and segment and old and \
+                    len(segment[-1]) > 3 and len(old[0]) > 3 \
+                    and segment[-1][3] is old[0][3]:
+                segment = segment[:-1]
+            if segment or top:
+                _set_tb_entries(value, segment + old, 0)
+            return
+        if entries:
+            if wrapper_frames and \
+                    len(wrapper_frames) > len(entries) and \
+                    all(len(entry) > 3 and
+                        len(wrapper_frames[i]) > 3 and
+                        entry[3] is wrapper_frames[i][3]
+                        for i, entry in enumerate(entries)):
+                # The snapshot was taken at a boundary after
+                # the innermost frames had unwound; the
+                # wrapper still carries them.
+                entries = list(wrapper_frames)
+                _set_tb_entries(value, entries, start)
+            index = _tb_record_index(entries, record)
+            if index is not None:
+                if start is None or index < start:
+                    _set_tb_entries(value, entries, index)
+                return
+            # The catching frame is not in the snapshot: the
+            # exception crossed from another stack (a
+            # generator or coroutine body, a host callback).
+            # Merge this stack's segment in front of the
+            # entries it already has.
+            segment = self._tb_segment(wrapper_frames, record,
+                                       top)
+            if segment:
+                tail = list(entries[start or 0:])
+                while segment and tail and \
+                        len(segment[-1]) > 3 and \
+                        len(tail[0]) > 3 and \
+                        segment[-1][3] is tail[0][3]:
+                    segment = segment[:-1]
+                _set_tb_entries(value, segment + tail, 0)
+            elif start is None:
+                _set_tb_entries(value, entries, len(entries) - 1)
+            return
+        if wrapper_frames:
+            index = _tb_record_index(wrapper_frames, record)
+            _set_tb_entries(
+                value, list(wrapper_frames),
+                index if index is not None
+                else 0 if top else len(wrapper_frames) - 1)
+
+    def _tb_segment(self, wrapper_frames, record, top):
+        """The new propagation frames from the catching frame
+        down to where the exception was (re-)raised."""
+        if wrapper_frames:
+            index = _tb_record_index(wrapper_frames, record)
+            if index is not None:
+                return list(wrapper_frames[index:])
+            if top:
+                return list(wrapper_frames)
+            return []
+        if record is not None:
+            return [(record.filename, record.line, record.name,
+                     record)]
+        return []
 
     def _instantiate_exception(self, value, node):
         """The instance a raise operand means: classes are
@@ -9549,6 +9728,25 @@ class Interpreter:
             if isinstance(exc_type, type) and \
                     issubclass(exc_type, BaseException):
                 error = exc_type(rest)
+                # CPython records the offending name on
+                # NameError/AttributeError (the traceback
+                # module's "Did you mean" suggestion reads
+                # it); recover it from the message.
+                if name in ("NameError", "UnboundLocalError",
+                            "AttributeError"):
+                    for marker in ("name '", "variable '",
+                                   "attribute '"):
+                        at = rest.find(marker)
+                        if at >= 0:
+                            end = rest.find(
+                                "'", at + len(marker))
+                            if end > at:
+                                try:
+                                    error.name = rest[
+                                        at + len(marker):end]
+                                except Exception:
+                                    pass
+                            break
                 self._note_context(error)
                 raise _Raise(error)
         line = node.line if node is not None else None
@@ -10003,18 +10201,25 @@ class Interpreter:
             # CPython evaluates decorator expressions top to
             # bottom, then the defaults, then applies the
             # decorators bottom to top.
-            decorators = [self.evaluate(decorator, env)
-                          for decorator in node.decorators]
+            decorators = []
+            for decorator in node.decorators:
+                self._set_line(decorator)
+                decorators.append(self.evaluate(decorator, env))
             func = self.make_function(node, env, node.name)
-            for decorator in reversed(decorators):
-                func = self.call_value(decorator, [func], {}, node)
+            for decorator, deco_node in zip(
+                    reversed(decorators),
+                    reversed(node.decorators)):
+                func = self.call_value(decorator, [func], {},
+                                       deco_node)
             self.assign(Node("name", node.line,
                              id=getattr(node, "bind_name",
                                         node.name)), func, env)
             return None
         if kind == "class":
-            decorators = [self.evaluate(decorator, env)
-                          for decorator in node.decorators]
+            decorators = []
+            for decorator in node.decorators:
+                self._set_line(decorator)
+                decorators.append(self.evaluate(decorator, env))
             # Bases and keyword values run in the type-parameter
             # scope for a generic class; decorators do not.
             type_params, type_env = self._make_type_params(node, env)
@@ -10028,8 +10233,11 @@ class Interpreter:
                 keywords[keyword] = self.evaluate(value_node, type_env)
             cls = self.build_class(node, bases, keywords, env,
                                    type_params, type_env)
-            for decorator in reversed(decorators):
-                cls = self.call_value(decorator, [cls], {}, node)
+            for decorator, deco_node in zip(
+                    reversed(decorators),
+                    reversed(node.decorators)):
+                cls = self.call_value(decorator, [cls], {},
+                                      deco_node)
             self.assign(Node("name", node.line,
                              id=getattr(node, "bind_name",
                                         node.name)), cls, env)
@@ -10364,11 +10572,8 @@ class Interpreter:
                 raise
             except _Raise as exc:
                 self._note_raised(exc)
-                if exc.pyro_frames:
-                    try:
-                        exc.value._pyro_frames = exc.pyro_frames
-                    except Exception:
-                        pass
+                self._tb_arrive(exc.value, exc.pyro_frames,
+                                bare=exc.bare)
                 try:
                     self._handle_exception(node, env, exc.value)
                 except _Raise as reraised:
@@ -10391,6 +10596,8 @@ class Interpreter:
                 raise
             except Exception as exc:  # host exception from primitives
                 self._note_raised(exc)
+                self._tb_arrive(
+                    exc, getattr(exc, "pyro_frames", None))
                 try:
                     self._handle_exception(node, env, exc)
                 except _Raise as reraised:
@@ -10408,12 +10615,16 @@ class Interpreter:
                     self.exec_body(node.orelse, env)
                 except _Raise as exc:
                     self._note_raised(exc)
+                    self._tb_arrive(exc.value, exc.pyro_frames,
+                                    bare=exc.bare)
                     propagating = exc.value
                     raise
                 except Exception as exc:
                     if not isinstance(exc, (PyroborosError, _Return,
                                             _Break, _Continue)):
                         self._note_raised(exc)
+                        self._tb_arrive(
+                            exc, getattr(exc, "pyro_frames", None))
                         propagating = exc
                     raise
         finally:
@@ -10462,6 +10673,7 @@ class Interpreter:
                 matched = self.exception_matches(value, exc_type)
             if matched:
                 _mark_context_noted(value, False)
+                _mark_tb_caught(value)
                 if handler.name:
                     # Bind (and later delete) in the declared
                     # namespace: a global/nonlocal handler name
@@ -10629,6 +10841,16 @@ class Interpreter:
         _set_suppress_context(
             target, _get_suppress_context(source))
         _mark_context_noted(target)
+        # A split-off part carries the original's traceback,
+        # like CPython (derive() builds a fresh group with
+        # none, through _make_group directly).
+        entries = getattr(source, "_pyro_frames", None)
+        if entries:
+            _set_tb_entries(
+                target, entries,
+                getattr(source, "_pyro_tb_start", None) or 0)
+            if getattr(source, "_pyro_tb_caught", False):
+                _mark_tb_caught(target)
 
     def _derive_group(self, original, exceptions):
         derived = self._make_group(_group_message(original),
@@ -10834,6 +11056,7 @@ class Interpreter:
                 continue
             last_matched = matched
             _mark_context_noted(matched, False)
+            _mark_tb_caught(matched)
             if handler.name:
                 self.assign(Node("name", handler.line,
                                  id=handler.name), matched, env)
@@ -10846,6 +11069,8 @@ class Interpreter:
                     bare_reraise = True
                 else:
                     self._note_raised(exc)
+                    self._tb_arrive(exc.value, exc.pyro_frames,
+                                    bare=exc.bare)
                     new_exceptions.append(exc.value)
             except (_Return, _Break, _Continue, PyroborosError):
                 raise
@@ -10855,6 +11080,8 @@ class Interpreter:
                 # collected like any other; the remaining
                 # handlers still run, like CPython.
                 self._note_raised(new_exc)
+                self._tb_arrive(
+                    new_exc, getattr(new_exc, "pyro_frames", None))
                 new_exceptions.append(new_exc)
             finally:
                 self.exception_stack.pop()
@@ -10942,7 +11169,10 @@ class Interpreter:
                 self.exception_stack.append(exc_value)
             try:
                 suppressed = self.call_value(
-                    exit_method, [exc_type, exc_value, None], {},
+                    exit_method,
+                    [exc_type, exc_value,
+                     _get_traceback(exc_value)
+                     if exc_value is not None else None], {},
                     node)
                 if is_async:
                     suppressed = self.await_value(suppressed, node)
@@ -10961,18 +11191,23 @@ class Interpreter:
             raise
         except _Raise as exc:
             self._note_raised(exc)
+            self._tb_arrive(exc.value, exc.pyro_frames,
+                            bare=exc.bare)
             exc_type = exc.value.cls \
                 if isinstance(exc.value, PyInstance) \
                 else type(exc.value)
             if not self.truthy(run_exit(exc_type, exc.value)):
                 raise
             _mark_context_noted(exc.value, False)
+            _mark_tb_caught(exc.value)
             return None
         except Exception as exc:
             self._note_raised(exc)
+            self._tb_arrive(exc, getattr(exc, "pyro_frames", None))
             if not self.truthy(run_exit(type(exc), exc)):
                 raise
             _mark_context_noted(exc, False)
+            _mark_tb_caught(exc)
             return None
         run_exit(None, None)
         return result
@@ -11436,9 +11671,12 @@ class Interpreter:
                 state = slots[state_slot]
                 if not bare:
                     self._record_star_handled(state, handled)
-                    state["new"].append(
-                        exc.value if isinstance(exc, _Raise)
-                        else exc)
+                    collected = exc.value \
+                        if isinstance(exc, _Raise) else exc
+                    self._tb_arrive(
+                        collected,
+                        getattr(exc, "pyro_frames", None))
+                    state["new"].append(collected)
                 state["matched"] = None
                 del stack[depth:]
                 return resume
@@ -11474,17 +11712,18 @@ class Interpreter:
                 # Arriving at a try: chain from the enclosing
                 # handled exception if nothing inside did.
                 self._note_raised(exc)
-                if getattr(exc, "pyro_frames", None):
-                    try:
-                        value._pyro_frames = exc.pyro_frames
-                    except Exception:
-                        pass
+                self._tb_arrive(
+                    value, getattr(exc, "pyro_frames", None),
+                    bare=isinstance(exc, _Raise) and exc.bare)
                 del stack[entry[2]:]
                 stack.append(exc)
                 stack.append(value)
                 return entry[1]
             if kind == "finally":
                 self._note_raised(exc)
+                self._tb_arrive(
+                    value, getattr(exc, "pyro_frames", None),
+                    bare=isinstance(exc, _Raise) and exc.bare)
                 del stack[entry[2]:]
                 slots[entry[3]] = exc
                 # A bare raise in the finally body re-raises the
@@ -11500,6 +11739,9 @@ class Interpreter:
                 del stack[entry[3]:]
                 frame.line = entry[4]
                 self._note_raised(exc)
+                self._tb_arrive(
+                    value, getattr(exc, "pyro_frames", None),
+                    bare=isinstance(exc, _Raise) and exc.bare)
                 pushed = not isinstance(
                     exc, (_Return, _Break, _Continue))
                 if pushed:
@@ -11517,12 +11759,14 @@ class Interpreter:
                             else type(value)
                         result = self.call_value(
                             slots[entry[1]],
-                            [exc_type, value, None], {}, None)
+                            [exc_type, value,
+                             _get_traceback(value)], {}, None)
                         if entry[5]:
                             result = yield_fn(
                                 _AwaitRequest(result))
                         if self.truthy(result):
                             _mark_context_noted(value, False)
+                            _mark_tb_caught(value)
                             return entry[2]
                 except BaseException as new_exc:
                     self._note_raised(new_exc)
@@ -11756,9 +12000,12 @@ class Interpreter:
                             _code, _slots, _env, None,
                             _record, yield_fn,
                             provider=_provider)
-                    except (_Raise, PyroborosError) as exc:
-                        if getattr(exc, "pyro_frames",
-                                   None) is None:
+                    except BaseException as exc:
+                        self._note_raised(exc)
+                        if isinstance(exc, (_Raise,
+                                            PyroborosError)) and \
+                                getattr(exc, "pyro_frames",
+                                        None) is None:
                             exc.pyro_frames = \
                                 self._snapshot_frames()
                         raise
@@ -12112,6 +12359,7 @@ class Interpreter:
                 entry = handlers[-1]
                 handlers[-1] = (entry[0], arg, entry[2]) + entry[3:]
                 _mark_context_noted(entry[2], False)
+                _mark_tb_caught(entry[2])
             elif op == _OP_EXC_STAR_BEGIN:
                 # Unwind pushed the original wrapper, then its
                 # value.  A non-group exception is wrapped in a
@@ -13375,8 +13623,12 @@ class Interpreter:
                 self._push_scope(parent_scope[0], genexp_locals)
                 try:
                     walk(0, yield_fn, _first)
-                except (_Raise, PyroborosError) as exc:
-                    if getattr(exc, "pyro_frames", None) is None:
+                except BaseException as exc:
+                    self._note_raised(exc)
+                    if isinstance(exc, (_Raise,
+                                        PyroborosError)) and \
+                            getattr(exc, "pyro_frames",
+                                    None) is None:
                         exc.pyro_frames = self._snapshot_frames()
                     raise
                 finally:
@@ -14378,8 +14630,27 @@ class Interpreter:
             return result
         return _MISSING
 
+    def _tag_attr_error(self, exc, obj, name):
+        # CPython records name/obj on AttributeError; the
+        # traceback module's suggestion reads them.
+        if isinstance(exc.value, AttributeError):
+            if getattr(exc.value, "name", None) is None:
+                try:
+                    exc.value.name = name
+                except Exception:
+                    pass
+            if getattr(exc.value, "obj", None) is None:
+                try:
+                    exc.value.obj = obj
+                except Exception:
+                    pass
+
     def get_attr(self, obj, name, node):
-        return self._get_attr(obj, name, node, use_hook=True)
+        try:
+            return self._get_attr(obj, name, node, use_hook=True)
+        except _Raise as exc:
+            self._tag_attr_error(exc, obj, name)
+            raise
 
     def _get_attr(self, obj, name, node, use_hook=True):
         if isinstance(obj, PyInstance):
@@ -14905,6 +15176,20 @@ class Interpreter:
                 except TypeError as exc:
                     raise _Raise(exc)
             return with_traceback
+        if name == "add_note" and _is_exception_value(obj) \
+                and class_value is _MISSING:
+            def add_note(note, _obj=obj):
+                if not isinstance(note, str):
+                    raise _Raise(TypeError(
+                        "note must be a str, not %r"
+                        % self._type_name(note)))
+                notes = _obj.dict.get("__notes__")
+                if notes is None:
+                    _obj.dict["__notes__"] = [note]
+                else:
+                    notes.append(note)
+                return None
+            return add_note
         if class_value is not _MISSING:
             get = self._descriptor_method(class_value, "__get__")
             if get is not None:
@@ -15301,6 +15586,13 @@ class Interpreter:
                    % name, node)
 
     def set_attr(self, obj, name, value, node):
+        try:
+            return self._set_attr(obj, name, value, node)
+        except _Raise as exc:
+            self._tag_attr_error(exc, obj, name)
+            raise
+
+    def _set_attr(self, obj, name, value, node):
         if (isinstance(obj, _FunctionCode) or (
                 isinstance(obj, PyInstance)
                 and obj.cls.lookup("_pyroboros_code") is True)) \
@@ -15489,6 +15781,13 @@ class Interpreter:
         obj.dict[name] = value
 
     def del_attr(self, obj, name, node, use_hook=True):
+        try:
+            return self._del_attr(obj, name, node, use_hook)
+        except _Raise as exc:
+            self._tag_attr_error(exc, obj, name)
+            raise
+
+    def _del_attr(self, obj, name, node, use_hook=True):
         if (isinstance(obj, _FunctionCode) or (
                 isinstance(obj, PyInstance)
                 and obj.cls.lookup("_pyroboros_code") is True)) \
@@ -18005,7 +18304,7 @@ class Interpreter:
             shims = ("dataclasses", "inspect", "json",
                      "json.encoder",
                      "json.decoder", "json.scanner", "copy",
-                     "pickle")
+                     "pickle", "traceback")
             for module_name, module in list(
                     interp.modules.items()):
                 if only_shims and module_name not in shims:
@@ -20811,6 +21110,1012 @@ class Interpreter:
         return PyModule("inspect", env)
 
 
+    def _traceback_module(self):
+        # The host traceback module cannot see interpreted
+        # exceptions or frames: format_exc() answered
+        # "NoneType: None" inside an except block (the host
+        # exception state is empty), extract_stack() leaked
+        # the interpreter's own host frames, and a chained
+        # exception printed Pyroboros internals.  `import
+        # traceback` therefore returns a module implemented
+        # here, in Pyroboros itself, over the interpreted
+        # frame/traceback objects: only interpreted frames
+        # ever appear, chaining and exception groups format
+        # like CPython, and source lines come from linecache
+        # (shared with the interpreted program, so a program
+        # that registers lines there is honoured).
+        interp = self
+        host = importlib.import_module("traceback")
+        host_linecache = importlib.import_module("linecache")
+
+        class _Sentinel:
+            def __repr__(self):
+                return "<implicit>"
+
+        sentinel = _Sentinel()
+        cause_message = (
+            "\nThe above exception was the direct cause "
+            "of the following exception:\n\n")
+        context_message = (
+            "\nDuring handling of the above exception, "
+            "another exception occurred:\n\n")
+
+        def get(obj, name, default=None):
+            if isinstance(obj, (PyInstance, PyClass, PyModule,
+                                PyFunction)):
+                try:
+                    return interp.get_attr(obj, name, None)
+                except _Raise:
+                    return default
+            return getattr(obj, name, default)
+
+        def type_of(value):
+            if isinstance(value, PyInstance):
+                return value.cls
+            if isinstance(value, PyClass):
+                return type
+            return type(value)
+
+        def type_name_of(value):
+            if isinstance(value, PyInstance):
+                return value.cls.name
+            return type(value).__name__
+
+        def exc_is(value, host_cls):
+            if isinstance(value, PyInstance):
+                return any(isinstance(klass, type) and
+                           issubclass(klass, host_cls)
+                           for klass in value.cls._full_mro)
+            return isinstance(value, host_cls)
+
+        def type_is(exc_type, host_cls):
+            if isinstance(exc_type, PyClass):
+                return any(isinstance(klass, type) and
+                           issubclass(klass, host_cls)
+                           for klass in exc_type._full_mro)
+            return isinstance(exc_type, type) and \
+                issubclass(exc_type, host_cls)
+
+        def safe_string(value, what, use_repr=False):
+            try:
+                if use_repr:
+                    return interp.to_repr(value)
+                return interp.to_str(value)
+            except (_Raise, Exception):
+                return "<%s %s() failed>" % (
+                    what, "repr" if use_repr else "str")
+
+        def write_to(file, text):
+            # CPython's print functions write each chunk with
+            # print(chunk, file=file, end=""), which is a
+            # write of the chunk and a write of the empty end.
+            if file is None:
+                file = sys.stderr
+            if isinstance(file, PyInstance):
+                write = interp.get_attr(file, "write", None)
+                interp.call_value(write, [text], {}, None)
+                interp.call_value(write, [""], {}, None)
+            else:
+                file.write(text)
+                file.write("")
+
+        # -- FrameSummary / StackSummary ------------------------
+
+        class FrameSummary:
+            __slots__ = ("filename", "lineno", "end_lineno",
+                         "colno", "end_colno", "name", "_line",
+                         "locals")
+            __module__ = "traceback"
+
+            def __init__(self, filename, lineno, name, *,
+                         lookup_line=True, locals=None, line=None,
+                         end_lineno=None, colno=None,
+                         end_colno=None):
+                self.filename = filename
+                self.lineno = lineno
+                self.name = name
+                self._line = line
+                if lookup_line:
+                    self.line
+                self.locals = {
+                    key: safe_string(value, "local", True)
+                    for key, value in locals.items()} \
+                    if locals else None
+                self.end_lineno = end_lineno
+                self.colno = colno
+                self.end_colno = end_colno
+
+            def __eq__(self, other):
+                if isinstance(other, FrameSummary) or \
+                        isinstance(other, host.FrameSummary):
+                    return (self.filename == other.filename and
+                            self.lineno == other.lineno and
+                            self.name == other.name and
+                            self.locals == other.locals)
+                if isinstance(other, tuple):
+                    return (self.filename, self.lineno,
+                            self.name, self.line) == other
+                return NotImplemented
+
+            def __getitem__(self, pos):
+                return (self.filename, self.lineno, self.name,
+                        self.line)[pos]
+
+            def __iter__(self):
+                return iter([self.filename, self.lineno,
+                             self.name, self.line])
+
+            def __repr__(self):
+                return ("<FrameSummary file %s, line %s in %s>"
+                        % (self.filename, self.lineno, self.name))
+
+            def __len__(self):
+                return 4
+
+            @property
+            def _original_line(self):
+                self.line
+                return self._line
+
+            @property
+            def line(self):
+                if self._line is None:
+                    if self.lineno is None:
+                        return None
+                    self._line = host_linecache.getline(
+                        self.filename, self.lineno)
+                return self._line.strip()
+
+        def frame_summary_of(frm, lineno, lookup_lines,
+                             capture_locals):
+            code = get(frm, "f_code")
+            filename = get(code, "co_filename")
+            name = get(code, "co_name")
+            locals_dict = None
+            if capture_locals:
+                locals_dict = get(frm, "f_locals")
+            return FrameSummary(
+                filename, lineno, name, lookup_line=False,
+                locals=locals_dict), filename
+
+        def extract_frames(frame_gen, limit, lookup_lines,
+                           capture_locals, cls=None):
+            # Limit semantics follow CPython's extract: it
+            # applies to the generator's order (walk_tb is
+            # outermost first, walk_stack innermost first,
+            # and extract_stack reverses afterwards), so a
+            # positive limit keeps the first entries the
+            # generator yields and a negative limit the last.
+            if limit is None:
+                limit = getattr(sys, "tracebacklimit", None)
+                if limit is not None and limit < 0:
+                    limit = 0
+            if limit is not None:
+                limit = interp._index_value(limit, None)
+                if not isinstance(limit, int):
+                    # CPython's islice/deque reject these with
+                    # these messages.
+                    if limit >= 0:
+                        raise _Raise(ValueError(
+                            "Stop argument for islice() must be "
+                            "None or an integer: 0 <= x <= "
+                            "sys.maxsize."))
+                    raise _Raise(TypeError(
+                        "an integer is required"))
+                limit = int(limit)
+            pairs = []
+            if limit is not None and limit == 0:
+                return (cls or StackSummary)()
+            for frm, lineno in frame_gen:
+                pairs.append((frm, lineno))
+                if limit is not None and limit >= 0 and \
+                        len(pairs) >= limit:
+                    break
+            if limit is not None and limit < 0:
+                pairs = pairs[limit:]
+            result = (cls or StackSummary)()
+            filenames = set()
+            for frm, lineno in pairs:
+                summary, filename = frame_summary_of(
+                    frm, lineno, lookup_lines, capture_locals)
+                filenames.add(filename)
+                result.append(summary)
+            for filename in filenames:
+                try:
+                    host_linecache.checkcache(filename)
+                except Exception:
+                    pass
+            if lookup_lines:
+                for summary in result:
+                    summary.line
+            return result
+
+        class StackSummary(list):
+            __module__ = "traceback"
+
+            @classmethod
+            def extract(cls, frame_gen, *, limit=None,
+                        lookup_lines=True, capture_locals=False):
+                return extract_frames(frame_gen, limit,
+                                      lookup_lines,
+                                      capture_locals, cls)
+
+            @classmethod
+            def from_list(cls, a_list):
+                result = StackSummary()
+                for entry in interp.iterate(a_list, None):
+                    if isinstance(entry, FrameSummary):
+                        result.append(entry)
+                    elif isinstance(entry, host.FrameSummary):
+                        result.append(FrameSummary(
+                            entry.filename, entry.lineno,
+                            entry.name, lookup_line=False,
+                            line=entry._original_line,
+                            locals=None,
+                            end_lineno=entry.end_lineno,
+                            colno=entry.colno,
+                            end_colno=entry.end_colno))
+                        result[-1].locals = entry.locals
+                    else:
+                        filename, lineno, name, line = \
+                            interp.iterate(entry, None) \
+                            if isinstance(entry, PyInstance) \
+                            else entry
+                        result.append(FrameSummary(
+                            filename, lineno, name, line=line))
+                return result
+
+            def format_frame_summary(self, frame_summary):
+                row = []
+                row.append('  File "%s", line %s, in %s\n' % (
+                    frame_summary.filename,
+                    frame_summary.lineno, frame_summary.name))
+                if frame_summary.line:
+                    stripped = frame_summary.line.strip()
+                    row.append("    %s\n" % stripped)
+                    line = frame_summary._original_line
+                    if frame_summary.colno is not None and \
+                            frame_summary.end_colno is not None \
+                            and line:
+                        # Column carets for a summary that
+                        # carries positions (Pyroboros frames
+                        # have none, so this is for summaries
+                        # the program built itself).
+                        start = len(line.encode("utf-8")[
+                            :frame_summary.colno].decode(
+                                "utf-8", "replace"))
+                        end = len(line.encode("utf-8")[
+                            :frame_summary.end_colno].decode(
+                                "utf-8", "replace"))
+                        if frame_summary.lineno != \
+                                frame_summary.end_lineno:
+                            end = len(line.rstrip())
+                        if end - start < len(stripped):
+                            stripped_chars = len(line) - len(
+                                frame_summary.line.lstrip())
+                            row.append("    " + " " * (
+                                start + 1 - stripped_chars)
+                                + "^" * max(end - start, 1)
+                                + "\n")
+                if frame_summary.locals:
+                    for key in sorted(frame_summary.locals):
+                        row.append("    %s = %s\n" % (
+                            key, frame_summary.locals[key]))
+                return "".join(row)
+
+            def format(self):
+                # Long runs of the same frame (recursion)
+                # collapse after the first few, like CPython.
+                result = []
+                last_file = None
+                last_line = None
+                last_name = None
+                count = 0
+                for summary in self:
+                    formatted = self.format_frame_summary(
+                        summary)
+                    if formatted is None:
+                        continue
+                    if last_file is None or \
+                            last_file != summary.filename or \
+                            last_line is None or \
+                            last_line != summary.lineno or \
+                            last_name is None or \
+                            last_name != summary.name:
+                        if count > 3:
+                            count -= 3
+                            result.append(
+                                "  [Previous line repeated %d "
+                                "more time%s]\n" % (
+                                    count,
+                                    "s" if count > 1 else ""))
+                        last_file = summary.filename
+                        last_line = summary.lineno
+                        last_name = summary.name
+                        count = 0
+                    count += 1
+                    if count > 3:
+                        continue
+                    result.append(formatted)
+                if count > 3:
+                    count -= 3
+                    result.append(
+                        "  [Previous line repeated %d more "
+                        "time%s]\n" % (
+                            count, "s" if count > 1 else ""))
+                return result
+
+        # -- "Did you mean" suggestions -------------------------
+
+        def substitution_cost(a, b):
+            if a == b:
+                return 0
+            if a.lower() == b.lower():
+                return 1
+            return 2
+
+        def levenshtein(a, b, max_cost):
+            if a == b:
+                return 0
+            pre = 0
+            while pre < len(a) and pre < len(b) and \
+                    a[pre] == b[pre]:
+                pre += 1
+            a = a[pre:]
+            b = b[pre:]
+            post = 0
+            while post < len(a) and post < len(b) and \
+                    a[-1 - post] == b[-1 - post]:
+                post += 1
+            if post:
+                a = a[:-post]
+                b = b[:-post]
+            if not a or not b:
+                return 2 * (len(a) + len(b))
+            if len(a) > 40 or len(b) > 40:
+                return max_cost + 1
+            if len(b) < len(a):
+                a, b = b, a
+            if (len(b) - len(a)) * 2 > max_cost:
+                return max_cost + 1
+            row = [2 * i for i in range(len(a) + 1)]
+            result = 0
+            for bindex in range(len(b)):
+                bchar = b[bindex]
+                distance = result = bindex * 2
+                minimum = None
+                for index in range(len(a)):
+                    substitute = distance + substitution_cost(
+                        bchar, a[index])
+                    distance = row[index]
+                    insert_delete = min(result, distance) + 2
+                    result = min(insert_delete, substitute)
+                    row[index] = result
+                    if minimum is None or result < minimum:
+                        minimum = result
+                if minimum is not None and minimum > max_cost:
+                    return max_cost + 1
+            return result
+
+        def suggestion_for(wrong_name, candidates):
+            if not wrong_name or not isinstance(wrong_name, str):
+                return None
+            if len(candidates) > 750 or len(wrong_name) > 40:
+                return None
+            best_distance = len(wrong_name)
+            suggestion = None
+            for candidate in candidates:
+                if candidate == wrong_name or \
+                        not isinstance(candidate, str):
+                    continue
+                max_distance = (len(candidate) +
+                                len(wrong_name) + 3) * 2 // 6
+                max_distance = min(max_distance,
+                                   best_distance - 1)
+                current = levenshtein(wrong_name, candidate,
+                                      max_distance)
+                if current > max_distance:
+                    continue
+                if suggestion is None or \
+                        current < best_distance:
+                    suggestion = candidate
+                    best_distance = current
+            return suggestion
+
+        def compute_suggestion(value, tb, wrong_name):
+            if not wrong_name or not isinstance(wrong_name, str):
+                return None
+            if exc_is(value, AttributeError):
+                obj = get(value, "obj")
+                if obj is None:
+                    return None
+                try:
+                    candidates = interp.builtins["dir"](obj)
+                except (_Raise, Exception):
+                    return None
+                return suggestion_for(wrong_name, candidates)
+            if exc_is(value, ImportError):
+                module_name = get(value, "name")
+                module = interp.modules.get(module_name)
+                if module is None:
+                    try:
+                        module = importlib.import_module(
+                            module_name)
+                    except Exception:
+                        return None
+                return suggestion_for(
+                    wrong_name, interp.module_names(module))
+            # NameError: names visible in the innermost frame.
+            if tb is None:
+                return None
+            innermost = tb
+            while get(innermost, "tb_next") is not None:
+                innermost = get(innermost, "tb_next")
+            frm = get(innermost, "tb_frame")
+            if frm is None:
+                return None
+            locals_dict = get(frm, "f_locals") or {}
+            globals_dict = get(frm, "f_globals") or {}
+            builtins_dict = get(frm, "f_builtins") or {}
+            if isinstance(builtins_dict, PyModule):
+                builtins_dict = builtins_dict.env.vars
+            candidates = (list(locals_dict) + list(globals_dict)
+                          + list(builtins_dict))
+            if "self" in locals_dict:
+                try:
+                    interp.get_attr(locals_dict["self"],
+                                    wrong_name, None)
+                except (_Raise, Exception):
+                    pass
+                else:
+                    return "self." + wrong_name
+            return suggestion_for(wrong_name, candidates)
+
+        # -- TracebackException ---------------------------------
+
+        class _PrintContext:
+            def __init__(self):
+                self.exception_group_depth = 0
+                self.need_close = False
+
+            def indent(self):
+                return " " * (2 * self.exception_group_depth)
+
+            def emit(self, text, margin_char=None):
+                if margin_char is None:
+                    margin_char = "|"
+                prefix = self.indent()
+                if self.exception_group_depth:
+                    prefix += margin_char + " "
+                if isinstance(text, str):
+                    pieces = [text]
+                else:
+                    pieces = text
+                for piece in pieces:
+                    # One chunk per piece, every line indented,
+                    # like CPython's emit.
+                    yield "".join(prefix + line for line in
+                                  piece.splitlines(True))
+
+        def final_exc_line(etype, value_str):
+            if value_str is None or not value_str:
+                return "%s\n" % etype
+            return "%s: %s\n" % (etype, value_str)
+
+        class TracebackException:
+            __module__ = "traceback"
+
+            def __init__(self, exc_type, exc_value,
+                         exc_traceback, *, limit=None,
+                         lookup_lines=True, capture_locals=False,
+                         compact=False, max_group_width=15,
+                         max_group_depth=10, _seen=None):
+                is_recursive = _seen is not None
+                if _seen is None:
+                    _seen = set()
+                _seen.add(id(exc_value))
+                self.max_group_width = max_group_width
+                self.max_group_depth = max_group_depth
+                self.stack = extract_frames(
+                    walk_tb(exc_traceback), limit, lookup_lines,
+                    capture_locals)
+                self.exc_type = exc_type
+                self._str = safe_string(exc_value, "exception")
+                try:
+                    if isinstance(exc_value, PyInstance):
+                        self.__notes__ = exc_value.dict.get(
+                            "__notes__")
+                    else:
+                        self.__notes__ = getattr(
+                            exc_value, "__notes__", None)
+                except Exception as exc:
+                    self.__notes__ = [
+                        "Ignored error getting __notes__: %s"
+                        % safe_string(exc, "__notes__", True)]
+                if exc_type is not None and \
+                        type_is(exc_type, SyntaxError):
+                    self.filename = get(exc_value, "filename")
+                    lineno = get(exc_value, "lineno")
+                    self.lineno = str(lineno) \
+                        if lineno is not None else None
+                    end_lineno = get(exc_value, "end_lineno")
+                    self.end_lineno = str(end_lineno) \
+                        if end_lineno is not None else None
+                    self.text = get(exc_value, "text")
+                    self.offset = get(exc_value, "offset")
+                    self.end_offset = get(exc_value, "end_offset")
+                    msg = get(exc_value, "msg")
+                    if msg is None and isinstance(
+                            exc_value, PyInstance):
+                        args = exc_value.dict.get("args", ())
+                        msg = args[0] if args else None
+                    self.msg = msg
+                elif exc_type is not None and \
+                        type_is(exc_type, ImportError) and \
+                        get(exc_value, "name_from") is not None:
+                    suggestion = compute_suggestion(
+                        exc_value, exc_traceback,
+                        get(exc_value, "name_from"))
+                    if suggestion:
+                        self._str += ". Did you mean: '%s'?" \
+                            % suggestion
+                elif exc_type is not None and \
+                        (type_is(exc_type, NameError) or
+                         type_is(exc_type, AttributeError)) and \
+                        get(exc_value, "name") is not None:
+                    wrong_name = get(exc_value, "name")
+                    suggestion = compute_suggestion(
+                        exc_value, exc_traceback, wrong_name)
+                    if suggestion:
+                        self._str += ". Did you mean: '%s'?" \
+                            % suggestion
+                    if type_is(exc_type, NameError) and \
+                            isinstance(wrong_name, str) and \
+                            wrong_name in \
+                            sys.stdlib_module_names:
+                        if suggestion:
+                            self._str += (" Or did you forget "
+                                          "to import '%s'"
+                                          % wrong_name)
+                        else:
+                            self._str += (". Did you forget to "
+                                          "import '%s'"
+                                          % wrong_name)
+                if lookup_lines:
+                    for summary in self.stack:
+                        summary.line
+                self.__suppress_context__ = \
+                    _get_suppress_context(exc_value) \
+                    if exc_value is not None else False
+                if not is_recursive:
+                    queue = [(self, exc_value)]
+                    while queue:
+                        te, value = queue.pop()
+                        cause_value = _get_chain(
+                            value, "__cause__") \
+                            if value is not None else None
+                        if cause_value is not None and \
+                                id(cause_value) not in _seen:
+                            cause = TracebackException(
+                                type_of(cause_value), cause_value,
+                                _get_traceback(cause_value),
+                                limit=limit,
+                                lookup_lines=lookup_lines,
+                                capture_locals=capture_locals,
+                                max_group_width=max_group_width,
+                                max_group_depth=max_group_depth,
+                                _seen=_seen)
+                        else:
+                            cause = None
+                        if compact:
+                            need_context = (
+                                cause is None and
+                                value is not None and
+                                not _get_suppress_context(value))
+                        else:
+                            need_context = True
+                        context_value = _get_chain(
+                            value, "__context__") \
+                            if value is not None else None
+                        if context_value is not None and \
+                                need_context and \
+                                id(context_value) not in _seen:
+                            context = TracebackException(
+                                type_of(context_value),
+                                context_value,
+                                _get_traceback(context_value),
+                                limit=limit,
+                                lookup_lines=lookup_lines,
+                                capture_locals=capture_locals,
+                                max_group_width=max_group_width,
+                                max_group_depth=max_group_depth,
+                                _seen=_seen)
+                        else:
+                            context = None
+                        if value is not None and \
+                                _is_group_value(value):
+                            exceptions = []
+                            for sub in _group_exceptions(value):
+                                exceptions.append(
+                                    TracebackException(
+                                        type_of(sub), sub,
+                                        _get_traceback(sub),
+                                        limit=limit,
+                                        lookup_lines=lookup_lines,
+                                        capture_locals=
+                                        capture_locals,
+                                        max_group_width=
+                                        max_group_width,
+                                        max_group_depth=
+                                        max_group_depth,
+                                        _seen=_seen))
+                        else:
+                            exceptions = None
+                        te.__cause__ = cause
+                        te.__context__ = context
+                        te.exceptions = exceptions
+                        if cause is not None:
+                            queue.append((cause, cause_value))
+                        if context is not None:
+                            queue.append((context, context_value))
+                        if exceptions is not None:
+                            queue.extend(zip(
+                                exceptions,
+                                _group_exceptions(value)))
+
+            @classmethod
+            def from_exception(cls, exc, *args, **kwargs):
+                return cls(type_of(exc), exc,
+                           _get_traceback(exc)
+                           if _is_exception_value(exc) else None,
+                           *args, **kwargs)
+
+            def __eq__(self, other):
+                if isinstance(other, TracebackException):
+                    return self.__dict__ == other.__dict__
+                return NotImplemented
+
+            def __str__(self):
+                return self._str
+
+            def format_exception_only(self):
+                if self.exc_type is None:
+                    yield final_exc_line(None, self._str)
+                    return
+                stype = get(self.exc_type, "__qualname__") or \
+                    get(self.exc_type, "__name__") or \
+                    str(self.exc_type)
+                smod = get(self.exc_type, "__module__")
+                if smod not in ("__main__", "builtins"):
+                    if not isinstance(smod, str):
+                        smod = "<unknown>"
+                    stype = smod + "." + stype
+                if not type_is(self.exc_type, SyntaxError):
+                    yield final_exc_line(stype, self._str)
+                else:
+                    for line in self._format_syntax_error(stype):
+                        yield line
+                notes = self.__notes__
+                if isinstance(notes, (list, tuple)):
+                    for note in notes:
+                        text = safe_string(note, "note")
+                        for line in text.split("\n"):
+                            yield line + "\n"
+                elif notes is not None:
+                    yield "%s\n" % safe_string(
+                        notes, "__notes__", True)
+
+            def _format_syntax_error(self, stype):
+                filename_suffix = ""
+                if self.lineno is not None:
+                    yield '  File "%s", line %s\n' % (
+                        self.filename or "<string>", self.lineno)
+                elif self.filename is not None:
+                    filename_suffix = " (%s)" % self.filename
+                text = self.text
+                if text is not None:
+                    rtext = text.rstrip("\n")
+                    ltext = rtext.lstrip(" \n\f")
+                    spaces = len(rtext) - len(ltext)
+                    yield "    %s\n" % ltext
+                    if self.offset is not None:
+                        offset = self.offset
+                        end_offset = self.end_offset \
+                            if self.end_offset not in (None, 0) \
+                            else offset
+                        if offset == end_offset or \
+                                end_offset == -1:
+                            end_offset = offset + 1
+                        colno = offset - 1 - spaces
+                        end_colno = end_offset - 1 - spaces
+                        if colno >= 0:
+                            caretspace = "".join(
+                                char if char.isspace() else " "
+                                for char in ltext[:colno])
+                            yield "    %s%s\n" % (
+                                caretspace,
+                                "^" * (end_colno - colno))
+                msg = self.msg or "<no detail available>"
+                yield "%s: %s%s\n" % (stype, msg, filename_suffix)
+
+            def format(self, *, chain=True, _ctx=None):
+                if _ctx is None:
+                    _ctx = _PrintContext()
+                output = []
+                exc = self
+                if chain:
+                    while exc is not None:
+                        if exc.__cause__ is not None:
+                            chained_msg = cause_message
+                            chained_exc = exc.__cause__
+                        elif exc.__context__ is not None and \
+                                not exc.__suppress_context__:
+                            chained_msg = context_message
+                            chained_exc = exc.__context__
+                        else:
+                            chained_msg = None
+                            chained_exc = None
+                        output.append((chained_msg, exc))
+                        exc = chained_exc
+                else:
+                    output.append((None, exc))
+                for msg, exc in reversed(output):
+                    if msg is not None:
+                        for line in _ctx.emit(msg):
+                            yield line
+                    if exc.exceptions is None:
+                        if exc.stack:
+                            for line in _ctx.emit(
+                                    "Traceback (most recent "
+                                    "call last):\n"):
+                                yield line
+                            for line in _ctx.emit(
+                                    exc.stack.format()):
+                                yield line
+                        for line in _ctx.emit(
+                                exc.format_exception_only()):
+                            yield line
+                    elif _ctx.exception_group_depth > \
+                            self.max_group_depth:
+                        for line in _ctx.emit(
+                                "... (max_group_depth is %s)\n"
+                                % self.max_group_depth):
+                            yield line
+                    else:
+                        is_toplevel = \
+                            _ctx.exception_group_depth == 0
+                        if is_toplevel:
+                            _ctx.exception_group_depth += 1
+                        if exc.stack:
+                            for line in _ctx.emit(
+                                    "Exception Group Traceback "
+                                    "(most recent call last):\n",
+                                    margin_char="+" if is_toplevel
+                                    else None):
+                                yield line
+                            for line in _ctx.emit(
+                                    exc.stack.format()):
+                                yield line
+                        for line in _ctx.emit(
+                                exc.format_exception_only()):
+                            yield line
+                        num_excs = len(exc.exceptions)
+                        if self.max_group_width is None or \
+                                num_excs <= self.max_group_width:
+                            count = num_excs
+                        else:
+                            count = self.max_group_width + 1
+                        _ctx.need_close = False
+                        for index in range(count):
+                            last = index == count - 1
+                            if last:
+                                _ctx.need_close = True
+                            truncated = \
+                                self.max_group_width is not None \
+                                and index >= self.max_group_width
+                            title = "..." if truncated \
+                                else str(index + 1)
+                            yield (_ctx.indent() +
+                                   ("+-" if index == 0 else "  ") +
+                                   "+---------------- %s "
+                                   "----------------\n" % title)
+                            _ctx.exception_group_depth += 1
+                            if not truncated:
+                                for line in exc.exceptions[
+                                        index].format(
+                                            chain=chain, _ctx=_ctx):
+                                    yield line
+                            else:
+                                remaining = num_excs - \
+                                    self.max_group_width
+                                plural = "s" if remaining > 1 \
+                                    else ""
+                                for line in _ctx.emit(
+                                        "and %d more exception%s\n"
+                                        % (remaining, plural)):
+                                    yield line
+                            if last and _ctx.need_close:
+                                yield (_ctx.indent() +
+                                       "+----------------------"
+                                       "--------------\n")
+                                _ctx.need_close = False
+                            _ctx.exception_group_depth -= 1
+                        if is_toplevel:
+                            _ctx.exception_group_depth = 0
+
+            def print(self, *, file=None, chain=True):
+                for line in self.format(chain=chain):
+                    write_to(file, line)
+
+        # -- walking / extracting --------------------------------
+
+        def walk_tb(tb):
+            while tb is not None:
+                yield get(tb, "tb_frame"), get(tb, "tb_lineno")
+                tb = get(tb, "tb_next")
+
+        def walk_stack(f):
+            if f is None:
+                record = interp._current_record()
+                f = record.materialize() \
+                    if record is not None else None
+            while f is not None:
+                yield f, get(f, "f_lineno")
+                f = get(f, "f_back")
+
+        def extract_tb(tb, limit=None):
+            return extract_frames(walk_tb(tb), limit, True, False)
+
+        def extract_stack(f=None, limit=None):
+            if f is None:
+                record = interp._current_record()
+                f = record.materialize() \
+                    if record is not None else None
+            stack = extract_frames(walk_stack(f), limit, True,
+                                   False)
+            stack.reverse()
+            return stack
+
+        def format_list(extracted_list):
+            return StackSummary.from_list(extracted_list).format()
+
+        def print_list(extracted_list, file=None):
+            for item in StackSummary.from_list(
+                    extracted_list).format():
+                write_to(file, item)
+
+        def format_tb(tb, limit=None):
+            return extract_tb(tb, limit=limit).format()
+
+        def print_tb(tb, limit=None, file=None):
+            print_list(extract_tb(tb, limit=limit), file=file)
+
+        def format_stack(f=None, limit=None):
+            return format_list(extract_stack(f, limit=limit))
+
+        def print_stack(f=None, limit=None, file=None):
+            print_list(extract_stack(f, limit=limit), file=file)
+
+        def clear_frames(tb):
+            while tb is not None:
+                frm = get(tb, "tb_frame")
+                if frm is not None:
+                    try:
+                        if isinstance(frm, PyInstance):
+                            interp.call_value(
+                                interp.get_attr(frm, "clear",
+                                                None),
+                                [], {}, None)
+                        else:
+                            frm.clear()
+                    except (_Raise, RuntimeError):
+                        pass
+                tb = get(tb, "tb_next")
+
+        # -- exception formatting --------------------------------
+
+        def parse_value_tb(exc, value, tb):
+            if (value is sentinel) != (tb is sentinel):
+                raise _Raise(ValueError(
+                    "Both or neither of value and tb must "
+                    "be given"))
+            if value is sentinel:
+                if exc is not None:
+                    if _is_exception_value(exc):
+                        return exc, _get_traceback(exc)
+                    raise _Raise(TypeError(
+                        "Exception expected for value, %s found"
+                        % type_name_of(exc)))
+                return None, None
+            return value, tb
+
+        def print_exception(exc, /, value=sentinel, tb=sentinel,
+                            limit=None, file=None, chain=True):
+            value, tb = parse_value_tb(exc, value, tb)
+            te = TracebackException(type_of(value), value, tb,
+                                    limit=limit, compact=True)
+            te.print(file=file, chain=chain)
+
+        def format_exception(exc, /, value=sentinel, tb=sentinel,
+                             limit=None, chain=True):
+            value, tb = parse_value_tb(exc, value, tb)
+            te = TracebackException(type_of(value), value, tb,
+                                    limit=limit, compact=True)
+            return list(te.format(chain=chain))
+
+        def format_exception_only(exc, /, value=sentinel):
+            if value is sentinel:
+                value = exc
+            te = TracebackException(type_of(value), value, None,
+                                    compact=True)
+            return list(te.format_exception_only())
+
+        def current_exception():
+            if interp.exception_stack:
+                return interp.exception_stack[-1]
+            return None
+
+        def print_exc(limit=None, file=None, chain=True):
+            print_exception(current_exception(), limit=limit,
+                            file=file, chain=chain)
+
+        def format_exc(limit=None, chain=True):
+            return "".join(format_exception(
+                current_exception(), limit=limit, chain=chain))
+
+        def print_last(limit=None, file=None, chain=True):
+            if not hasattr(sys, "last_exc") and \
+                    not hasattr(sys, "last_type"):
+                raise _Raise(ValueError("no last exception"))
+            if hasattr(sys, "last_exc"):
+                print_exception(sys.last_exc, limit, file, chain)
+            else:
+                print_exception(sys.last_type, sys.last_value,
+                                sys.last_traceback, limit, file,
+                                chain)
+
+        env = Env()
+        env.vars["__name__"] = "traceback"
+        env.vars["__package__"] = ""
+        env.vars["__doc__"] = host.__doc__
+        env.vars["__all__"] = list(host.__all__)
+        # Everything else from the host module first, then the
+        # interpreted-aware overrides.
+        for name, value in vars(host).items():
+            if not name.startswith("__"):
+                env.vars[name] = value
+        overrides = {
+            "FrameSummary": FrameSummary,
+            "StackSummary": StackSummary,
+            "TracebackException": TracebackException,
+            "extract_tb": extract_tb,
+            "extract_stack": extract_stack,
+            "format_list": format_list,
+            "print_list": print_list,
+            "format_tb": format_tb,
+            "print_tb": print_tb,
+            "format_stack": format_stack,
+            "print_stack": print_stack,
+            "clear_frames": clear_frames,
+            "walk_tb": walk_tb,
+            "walk_stack": walk_stack,
+            "print_exception": print_exception,
+            "format_exception": format_exception,
+            "format_exception_only": format_exception_only,
+            "print_exc": print_exc,
+            "format_exc": format_exc,
+            "print_last": print_last,
+        }
+        for name, value in overrides.items():
+            try:
+                value.__module__ = "traceback"
+                value.__qualname__ = name
+            except Exception:
+                pass
+            env.vars[name] = value
+        return PyModule("traceback", env)
+
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -20869,6 +22174,13 @@ class Interpreter:
             # functions/classes.  A local inspect.py (checked
             # just above) still wins.
             module = self._inspect_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "traceback":
+            # Same reason: the host module cannot see
+            # interpreted exceptions or frames.  A local
+            # traceback.py (checked just above) still wins.
+            module = self._traceback_module()
             self.modules[dotted] = module
             return module
         if dotted == "pickle":
@@ -21842,83 +23154,96 @@ def make_builtins(interp):
 # CLI / REPL
 # --------------------------------------------------------------------------
 
+def _install_threading_hook(interp):
+    """threading.excepthook that prints an interpreted
+    thread's uncaught exception with interpreted frames
+    only; the host default would print Pyroboros's own host
+    frames and the _Raise wrapper chain.  A hook the program
+    itself installed is left alone."""
+    current = threading.excepthook
+    if current is not _HOST_THREADING_EXCEPTHOOK and \
+            not getattr(current, "_pyroboros_hook", False):
+        return
+    default = getattr(current, "_pyroboros_default", current)
+
+    def hook(args):
+        value = args.exc_value
+        if isinstance(value, _PyroRaised):
+            value = value.value
+        if _is_exception_value(value) and (
+                isinstance(value, PyInstance) or
+                getattr(value, "_pyro_frames", None) or
+                getattr(value, "pyro_frames", None)):
+            thread = args.thread
+            name = thread.name if thread is not None else \
+                threading.current_thread().name
+            print("Exception in thread %s:" % name,
+                  file=sys.stderr)
+            wrapper = _Raise(value)
+            wrapper.pyro_frames = _traceback_entries(value)
+            print(format_error(wrapper, interp), file=sys.stderr)
+            return
+        default(args)
+
+    hook._pyroboros_hook = True
+    hook._pyroboros_default = default
+    threading.excepthook = hook
+
+
 def format_error(exc, interp, _seen=None):
-    frames = getattr(exc, "pyro_frames", None)
-    value = None
+    """An uncaught exception as CPython would print it: the
+    traceback shim's formatting (interpreted frames only,
+    source lines, chaining banners, exception groups), with
+    no trailing newline.  Syntax errors from the parser,
+    which interpreted code cannot catch, print the file and
+    line like CPython's (no caret: the parser tracks no
+    column)."""
     if isinstance(exc, PyroborosError):
-        message = exc.message
-        if not frames and exc.filename:
-            frames = [(exc.filename, exc.line, "<module>")]
-    elif isinstance(exc, _Raise):
-        value = exc.value
-        if isinstance(value, PyInstance):
-            text = interp.to_str(value)
-            message = "%s: %s" % (value.cls.name, text) if text \
-                else value.cls.name
-        else:
-            text = str(value)
-            message = "%s: %s" % (type(value).__name__, text) if text \
-                else type(value).__name__
-    else:
-        value = exc
-        message = "%s: %s" % (type(exc).__name__, exc)
-    if frames:
-        lines = ["Traceback (most recent call last):"]
-        for entry in frames:
-            filename, line, name = entry[0], entry[1], entry[2]
-            location = '  File "%s"' % filename
-            if line:
-                location += ", line %d" % line
-            location += ", in %s" % name
-            lines.append(location)
-        lines.append(message)
-        text = "\n".join(lines)
-    else:
-        text = message
-    if value is not None and _is_group_value(value):
-        # The sub-exceptions as an indented tree, like
-        # CPython's exception-group traceback.
-        _seen = _seen if _seen is not None else set()
-        tree = []
-        for index, sub in enumerate(_group_exceptions(value), 1):
-            tree.append("  %s---------------- %d ----------------"
-                        % ("+-+" if index == 1 else "  +", index))
-            wrapper = _Raise(sub)
-            wrapper.pyro_frames = getattr(sub, "_pyro_frames", None)
-            sub_text = format_error(wrapper, interp,
-                                    set(_seen) | {id(value)})
-            tree.extend("    | " + line
-                        for line in sub_text.splitlines())
-        tree.append("  +------------------------------------")
-        text = text + "\n" + "\n".join(tree)
-    # Exception chaining, like CPython's traceback display: the
-    # cause (or unsuppressed context) prints first.
-    if value is not None and _is_exception_value(value):
-        _seen = _seen if _seen is not None else set()
-        if id(value) in _seen:
-            return text
-        _seen.add(id(value))
-        cause = _get_chain(value, "__cause__")
-        context = _get_chain(value, "__context__")
-        chained = None
-        banner = None
-        if cause is not None:
-            chained = cause
-            banner = ("The above exception was the direct cause "
-                      "of the following exception:")
-        elif context is not None and \
-                not _get_suppress_context(value):
-            chained = context
-            banner = ("During handling of the above exception, "
-                      "another exception occurred:")
-        if chained is not None and id(chained) not in _seen:
-            wrapper = _Raise(chained)
-            wrapper.pyro_frames = getattr(
-                chained, "_pyro_frames", None) or getattr(
-                chained, "pyro_frames", None)
-            return "%s\n\n%s\n\n%s" % (
-                format_error(wrapper, interp, _seen), banner, text)
-    return text
+        lines = []
+        frames = getattr(exc, "pyro_frames", None)
+        if frames:
+            module = _traceback_shim(interp)
+            stack = module.env.vars["StackSummary"].from_list(
+                [(entry[0], entry[1], entry[2], None)
+                 for entry in frames])
+            lines.append("Traceback (most recent call last):")
+            lines.extend(chunk.rstrip("\n")
+                         for chunk in stack.format())
+        if exc.filename and exc.line:
+            lines.append('  File "%s", line %d'
+                         % (exc.filename, exc.line))
+            try:
+                import linecache
+                source_line = linecache.getline(
+                    exc.filename, exc.line).strip()
+            except Exception:
+                source_line = ""
+            if source_line:
+                lines.append("    " + source_line)
+        lines.append(exc.message)
+        return "\n".join(lines)
+    value = exc.value if isinstance(exc, _Raise) else exc
+    if _is_exception_value(value):
+        interp._tb_arrive(
+            value, getattr(exc, "pyro_frames", None),
+            bare=isinstance(exc, _Raise) and exc.bare, top=True)
+        module = _traceback_shim(interp)
+        te = module.env.vars["TracebackException"] \
+            .from_exception(value)
+        text = "".join(te.format())
+        return text[:-1] if text.endswith("\n") else text
+    return "%s: %s" % (type(exc).__name__, exc)
+
+
+def _traceback_shim(interp):
+    module = getattr(interp, "_traceback_module_cache", None)
+    if module is None:
+        module = interp.modules.get("traceback")
+        if not isinstance(module, PyModule) or \
+                "TracebackException" not in module.env.vars:
+            module = interp._traceback_module()
+        interp._traceback_module_cache = module
+    return module
 
 
 def run_source(source, filename="<pyroboros>", base_dir=None):
@@ -21973,6 +23298,16 @@ def repl():
                 print(interp.to_repr(result))
         except (_Raise, PyroborosError) as exc:
             print(format_error(exc, interp), file=sys.stderr)
+            if isinstance(exc, _Raise) and \
+                    _is_exception_value(exc.value):
+                # Like CPython's REPL: traceback.print_last()
+                # and sys.last_exc see the last exception.
+                sys.last_exc = exc.value
+                sys.last_type = exc.value.cls \
+                    if isinstance(exc.value, PyInstance) \
+                    else type(exc.value)
+                sys.last_value = exc.value
+                sys.last_traceback = _get_traceback(exc.value)
         except RecursionError:
             print("RecursionError: maximum recursion depth exceeded",
                   file=sys.stderr)
@@ -22007,8 +23342,16 @@ def main(argv=None):
             interp.run(sys.stdin.read(), "<stdin>", env)
         else:
             filename = argv[0]
-            with open(filename, "r", encoding="utf-8") as handle:
-                source = handle.read()
+            try:
+                with open(filename, "r",
+                          encoding="utf-8") as handle:
+                    source = handle.read()
+            except OSError as exc:
+                print("pyroboros: can't open file %r: "
+                      "[Errno %d] %s" % (filename, exc.errno or 0,
+                                         exc.strerror or exc),
+                      file=sys.stderr)
+                return 2
             env.vars["__file__"] = filename
             interp.base_dir = os.path.dirname(os.path.abspath(filename))
             sys.argv = [filename] + argv[1:]
@@ -22016,14 +23359,48 @@ def main(argv=None):
     except _Raise as exc:
         if isinstance(exc.value, SystemExit):
             return exc.value.code or 0
+        if isinstance(exc.value, PyInstance) and any(
+                isinstance(klass, type) and
+                issubclass(klass, SystemExit)
+                for klass in exc.value.cls._full_mro):
+            args = exc.value.dict.get("args", ())
+            return args[0] if args else 0
+        if sys.excepthook is not sys.__excepthook__:
+            # The program installed its own hook, like
+            # CPython it gets the uncaught exception.
+            value = exc.value
+            interp._tb_arrive(value, exc.pyro_frames,
+                              bare=exc.bare, top=True)
+            exc_type = value.cls \
+                if isinstance(value, PyInstance) else type(value)
+            sys.last_exc = value
+            sys.last_type = exc_type
+            sys.last_value = value
+            sys.last_traceback = _get_traceback(value)
+            try:
+                interp.call_value(
+                    sys.excepthook,
+                    [exc_type, value, sys.last_traceback],
+                    {}, None)
+            except _Raise as hook_exc:
+                print(format_error(hook_exc, interp),
+                      file=sys.stderr)
+            return 1
         print(format_error(exc, interp), file=sys.stderr)
         return 1
     except PyroborosError as exc:
         print(format_error(exc, interp), file=sys.stderr)
         return 1
-    except RecursionError:
-        print("RecursionError: maximum recursion depth exceeded",
-              file=sys.stderr)
+    except KeyboardInterrupt as exc:
+        print(format_error(exc, interp), file=sys.stderr)
+        return 130
+    except RecursionError as exc:
+        if getattr(exc, "pyro_frames", None) or \
+                getattr(exc, "_pyro_frames", None):
+            print(format_error(exc, interp), file=sys.stderr)
+        else:
+            print("RecursionError: maximum recursion depth "
+                  "exceeded", file=sys.stderr)
         return 1
     return 0
 

@@ -6732,6 +6732,321 @@ exec("print('exec frame', "
      "__import__('inspect').currentframe().f_back.f_code.co_name)")
 print(eval("__import__('inspect').currentframe().f_code.co_name"))
 """,
+    # traceback module (v0.36): format/extract/print over
+    # interpreted frames only, chaining, groups, notes
+    """
+import traceback
+print(repr(traceback.format_exc()))
+def inner():
+    raise ValueError('boom')
+def mid():
+    return inner()
+def outer():
+    try:
+        mid()
+    except ValueError:
+        print(traceback.format_exc(), end='')
+        print('limit1')
+        print(traceback.format_exc(limit=1), end='')
+        print('limit-1')
+        print(traceback.format_exc(limit=-1), end='')
+outer()
+""",
+    """
+import traceback
+try:
+    try:
+        raise KeyError('k')
+    except KeyError:
+        raise RuntimeError('top')
+except RuntimeError:
+    print(traceback.format_exc(), end='')
+    print('no chain')
+    print(traceback.format_exc(chain=False), end='')
+try:
+    raise RuntimeError('top') from KeyError('k')
+except RuntimeError:
+    print(traceback.format_exc(), end='')
+try:
+    try:
+        raise KeyError('k')
+    except KeyError:
+        raise RuntimeError('top') from None
+except RuntimeError:
+    print(traceback.format_exc(), end='')
+""",
+    """
+import traceback, sys, io
+def inner():
+    raise ValueError('boom')
+def outer():
+    try:
+        inner()
+    except ValueError as e:
+        for f in traceback.extract_tb(sys.exc_info()[2]):
+            print(f.filename, f.lineno, f.name, f.line, f.locals)
+        print([f.name for f in traceback.extract_tb(e.__traceback__, limit=1)])
+        print([f.name for f in traceback.extract_tb(e.__traceback__, limit=-1)])
+        print(traceback.format_tb(e.__traceback__))
+        buf = io.StringIO()
+        traceback.print_tb(e.__traceback__, limit=-1, file=buf)
+        print(repr(buf.getvalue()))
+        buf = io.StringIO()
+        traceback.print_exception(e, file=buf, chain=False)
+        print(repr(buf.getvalue()))
+        print(traceback.format_exception(type(e), e, e.__traceback__))
+        print(traceback.format_exception_only(e))
+        print(traceback.format_exception_only(type(e), e))
+outer()
+def a():
+    return traceback.extract_stack()
+def b():
+    return a()
+print([(f.name, f.lineno) for f in b()[-3:]])
+def c():
+    return traceback.extract_stack(limit=2)
+def d():
+    return c()
+print([f.name for f in d()])
+print(traceback.format_stack()[-1])
+buf = io.StringIO()
+old = sys.stderr
+sys.stderr = buf
+try:
+    try:
+        raise ValueError('redir')
+    except ValueError:
+        traceback.print_exc()
+finally:
+    sys.stderr = old
+print(repr(buf.getvalue()))
+""",
+    """
+import traceback, io
+fs = traceback.FrameSummary('f.py', 3, 'func', line='x = 1')
+print(fs, tuple(fs), fs[0], len(fs), fs == ('f.py', 3, 'func', 'x = 1'), fs.locals)
+ss = traceback.StackSummary.from_list([fs, ('g.py', 1, '<module>', None)])
+print(type(ss).__name__, len(ss), ss.format())
+print(repr(ss.format_frame_summary(fs)))
+print(traceback.format_list([('g.py', 1, '<module>', None)]))
+print(isinstance(ss, list), isinstance(fs, traceback.FrameSummary))
+buf = io.StringIO()
+traceback.print_list([('g.py', 1, '<module>', None)], file=buf)
+print(repr(buf.getvalue()))
+print(traceback.format_tb(None), list(traceback.extract_tb(None)))
+print(traceback.format_exception(None), traceback.format_exception_only(None))
+""",
+    """
+import traceback, io
+class MyErr(Exception):
+    pass
+try:
+    raise MyErr('mine')
+except MyErr as e:
+    print(traceback.format_exc(), end='')
+    te = traceback.TracebackException.from_exception(e)
+    print(te.exc_type.__name__, str(te), [f.name for f in te.stack],
+          te.__cause__, te.__context__, te.__suppress_context__, te.exceptions)
+    print(list(te.format(chain=False)))
+    print(list(te.format_exception_only()))
+    buf = io.StringIO()
+    te.print(file=buf)
+    print(repr(buf.getvalue()))
+e = ValueError('n')
+e.add_note('first note')
+e.add_note('multi\\nline')
+print(''.join(traceback.format_exception_only(e)), end='')
+m = MyErr('m')
+m.add_note('note1')
+print(m.__notes__)
+print(''.join(traceback.format_exception_only(m)), end='')
+print(traceback.format_exception_only(ValueError()))
+print(traceback.format_exception_only(ValueError(1, 2)))
+class BadStr(Exception):
+    def __str__(self):
+        raise RuntimeError('no')
+print(traceback.format_exception_only(BadStr()))
+for exc in (KeyboardInterrupt(), SystemExit(3), GeneratorExit()):
+    print(traceback.format_exception_only(exc))
+""",
+    """
+import traceback
+try:
+    raise ExceptionGroup('g', [ValueError('a'), TypeError('b')])
+except ExceptionGroup:
+    print(traceback.format_exc(), end='')
+try:
+    try:
+        raise KeyError('k')
+    except KeyError:
+        raise ExceptionGroup('outer', [ValueError('a'),
+                             ExceptionGroup('inner', [TypeError('b')])])
+except ExceptionGroup as eg:
+    print(traceback.format_exc(), end='')
+    print(traceback.format_exc(chain=False), end='')
+    te = traceback.TracebackException.from_exception(eg)
+    print([str(x) for x in te.exceptions])
+big = ExceptionGroup('big', [ValueError(str(i)) for i in range(5)])
+te = traceback.TracebackException.from_exception(big, max_group_width=2)
+print(''.join(te.format()), end='')
+def inner():
+    raise ExceptionGroup('g', [ValueError('a'), TypeError('b')])
+def outer():
+    try:
+        inner()
+    except* ValueError as eg:
+        print(traceback.format_exc(), end='')
+    except* TypeError as eg:
+        print([f.name for f in traceback.extract_tb(eg.__traceback__)])
+outer()
+""",
+    """
+import traceback
+e = SyntaxError('bad thing', ('f.py', 3, 5, '    x = = 1\\n'))
+print(''.join(traceback.format_exception_only(e)), end='')
+print(e.filename, e.lineno, e.offset, repr(e.text), e.msg)
+try:
+    raise SyntaxError('oops')
+except SyntaxError:
+    print(traceback.format_exc(), end='')
+class MySyntax(SyntaxError):
+    pass
+print(traceback.format_exception_only(MySyntax('custom')))
+try:
+    raise ValueError('x')
+except ValueError as ex:
+    try:
+        traceback.format_exception(ex, ex)
+    except Exception as err:
+        print(type(err).__name__, err)
+    try:
+        traceback.format_exception(42)
+    except Exception as err:
+        print(type(err).__name__, err)
+    for lim in ('x', 1.5, -1.5):
+        try:
+            traceback.format_exception(ex, limit=lim)
+        except Exception as err:
+            print('limit', lim, type(err).__name__, err)
+""",
+    """
+import traceback
+def rec(n):
+    if n == 0:
+        raise ValueError('deep')
+    return rec(n - 1)
+try:
+    rec(6)
+except ValueError:
+    print(traceback.format_exc(), end='')
+def chain(e):
+    tb = e.__traceback__
+    out = []
+    while tb:
+        out.append((tb.tb_frame.f_code.co_name, tb.tb_lineno))
+        tb = tb.tb_next
+    return out
+def inner():
+    raise ValueError('x')
+def outer():
+    try:
+        inner()
+    except ValueError as e:
+        print('caught', chain(e))
+        return e
+stored = outer()
+print('stored', chain(stored))
+def reraiser():
+    raise stored
+try:
+    reraiser()
+except ValueError as e:
+    print('reraised', chain(e))
+def selfcatch():
+    try:
+        raise KeyError('k')
+    except KeyError as e:
+        print('self', chain(e))
+        raise
+try:
+    selfcatch()
+except KeyError as e:
+    print('bare', chain(e))
+""",
+    """
+import traceback
+counter = 1
+try:
+    print(countr)
+except NameError as e:
+    print('name attr', e.name)
+    print(traceback.format_exc(), end='')
+try:
+    print(math)
+except NameError:
+    print(traceback.format_exc(), end='')
+class C:
+    value = 1
+try:
+    print(C().valu)
+except AttributeError as e:
+    print('attr name', e.name, type(e.obj).__name__)
+    print(traceback.format_exc(), end='')
+class D:
+    value = 2
+    def method(self):
+        return self.valu
+try:
+    D().method()
+except AttributeError:
+    print(traceback.format_exc(), end='')
+""",
+    """
+import traceback, sys, asyncio
+def gen():
+    yield 1
+    raise RuntimeError('g')
+g = gen()
+print(next(g))
+try:
+    next(g)
+except RuntimeError:
+    print(traceback.format_exc(), end='')
+async def boom():
+    raise ValueError('a')
+async def main():
+    try:
+        await boom()
+    except ValueError:
+        print(traceback.format_exc(), end='')
+    task = asyncio.create_task(boom())
+    try:
+        await task
+    except ValueError:
+        print(traceback.format_exc(), end='')
+asyncio.run(main())
+def withlocals():
+    x = 42
+    y = 'hi'
+    return traceback.StackSummary.extract(
+        traceback.walk_stack(sys._getframe()),
+        limit=1, capture_locals=True)
+wl = withlocals()
+print(wl[-1].name, wl[-1].locals)
+print(wl.format())
+class CM:
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc, tb):
+        print('exit tb', exc_type.__name__,
+              [(f.name, f.lineno) for f in traceback.extract_tb(tb)])
+        return True
+def inner():
+    raise ValueError('cm')
+with CM():
+    inner()
+print('after cm')
+""",
 ]
 
 

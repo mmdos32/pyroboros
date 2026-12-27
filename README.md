@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.35.0
+## What works in v0.36.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -438,6 +438,41 @@ python3 pyroboros.py examples/demo.py
   (`tb_frame`/`tb_lineno`/`tb_next`, `with_traceback()`,
   `sys.exc_info()`). `type(frame)`/`inspect.isframe()`
   and the frame/code/traceback reprs match CPython
+- `traceback`, implemented in Pyroboros itself (the host
+  module sees only the host exception state, so
+  `format_exc()` printed `NoneType: None` and
+  `extract_stack()` leaked interpreter-internal frames):
+  `format_exc`/`print_exc`,
+  `format_exception`/`print_exception` in both the
+  single-argument and the old three-argument forms,
+  `format_exception_only`, `extract_tb`/`extract_stack`,
+  `format_tb`/`format_stack`/`format_list`,
+  `print_tb`/`print_stack`/`print_list`, `walk_tb`/
+  `walk_stack`, `clear_frames` and `print_last`, with real
+  `FrameSummary`/`StackSummary` objects (tuple unpacking,
+  `from_list`, `format_frame_summary`, `capture_locals`,
+  the repeated-frame cutoff) and `TracebackException`
+  (`from_exception`, `format(chain=...)`,
+  `format_exception_only`, `stack`, `exceptions`, `print`).
+  Only interpreted frames ever appear, source lines come
+  from the program's own files through `linecache`, limits
+  follow CPython (positive keeps the first frames, negative
+  the last, `sys.tracebacklimit` is honoured), and the
+  chaining banners, `chain=False`, `__suppress_context__`,
+  exception-group trees (width/depth truncation included),
+  `SyntaxError` filename/line/caret formatting, exception
+  notes (`add_note` works on interpreted exceptions too)
+  and the "Did you mean" suggestions for `NameError`/
+  `AttributeError`/`ImportError` all match CPython.
+  Tracebacks now also grow the way CPython's do as an
+  exception propagates: frames above the catcher are not
+  included, a stored exception re-raised later merges the
+  new frames in front of its old traceback (a bare `raise`
+  does not duplicate its frame, `raise e` does), and
+  generator/coroutine/`except*` tracebacks match. An
+  uncaught exception at the top level -- and in a thread --
+  prints the same CPython-shaped traceback instead of
+  interpreter internals
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -567,8 +602,10 @@ python3 pyroboros.py examples/demo.py
   classes yet, `asdict()` does not deep-copy plain values,
   frame trace/profile functions are stored and reported
   (`sys.settrace`/`setprofile`, `f_trace`) but never
-  invoked, `inspect.FrameInfo.positions` is `None` (no
-  column tracking), code objects are descriptive rather
+  invoked, `inspect.FrameInfo.positions` is `None` and
+  tracebacks carry no caret anchors under the failing
+  expression (no column tracking), code objects are
+  descriptive rather
   than executable (`co_code` is empty), `gi_yieldfrom`
   is always `None`, and a custom exception class instance
   crossing host library code is not caught by a host
@@ -581,7 +618,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-359 differential tests: every snippet must print exactly what CPython
+369 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
