@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.32.0
+## What works in v0.33.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -344,6 +344,31 @@ python3 pyroboros.py examples/demo.py
   base and subclass can each have their own `__x` slot), and a
   private dataclass field is `_C__x` in `repr`, `__match_args__`,
   `fields()` and the generated `__slots__`, exactly like CPython
+- Host library interop: interpreted objects behave in host
+  code the way CPython objects do -- the protocol slots
+  (`__iter__`/`__next__`, `__len__`, `__contains__`,
+  `__getitem__`/`__setitem__`/`__delitem__`, `__call__`,
+  `__bool__`, arithmetic and reflected/inplace operators,
+  `__index__`/`__int__`/`__float__`/`__format__`,
+  `__enter__`/`__exit__`, `__await__`, attribute access)
+  delegate to the interpreted class, so `itertools.chain`
+  over an interpreted iterable, `operator.add`/`attrgetter`,
+  `contextlib.ExitStack.enter_context`, `functools.partial`
+  of an interpreted class, and `pprint` of interpreted
+  instances all work, and an exception raised in interpreted
+  code reaches a host `except` clause as itself
+  (`Mapping.get`'s `KeyError` handling, `contextlib.suppress`,
+  `Sequence.__iter__`'s `IndexError` stop). A host base
+  class's mixin methods are inherited (`collections.abc`
+  `Mapping.get`/`keys`/`items`, `Sequence.index`/`count`,
+  `MutableSequence.append`/`pop`, `MutableMapping.update`,
+  `MutableSet` in-place operators, with `Mapping`/`Set`
+  equality and ordering comparing through `dict()`/`set()`),
+  `isinstance`/`issubclass` honour the ABC `__subclasshook__`
+  checks (`Iterable`, `Sized`, `Callable`, `Hashable`, ...),
+  and `SomeABC.register(InterpretedClass)` registers a
+  virtual subclass (propagating to the ABC's superclasses
+  and to subclasses of the registered class)
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -470,7 +495,11 @@ python3 pyroboros.py examples/demo.py
   thread handoff.
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
-  classes yet, and `asdict()` does not deep-copy plain values).
+  classes yet, `asdict()` does not deep-copy plain values,
+  `inspect.signature` does not recognise interpreted
+  functions/classes yet, and a custom exception class instance
+  crossing host library code is not caught by a host
+  `except` naming that class -- host exception types are).
   PEP 695 type parameters/aliases are implemented in Pyroboros
   itself (the host `typing` objects evaluate eagerly), so
   `isinstance(T, typing.TypeVar)` and
@@ -479,7 +508,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-331 differential tests: every snippet must print exactly what CPython
+340 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

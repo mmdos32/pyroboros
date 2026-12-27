@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.32.0"
+VERSION = "0.33.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -4783,6 +4783,47 @@ def _raise_value(exc):
     raise exc
 
 
+def _raise_for_host(exc):
+    """Re-raise a _Raise at the boundary to host code, the way
+    CPython's exception would travel: a host exception instance
+    raises as itself, so an ``except KeyError`` in library code
+    (Mapping.get, Sequence.__iter__, contextlib.suppress, ...)
+    catches it; an interpreted StopIteration/GeneratorExit
+    subclass becomes the real thing (host iteration and
+    generator close check for exactly those), remembering the
+    original for re-entry; any other interpreted exception
+    travels as _PyroRaised, which call_value unwraps."""
+    value = exc.value
+    if isinstance(value, BaseException):
+        if exc.pyro_frames and \
+                getattr(value, "pyro_frames", None) is None:
+            try:
+                value.pyro_frames = exc.pyro_frames
+            except Exception:
+                pass
+        raise value
+    if isinstance(value, PyInstance):
+        for klass in value.cls._full_mro:
+            if isinstance(klass, type) and klass in (
+                    StopIteration, GeneratorExit):
+                converted = klass(*value.dict.get("args", ()))
+                converted._pyro_original = value
+                converted.pyro_frames = exc.pyro_frames
+                raise converted
+    wrapped = _PyroRaised(value)
+    wrapped.pyro_frames = exc.pyro_frames
+    raise wrapped
+
+
+def _host_call(func, *args, **kwargs):
+    """Call func at the host boundary: interpreted exceptions
+    come out as host exceptions (see _raise_for_host)."""
+    try:
+        return func(*args, **kwargs)
+    except _Raise as exc:
+        _raise_for_host(exc)
+
+
 class _AsyncDriver:
     """Drives one suspended async body (coroutine or async generator).
 
@@ -5548,8 +5589,12 @@ class PyFunction:
         return bound
 
     def __call__(self, *args, **kwargs):
-        # Lets host code (e.g. sorted(key=...)) call interpreted functions.
-        return self.interp.call_value(self, list(args), kwargs, None)
+        # Lets host code (e.g. sorted(key=...)) call interpreted
+        # functions.  This is a host boundary: an exception the
+        # body raises comes out as the real exception, so an
+        # ``except`` in library code catches it like CPython.
+        return _host_call(self.interp.call_value, self, list(args),
+                          kwargs, None)
 
     def __get__(self, obj, objtype=None):
         # Functions are non-data descriptors, like CPython.
@@ -5923,6 +5968,7 @@ class PyClass:
         self.is_metaclass = is_metaclass
         self.type_params = ()
         self.orig_bases = None
+        self._interp = None
         # Defining __eq__ without __hash__ makes instances
         # unhashable, like CPython: __hash__ becomes None in the
         # namespace (a subclass that redefines __eq__ alone loses
@@ -6106,12 +6152,60 @@ class PyClass:
                 if isinstance(cls, PyClass)]
 
     def find(self, name):
-        for cls in self.mro():
-            if name in cls.namespace:
-                return cls.namespace[name]
-            if name in cls.own_slots:
-                return member_descriptor(name, cls.name)
+        # Walk the full MRO, host entries included: a plain
+        # host class / ABC base contributes its mixin methods
+        # (Sequence.index, Mapping.get, MutableSequence.append,
+        # a library base class's methods), its class/staticmethod
+        # and property objects, a __hash__ = None (Mapping/Set
+        # are unhashable), and plain class attributes.  Slot
+        # wrappers and method descriptors of solid host types
+        # stay out -- payload instances reach those through the
+        # payload, and object.__init__/__repr__/... must not
+        # suddenly look user-defined.
+        for cls in self._full_mro:
+            if isinstance(cls, PyClass):
+                if name in cls.namespace:
+                    return cls.namespace[name]
+                if name in cls.own_slots:
+                    return member_descriptor(name, cls.name)
+            elif isinstance(cls, type) and cls is not object:
+                if name in cls.__dict__:
+                    value = cls.__dict__[name]
+                    if isinstance(value, (types.FunctionType,
+                                          classmethod,
+                                          staticmethod, property)):
+                        return value
+                    if name == "__hash__" and value is None:
+                        return None
+                    if not name.startswith("__") and not (
+                            type(value).__module__ == "builtins"
+                            and type(value).__name__.endswith(
+                                "descriptor")):
+                        # Plain class attributes; builtin
+                        # descriptors (str.upper, int.real,
+                        # BaseException.args) stay out --
+                        # payload instances reach them through
+                        # the payload, exception args through
+                        # the instance dict.
+                        return value
         return _MISSING
+
+    def abstract_methods(self):
+        """The still-abstract method names, like CPython's
+        __abstractmethods__: host ABC bases contribute theirs,
+        minus whatever the interpreted classes in the MRO
+        implement (a name bound to None does not implement)."""
+        names = set()
+        for cls in self._full_mro:
+            if isinstance(cls, type) and \
+                    "__abstractmethods__" in cls.__dict__:
+                names.update(cls.__dict__["__abstractmethods__"])
+        implemented = set()
+        for cls in self.mro():
+            for attr, value in cls.namespace.items():
+                if value is not None:
+                    implemented.add(attr)
+        return frozenset(names - implemented)
 
     def lookup(self, name):
         value = self.find(name)
@@ -6130,6 +6224,109 @@ class PyClass:
 
     # Host-side views so standard-library code that receives an
     # interpreted class (abc, enum, typing, ...) sees sane values.
+    def __call__(self, *args, **kwargs):
+        # Host code instantiating the class (functools.partial,
+        # map(C, ...), a library factory): go through the
+        # interpreter that built it.
+        if self._interp is not None:
+            return _host_call(self._interp.call_value, self,
+                              list(args), kwargs, None)
+        return PyInstance(self)
+
+    def __getattr__(self, name):
+        # Host attribute access on the class: class attributes
+        # and methods from the namespace / host bases, bound
+        # the way CPython binds them on a class.
+        if name.startswith("_pyro"):
+            raise AttributeError(name)
+        try:
+            namespace = object.__getattribute__(self, "namespace")
+        except AttributeError:
+            raise AttributeError(name)
+        if name == "__name__":
+            return self.name
+        if name == "__qualname__":
+            return namespace.get("__qualname__", self.name)
+        if name == "__module__":
+            return namespace.get("__module__", "__main__")
+        if name == "__dict__":
+            return types.MappingProxyType(namespace)
+        if name == "__abstractmethods__" and any(
+                isinstance(cls, type) and
+                "__abstractmethods__" in cls.__dict__
+                for cls in self._full_mro):
+            return self.abstract_methods()
+        value = self.find(name)
+        if value is _MISSING and self.metaclass is not None:
+            value = self.metaclass.find(name)
+            if value is not _MISSING:
+                if isinstance(value, PyFunction):
+                    return value.bind(self)
+                if isinstance(value, _ClassMethod):
+                    interp = _find_interp(self)
+                    if interp is not None:
+                        return _BoundClassMethod(
+                            interp, value.func, self)
+                if isinstance(value, _StaticMethod):
+                    return value.func
+                return value
+        if value is _MISSING:
+            raise AttributeError(
+                "type object %r has no attribute %r"
+                % (self.name, name))
+        if isinstance(value, _StaticMethod):
+            return value.func
+        if isinstance(value, _ClassMethod):
+            interp = _find_interp(self)
+            if interp is not None:
+                return _BoundClassMethod(interp, value.func, self)
+            return value.func
+        if isinstance(value, classmethod):
+            return types.MethodType(value.__func__, self)
+        if isinstance(value, staticmethod):
+            return value.__func__
+        if isinstance(value, PyInstance):
+            method = value.cls.find("__get__")
+            if method is not _MISSING:
+                return _host_call(_call_instance_dunder, value,
+                                  method, (None, self))
+        return value
+
+    def __setattr__(self, name, value):
+        if name in ("__qualname__", "__module__",
+                    "__annotations__"):
+            object.__getattribute__(
+                self, "namespace")[name] = value
+            return
+        if name.startswith("_") or name in (
+                "name", "bases", "namespace", "metaclass",
+                "is_metaclass", "type_params", "orig_bases",
+                "own_slots", "has_dict"):
+            object.__setattr__(self, name, value)
+            return
+        if name == "__name__":
+            self.name = value
+            return
+        namespace = object.__getattribute__(self, "namespace")
+        namespace[name] = value
+        if isinstance(value, PyFunction):
+            value.owner_class = self
+
+    def __delattr__(self, name):
+        if name.startswith("_") or name in (
+                "name", "bases", "namespace", "metaclass",
+                "is_metaclass", "type_params", "orig_bases",
+                "own_slots", "has_dict"):
+            object.__delattr__(self, name)
+            return
+        namespace = object.__getattribute__(self, "namespace")
+        if name in namespace:
+            del namespace[name]
+            return
+        raise AttributeError(
+            "type object %r has no attribute %r"
+            % (self.name, name))
+
     @property
     def __annotations__(self):
         return self.namespace.get("__annotations__", {})
@@ -6217,21 +6414,65 @@ def _unwrap(value):
     return value if payload is _MISSING else payload
 
 
-def _call_bound_dunder(value, args):
-    """Call the bound form a descriptor returned for a dunder."""
+def _call_bound_dunder(value, args, kwargs=None):
+    """Call the bound form a descriptor returned for a dunder.
+    Interpreted callables go through call_value directly, not
+    their host __call__, so a _Raise stays a _Raise for the
+    interpreter paths that share this helper."""
+    kwargs = kwargs or {}
     if isinstance(value, PyFunction):
-        return value.interp.call_value(value, list(args), {}, None)
+        return value.interp.call_value(value, list(args), kwargs,
+                                       None)
+    if isinstance(value, _BoundClassMethod):
+        return value.interp.call_value(
+            value.func, [value.cls] + list(args), kwargs, None)
+    if isinstance(value, _BoundGeneratedMethod):
+        return value.method.func(value.__self__, *args, **kwargs)
+    if isinstance(value, _GeneratedMethod):
+        return value.func(*args, **kwargs)
     if isinstance(value, PyInstance):
         call = value.cls.lookup("__call__")
-        if isinstance(call, PyFunction):
-            return call.interp.call_value(value, list(args), {}, None)
+        if call is not None:
+            return _call_instance_dunder(value, call, args, kwargs)
     if callable(value):
-        return value(*args)
+        return value(*args, **kwargs)
     raise TypeError("%r object is not callable"
                     % type(value).__name__)
 
 
-def _call_instance_dunder(instance, method, args):
+def _abc_compare(instance, qualname, other):
+    """collections.abc Mapping/Set comparisons: the host mixin
+    checks isinstance(other, Mapping/Set), which an interpreted
+    instance fails, so compare through dict()/set() over the
+    host protocol slots instead, like CPython's mixin does."""
+    abc = collections.abc
+    if qualname == "Mapping.__eq__":
+        if isinstance(other, dict) or isinstance(
+                other, abc.Mapping) or (
+                isinstance(other, PyInstance) and
+                abc.Mapping in other.cls._full_mro):
+            return dict(instance) == dict(other)
+        return NotImplemented
+    if isinstance(other, (set, frozenset)) or isinstance(
+            other, abc.Set) or (
+            isinstance(other, PyInstance) and
+            abc.Set in other.cls._full_mro):
+        left = set(instance)
+        right = set(other)
+        if qualname == "Set.__eq__":
+            return left == right
+        if qualname == "Set.__le__":
+            return left <= right
+        if qualname == "Set.__lt__":
+            return left < right
+        if qualname == "Set.__ge__":
+            return left >= right
+        return left > right
+    return NotImplemented
+
+
+def _call_instance_dunder(instance, method, args,
+                          kwargs=None):
     """Call a class-namespace dunder value on an instance, the
     way CPython's slot lookup does: the descriptor protocol runs
     first (plain functions and host functions bind, staticmethod
@@ -6241,33 +6482,44 @@ def _call_instance_dunder(instance, method, args):
     __eq__/__hash__ below, so both see identical semantics."""
     if method is None:
         raise TypeError("'NoneType' object is not callable")
+    if isinstance(method, types.FunctionType) and \
+            method.__module__ == "collections.abc" and \
+            method.__qualname__ in (
+                "Mapping.__eq__", "Set.__eq__", "Set.__le__",
+                "Set.__lt__", "Set.__ge__", "Set.__gt__"):
+        return _abc_compare(instance, method.__qualname__,
+                            args[0])
     if isinstance(method, PyFunction):
         if method.bound_self is not None:
             # A bound method assigned into the class stays bound,
             # like a host method object.
-            return method.interp.call_value(method, list(args), {},
-                                            None)
+            return method.interp.call_value(method, list(args),
+                                            kwargs or {}, None)
         return method.interp.call_value(method.bind(instance),
-                                        list(args), {}, None)
+                                        list(args), kwargs or {},
+                                        None)
     if isinstance(method, _GeneratedMethod):
-        return method.func(instance, *args)
+        return method.func(instance, *args, **(kwargs or {}))
     if isinstance(method, _BoundClassMethod):
-        return method(*args)
+        return method.interp.call_value(
+            method.func, [method.cls] + list(args), kwargs or {},
+            None)
     if isinstance(method, PyInstance):
         get = method.cls.lookup("__get__")
         if get is not None:
             bound = _call_instance_dunder(
                 method, get, (instance, instance.cls))
-            return _call_bound_dunder(bound, args)
-        return _call_bound_dunder(method, args)
+            return _call_bound_dunder(bound, args, kwargs)
+        return _call_bound_dunder(method, args, kwargs)
     get = getattr(method, "__get__", None)
     if get is not None:
         # Host functions, method descriptors (int.__eq__ and
         # friends), staticmethod/classmethod/property objects
         # and member descriptors all bind through here.
-        return _call_bound_dunder(get(instance, instance.cls), args)
+        return _call_bound_dunder(
+            get(instance, instance.cls), args, kwargs)
     if callable(method):
-        return method(instance, *args)
+        return method(instance, *args, **(kwargs or {}))
     raise TypeError("%r object is not callable"
                     % type(method).__name__)
 
@@ -6415,6 +6667,299 @@ def _host_compare(instance, name, other):
     return _dunder_truthy(result)
 
 
+# -- host protocol delegation ----------------------------------------------
+# PyInstance's host slots (below) delegate to the interpreted
+# class, so host library code -- itertools.chain over an
+# interpreted iterable, operator.add on an interpreted number,
+# contextlib.enter_context, a Mapping mixin's self[key] --
+# sees the object CPython would see.  Every slot is a host
+# boundary: exceptions come out as real host exceptions (see
+# _raise_for_host), never as the interpreter's _Raise wrapper.
+
+def _host_dunder(instance, name, args=(), kwargs=None):
+    """The interpreted dunder's result, or _MISSING when the
+    class does not define it."""
+    method = instance.cls.find(name)
+    if method is _MISSING:
+        return _MISSING
+    return _host_call(_call_instance_dunder, instance, method,
+                      args, kwargs)
+
+
+def _validate_len(result):
+    result = _unwrap(result)
+    if not isinstance(result, int):
+        raise TypeError(
+            "%r object cannot be interpreted as an integer"
+            % type(result).__name__)
+    if result < 0:
+        raise ValueError("__len__() should return >= 0")
+    if result > sys.maxsize:
+        raise OverflowError(
+            "cannot fit 'int' into an index-sized integer")
+    return int(result)
+
+
+def _validate_index(result):
+    result = _unwrap(result)
+    if not isinstance(result, int):
+        raise TypeError("__index__ returned non-int (type %s)"
+                        % type(result).__name__)
+    return int(result)
+
+
+def _host_index_value(value):
+    """A subscript/slice-bound value for a host sequence:
+    payload and __index__ instances become plain ints."""
+    if isinstance(value, PyInstance):
+        payload = _payload(value)
+        if payload is not _MISSING and isinstance(payload, int):
+            return int(payload)
+        method = value.cls.find("__index__")
+        if method is not _MISSING:
+            return _validate_index(_host_call(
+                _call_instance_dunder, value, method, ()))
+    return value
+
+
+def _host_index_key(payload, key):
+    if isinstance(key, slice):
+        return slice(
+            None if key.start is None else
+            _host_index_value(key.start),
+            None if key.stop is None else
+            _host_index_value(key.stop),
+            None if key.step is None else
+            _host_index_value(key.step))
+    if isinstance(payload, (list, tuple, str, bytes, bytearray,
+                            range)):
+        return _host_index_value(key)
+    return key
+
+
+def _find_interp(cls):
+    if cls._interp is not None:
+        return cls._interp
+    for entry in cls.mro():
+        for value in entry.namespace.values():
+            if isinstance(value, PyFunction):
+                return value.interp
+    return None
+
+
+class _SequenceIterator:
+    """iter() over the old-style __getitem__ sequence protocol,
+    for host code: indices from 0 until IndexError."""
+
+    def __init__(self, instance):
+        self.instance = instance
+        self.index = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            value = self.instance.__getitem__(self.index)
+        except IndexError:
+            raise StopIteration
+        self.index += 1
+        return value
+
+
+def _host_iterator(result, instance):
+    """Validate an __iter__ result the way CPython does: it
+    must be an iterator, not merely iterable."""
+    if isinstance(result, PyInstance):
+        if result.cls.find("__next__") is _MISSING:
+            raise TypeError(
+                "iter() returned non-iterator of type %r"
+                % result.cls.name)
+        return result
+    if any("__next__" in klass.__dict__
+           for klass in type(result).__mro__):
+        return result
+    raise TypeError("iter() returned non-iterator of type %r"
+                    % type(result).__name__)
+
+
+def _descriptor_get(value, instance):
+    """A class attribute's descriptor __get__ for host access,
+    or _MISSING when it is not a descriptor."""
+    if isinstance(value, PyInstance):
+        method = value.cls.find("__get__")
+        if method is _MISSING:
+            return _MISSING
+        return _host_call(_call_instance_dunder, value, method,
+                          (instance, instance.cls))
+    if isinstance(value, (PyFunction, _GeneratedMethod,
+                          _StaticMethod, _ClassMethod, _Property,
+                          PyClass, type)):
+        return _MISSING
+    for klass in type(value).__mro__:
+        if "__get__" in klass.__dict__:
+            return _host_call(getattr(value, "__get__"),
+                              instance, instance.cls)
+    return _MISSING
+
+
+def _is_host_data_descriptor(value):
+    if isinstance(value, _Property):
+        return True
+    if isinstance(value, PyInstance):
+        return value.cls.find("__set__") is not _MISSING or \
+            value.cls.find("__delete__") is not _MISSING
+    return any("__set__" in klass.__dict__ or
+               "__delete__" in klass.__dict__
+               for klass in type(value).__mro__)
+
+
+def _host_get_attr(instance, name):
+    """getattr(instance, name) from host code: data descriptors,
+    the instance dict, class attributes (bound), payload
+    attributes and object specials, in CPython's order.
+    Raises AttributeError naming the interpreted class."""
+    cls = instance.cls
+    class_value = cls.find(name)
+    if isinstance(class_value, _Property):
+        if class_value.fget is None:
+            raise AttributeError("unreadable attribute")
+        return _host_call(_call_bound_dunder, class_value.fget,
+                          (instance,))
+    if class_value is not _MISSING and \
+            _is_host_data_descriptor(class_value):
+        result = _descriptor_get(class_value, instance)
+        if result is not _MISSING:
+            return result
+    if name in instance.dict:
+        return instance.dict[name]
+    if name in ("__cause__", "__context__") and \
+            _is_exception_value(instance):
+        return None
+    if name == "__suppress_context__" and \
+            _is_exception_value(instance):
+        return False
+    if class_value is not _MISSING:
+        if isinstance(class_value, PyFunction):
+            return class_value.bind(instance)
+        if isinstance(class_value, _GeneratedMethod):
+            return class_value.bind(instance)
+        if isinstance(class_value, _StaticMethod):
+            return class_value.func
+        if isinstance(class_value, _ClassMethod):
+            interp = _find_interp(cls)
+            if interp is not None:
+                return _BoundClassMethod(interp, class_value.func,
+                                         cls)
+            return class_value.func
+        if isinstance(class_value, types.FunctionType):
+            return types.MethodType(class_value, instance)
+        if isinstance(class_value, classmethod):
+            return types.MethodType(class_value.__func__, cls)
+        if isinstance(class_value, staticmethod):
+            return class_value.__func__
+        if isinstance(class_value, property):
+            if class_value.fget is None:
+                raise AttributeError("unreadable attribute")
+            return _host_call(class_value.fget, instance)
+        result = _descriptor_get(class_value, instance)
+        if result is not _MISSING:
+            return result
+        return class_value
+    payload = _payload(instance)
+    if payload is not _MISSING and cls._host_base is not None:
+        for owner in cls._host_base.__mro__:
+            if name in owner.__dict__:
+                return getattr(payload, name)
+    interp = _find_interp(cls)
+    if interp is not None:
+        special = interp._object_special(name)
+        if special is not None:
+            return lambda *a, **k: _host_call(
+                special, instance, *a, **k)
+    raise AttributeError("%r object has no attribute %r"
+                         % (cls.name, name))
+
+
+_BINARY_OPS = {
+    "__add__": lambda a, b: a + b,
+    "__sub__": lambda a, b: a - b,
+    "__mul__": lambda a, b: a * b,
+    "__matmul__": lambda a, b: a @ b,
+    "__truediv__": lambda a, b: a / b,
+    "__floordiv__": lambda a, b: a // b,
+    "__mod__": lambda a, b: a % b,
+    "__pow__": lambda a, b: a ** b,
+    "__lshift__": lambda a, b: a << b,
+    "__rshift__": lambda a, b: a >> b,
+    "__and__": lambda a, b: a & b,
+    "__or__": lambda a, b: a | b,
+    "__xor__": lambda a, b: a ^ b,
+    "__divmod__": divmod,
+}
+
+
+def _host_binary(instance, name, other):
+    """A binary slot: the interpreted dunder, else the
+    payload's operation, else NotImplemented so the host tries
+    the reflected side, like CPython."""
+    result = _host_dunder(instance, name, (other,))
+    if result is not _MISSING:
+        return result
+    payload = _payload(instance)
+    if payload is not _MISSING:
+        try:
+            return _BINARY_OPS[name](payload, _unwrap(other))
+        except TypeError:
+            return NotImplemented
+    return NotImplemented
+
+
+def _host_inplace(instance, name, other):
+    """An augmented-assignment slot: the interpreted __i*__
+    dunder, else a mutable payload mutated in place (aliases
+    see it), else NotImplemented so the host falls back to
+    the binary slot and rebinds."""
+    result = _host_dunder(instance, name, (other,))
+    if result is not _MISSING:
+        return result
+    payload = _payload(instance)
+    if payload is not _MISSING and isinstance(
+            payload, (list, dict, set, bytearray)):
+        try:
+            if name == "__iadd__" and isinstance(
+                    payload, (list, bytearray)):
+                payload.extend(other if isinstance(
+                    other, (list, tuple, bytes, bytearray))
+                    else list(other))
+                return instance
+            if name == "__imul__" and isinstance(
+                    payload, (list, bytearray)):
+                payload *= _host_index_value(other)
+                return instance
+            if name == "__ior__" and isinstance(payload, dict):
+                payload.update(_unwrap(other)
+                               if _payload(other) is not _MISSING
+                               or isinstance(other, dict)
+                               else dict(other))
+                return instance
+            if isinstance(payload, set) and name in (
+                    "__ior__", "__iand__", "__isub__", "__ixor__"):
+                other_set = _unwrap(other)
+                if name == "__ior__":
+                    payload |= other_set
+                elif name == "__iand__":
+                    payload &= other_set
+                elif name == "__isub__":
+                    payload -= other_set
+                else:
+                    payload ^= other_set
+                return instance
+        except TypeError:
+            return NotImplemented
+    return NotImplemented
+
+
 class PyInstance:
     def __init__(self, cls):
         self.cls = cls
@@ -6442,26 +6987,32 @@ class PyInstance:
             return id(self) // 16
         if method is None:
             raise TypeError("unhashable type: %r" % self.cls.name)
-        return _normalize_hash(
-            _call_instance_dunder(self, method, ()))
+        return _normalize_hash(_host_call(
+            _call_instance_dunder, self, method, ()))
 
     def __eq__(self, other):
-        return _host_compare(self, "__eq__", other)
+        return _host_call(_host_compare, self, "__eq__",
+                          other)
 
     def __ne__(self, other):
-        return _host_compare(self, "__ne__", other)
+        return _host_call(_host_compare, self, "__ne__",
+                          other)
 
     def __lt__(self, other):
-        return _host_compare(self, "__lt__", other)
+        return _host_call(_host_compare, self, "__lt__",
+                          other)
 
     def __le__(self, other):
-        return _host_compare(self, "__le__", other)
+        return _host_call(_host_compare, self, "__le__",
+                          other)
 
     def __gt__(self, other):
-        return _host_compare(self, "__gt__", other)
+        return _host_call(_host_compare, self, "__gt__",
+                          other)
 
     def __ge__(self, other):
-        return _host_compare(self, "__ge__", other)
+        return _host_call(_host_compare, self, "__ge__",
+                          other)
 
     def __del__(self):
         # An interpreted __del__ runs when the host collects
@@ -6493,33 +7044,661 @@ class PyInstance:
             method(self)
 
     def __repr__(self):
+        method = self.cls.find("__repr__")
+        if method is not _MISSING:
+            result = _host_call(_call_instance_dunder, self,
+                                method, ())
+            if not isinstance(result, str):
+                raise TypeError(
+                    "__repr__ returned non-string (type %s)"
+                    % type(result).__name__)
+            return result
         if self.host_value is not _MISSING:
-            method = self.cls.find("__repr__")
-            if method is not _MISSING:
-                result = _call_instance_dunder(self, method, ())
-                if not isinstance(result, str):
-                    raise TypeError(
-                        "__repr__ returned non-string (type %s)"
-                        % type(result).__name__)
-                return result
+            if type(self.host_value) in (list, tuple, dict):
+                # Elements may be interpreted instances whose
+                # __repr__ the host container repr now reaches
+                # through this slot.
+                return repr(self.host_value)
             return _payload_text(self, repr(self.host_value))
+        if _is_group_value(self):
+            return "%s(%r, [%s])" % (
+                self.cls.name, _group_message(self),
+                ", ".join(repr(item)
+                          for item in _group_exceptions(self)))
+        if _is_exception_value(self):
+            return "%s(%s)" % (
+                self.cls.name,
+                ", ".join(repr(arg)
+                          for arg in self.dict.get("args", ())))
         return "<%s object>" % self.cls.name
 
     def __str__(self):
+        method = self.cls.find("__str__")
+        if method is not _MISSING:
+            result = _host_call(_call_instance_dunder, self,
+                                method, ())
+            if not isinstance(result, str):
+                raise TypeError(
+                    "__str__ returned non-string (type %s)"
+                    % type(result).__name__)
+            return result
+        if _is_group_value(self):
+            count = len(_group_exceptions(self))
+            return "%s (%d sub-exception%s)" % (
+                _group_message(self), count,
+                "" if count == 1 else "s")
+        if _is_exception_value(self):
+            args = self.dict.get("args", ())
+            if len(args) == 1:
+                return str(args[0])
+            if args:
+                return repr(args)
+            return ""
         if self.host_value is not _MISSING:
-            method = self.cls.find("__str__")
-            if method is not _MISSING:
-                result = _call_instance_dunder(self, method, ())
-                if not isinstance(result, str):
-                    raise TypeError(
-                        "__str__ returned non-string (type %s)"
-                        % type(result).__name__)
-                return result
-            if not isinstance(self.host_value, str) and \
-                    self.cls.find("__repr__") is not _MISSING:
+            if isinstance(self.host_value, str):
+                return self.host_value
+            if self.cls.find("__repr__") is not _MISSING:
                 return repr(self)
             return str(self.host_value)
         return repr(self)
+
+
+    # Host protocol slots: delegate to the interpreted class
+    # so host library code sees the object CPython would see
+    # (see _host_dunder).  Internal interpreter paths use
+    # their own helpers and keep _Raise semantics; these slots
+    # are the boundary to real host code.
+
+    def __bool__(self):
+        return _host_call(_dunder_truthy, self)
+
+    def __len__(self):
+        result = _host_dunder(self, "__len__")
+        if result is not _MISSING:
+            return _validate_len(result)
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return len(payload)
+            except TypeError:
+                pass
+        raise TypeError("object of type %r has no len()"
+                        % self.cls.name)
+
+    def __iter__(self):
+        result = _host_dunder(self, "__iter__")
+        if result is not _MISSING:
+            return _host_iterator(result, self)
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return iter(payload)
+            except TypeError:
+                pass
+        if self.cls.find("__getitem__") is not _MISSING:
+            return _SequenceIterator(self)
+        raise TypeError("%r object is not iterable"
+                        % self.cls.name)
+
+    def __next__(self):
+        result = _host_dunder(self, "__next__")
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING and any(
+                "__next__" in klass.__dict__
+                for klass in type(payload).__mro__):
+            return next(payload)
+        raise TypeError("%r object is not an iterator"
+                        % self.cls.name)
+
+    def __contains__(self, item):
+        result = _host_dunder(self, "__contains__", (item,))
+        if result is not _MISSING:
+            return _host_call(_dunder_truthy, result)
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                if isinstance(payload, (str, bytes, bytearray)):
+                    item = _unwrap(item)
+                return item in payload
+            except TypeError:
+                raise TypeError(
+                    "argument of type %r is not iterable"
+                    % self.cls.name)
+        if self.cls.find("__iter__") is not _MISSING or \
+                self.cls.find("__getitem__") is not _MISSING:
+            for element in self:
+                if element is item or element == item:
+                    return True
+            return False
+        raise TypeError("argument of type %r is not iterable"
+                        % self.cls.name)
+
+    def __getitem__(self, key):
+        result = _host_dunder(self, "__getitem__", (key,))
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return payload[_host_index_key(payload, key)]
+            except KeyError:
+                missing = self.cls.find("__missing__")
+                if missing is not _MISSING and \
+                        isinstance(payload, dict):
+                    return _host_call(_call_instance_dunder,
+                                      self, missing, (key,))
+                raise
+        raise TypeError("%r object is not subscriptable"
+                        % self.cls.name)
+
+    def __setitem__(self, key, value):
+        result = _host_dunder(self, "__setitem__", (key, value))
+        if result is not _MISSING:
+            return
+        payload = _payload(self)
+        if payload is not _MISSING:
+            payload[_host_index_key(payload, key)] = value
+            return
+        raise TypeError("%r object does not support item "
+                        "assignment" % self.cls.name)
+
+    def __delitem__(self, key):
+        result = _host_dunder(self, "__delitem__", (key,))
+        if result is not _MISSING:
+            return
+        payload = _payload(self)
+        if payload is not _MISSING:
+            del payload[_host_index_key(payload, key)]
+            return
+        raise TypeError("%r object does not support item "
+                        "deletion" % self.cls.name)
+
+    def __call__(self, *args, **kwargs):
+        result = _host_dunder(self, "__call__", args, kwargs)
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING and callable(payload):
+            return payload(*args, **kwargs)
+        raise TypeError("%r object is not callable"
+                        % self.cls.name)
+
+    def __index__(self):
+        result = _host_dunder(self, "__index__")
+        if result is not _MISSING:
+            return _validate_index(result)
+        payload = _payload(self)
+        if payload is not _MISSING and isinstance(payload, int):
+            return int(payload)
+        raise TypeError(
+            "%r object cannot be interpreted as an integer"
+            % self.cls.name)
+
+    def __int__(self):
+        result = _host_dunder(self, "__int__")
+        if result is not _MISSING:
+            result = _unwrap(result)
+            if not isinstance(result, int):
+                raise TypeError("__int__ returned non-int "
+                                "(type %s)"
+                                % type(result).__name__)
+            return int(result)
+        if self.cls.find("__index__") is not _MISSING:
+            return self.__index__()
+        result = _host_dunder(self, "__trunc__")
+        if result is not _MISSING:
+            return int(_unwrap(result))
+        payload = _payload(self)
+        if payload is not _MISSING and isinstance(
+                payload, (int, float)):
+            return int(payload)
+        raise TypeError(
+            "int() argument must be a string, a bytes-like "
+            "object or a real number, not %r" % self.cls.name)
+
+    def __float__(self):
+        result = _host_dunder(self, "__float__")
+        if result is not _MISSING:
+            result = _unwrap(result)
+            if not isinstance(result, (int, float)):
+                raise TypeError("%s.__float__ returned "
+                                "non-float (type %s)"
+                                % (self.cls.name,
+                                   type(result).__name__))
+            return float(result)
+        if self.cls.find("__index__") is not _MISSING:
+            return float(self.__index__())
+        payload = _payload(self)
+        if payload is not _MISSING and isinstance(
+                payload, (int, float)):
+            return float(payload)
+        raise TypeError(
+            "float() argument must be a string or a real "
+            "number, not %r" % self.cls.name)
+
+    def __complex__(self):
+        result = _host_dunder(self, "__complex__")
+        if result is not _MISSING:
+            result = _unwrap(result)
+            if not isinstance(result, (int, float, complex)):
+                raise TypeError("__complex__ returned "
+                                "non-complex (type %s)"
+                                % type(result).__name__)
+            return complex(result)
+        if self.cls.find("__float__") is not _MISSING or \
+                self.cls.find("__index__") is not _MISSING:
+            return complex(self.__float__())
+        payload = _payload(self)
+        if payload is not _MISSING and isinstance(
+                payload, (int, float, complex)):
+            return complex(payload)
+        raise TypeError(
+            "complex() first argument must be a string or a "
+            "number, not %r" % self.cls.name)
+
+    def __format__(self, spec=""):
+        result = _host_dunder(self, "__format__", (spec,))
+        if result is not _MISSING:
+            if not isinstance(result, str):
+                raise TypeError("__format__ must return a str, "
+                                "not %s" % type(result).__name__)
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING:
+            return format(payload, spec)
+        if not spec:
+            return str(self)
+        raise TypeError("unsupported format string passed to "
+                        "%s.__format__" % self.cls.name)
+
+    def __reversed__(self):
+        result = _host_dunder(self, "__reversed__")
+        if result is not _MISSING:
+            return _host_iterator(result, self)
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return reversed(payload)
+            except TypeError:
+                pass
+        if self.cls.find("__len__") is not _MISSING and \
+                self.cls.find("__getitem__") is not _MISSING:
+            length = len(self)
+            return (self[index]
+                    for index in range(length - 1, -1, -1))
+        raise TypeError("%r object is not reversible"
+                        % self.cls.name)
+
+    def __enter__(self):
+        result = _host_dunder(self, "__enter__")
+        if result is _MISSING:
+            raise AttributeError("__enter__")
+        return result
+
+    def __exit__(self, *args):
+        result = _host_dunder(self, "__exit__", args)
+        if result is _MISSING:
+            raise AttributeError("__exit__")
+        return _host_call(_dunder_truthy, result)
+
+    def __aenter__(self):
+        result = _host_dunder(self, "__aenter__")
+        if result is _MISSING:
+            raise AttributeError("__aenter__")
+        return result
+
+    def __aexit__(self, *args):
+        result = _host_dunder(self, "__aexit__", args)
+        if result is _MISSING:
+            raise AttributeError("__aexit__")
+        return result
+
+    def __await__(self):
+        result = _host_dunder(self, "__await__")
+        if result is _MISSING:
+            raise TypeError(
+                "object %s can't be used in 'await' expression"
+                % self.cls.name)
+        return _host_iterator(result, self)
+
+    def __aiter__(self):
+        result = _host_dunder(self, "__aiter__")
+        if result is _MISSING:
+            raise TypeError(
+                "'async for' requires an object with __aiter__ "
+                "method, got %s" % self.cls.name)
+        return result
+
+    def __anext__(self):
+        result = _host_dunder(self, "__anext__")
+        if result is _MISSING:
+            raise TypeError(
+                "%r object is not an async iterator"
+                % self.cls.name)
+        return result
+
+    def __round__(self, ndigits=None):
+        if ndigits is None:
+            result = _host_dunder(self, "__round__")
+        else:
+            result = _host_dunder(self, "__round__", (ndigits,))
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING and isinstance(
+                payload, (int, float)):
+            return round(payload) if ndigits is None else \
+                round(payload, ndigits)
+        raise TypeError("type %s doesn't define __round__ method"
+                        % self.cls.name)
+
+    def __trunc__(self):
+        result = _host_dunder(self, "__trunc__")
+        if result is not _MISSING:
+            return result
+        raise TypeError("type %s doesn't define __trunc__ method"
+                        % self.cls.name)
+
+    def __floor__(self):
+        result = _host_dunder(self, "__floor__")
+        if result is not _MISSING:
+            return result
+        raise TypeError("type %s doesn't define __floor__ method"
+                        % self.cls.name)
+
+    def __ceil__(self):
+        result = _host_dunder(self, "__ceil__")
+        if result is not _MISSING:
+            return result
+        raise TypeError("type %s doesn't define __ceil__ method"
+                        % self.cls.name)
+
+    # Binary / reflected / inplace / unary arithmetic slots.
+    def __add__(self, other):
+        return _host_binary(self, "__add__", other)
+
+    def __radd__(self, other):
+        return _host_binary(self, "__radd__", other)
+
+    def __sub__(self, other):
+        return _host_binary(self, "__sub__", other)
+
+    def __rsub__(self, other):
+        return _host_binary(self, "__rsub__", other)
+
+    def __mul__(self, other):
+        return _host_binary(self, "__mul__", other)
+
+    def __rmul__(self, other):
+        return _host_binary(self, "__rmul__", other)
+
+    def __matmul__(self, other):
+        return _host_binary(self, "__matmul__", other)
+
+    def __rmatmul__(self, other):
+        return _host_binary(self, "__rmatmul__", other)
+
+    def __truediv__(self, other):
+        return _host_binary(self, "__truediv__", other)
+
+    def __rtruediv__(self, other):
+        return _host_binary(self, "__rtruediv__", other)
+
+    def __floordiv__(self, other):
+        return _host_binary(self, "__floordiv__", other)
+
+    def __rfloordiv__(self, other):
+        return _host_binary(self, "__rfloordiv__", other)
+
+    def __mod__(self, other):
+        return _host_binary(self, "__mod__", other)
+
+    def __rmod__(self, other):
+        return _host_binary(self, "__rmod__", other)
+
+    def __pow__(self, other, mod=None):
+        if mod is None:
+            return _host_binary(self, "__pow__", other)
+        result = _host_dunder(self, "__pow__", (other, mod))
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return pow(payload, _unwrap(other),
+                           _unwrap(mod))
+            except TypeError:
+                return NotImplemented
+        return NotImplemented
+
+    def __rpow__(self, other):
+        return _host_binary(self, "__rpow__", other)
+
+    def __lshift__(self, other):
+        return _host_binary(self, "__lshift__", other)
+
+    def __rlshift__(self, other):
+        return _host_binary(self, "__rlshift__", other)
+
+    def __rshift__(self, other):
+        return _host_binary(self, "__rshift__", other)
+
+    def __rrshift__(self, other):
+        return _host_binary(self, "__rrshift__", other)
+
+    def __and__(self, other):
+        return _host_binary(self, "__and__", other)
+
+    def __rand__(self, other):
+        return _host_binary(self, "__rand__", other)
+
+    def __or__(self, other):
+        return _host_binary(self, "__or__", other)
+
+    def __ror__(self, other):
+        return _host_binary(self, "__ror__", other)
+
+    def __xor__(self, other):
+        return _host_binary(self, "__xor__", other)
+
+    def __rxor__(self, other):
+        return _host_binary(self, "__rxor__", other)
+
+    def __divmod__(self, other):
+        return _host_binary(self, "__divmod__", other)
+
+    def __rdivmod__(self, other):
+        return _host_binary(self, "__rdivmod__", other)
+
+    def __iadd__(self, other):
+        return _host_inplace(self, "__iadd__", other)
+
+    def __isub__(self, other):
+        return _host_inplace(self, "__isub__", other)
+
+    def __imul__(self, other):
+        return _host_inplace(self, "__imul__", other)
+
+    def __imatmul__(self, other):
+        return _host_inplace(self, "__imatmul__", other)
+
+    def __itruediv__(self, other):
+        return _host_inplace(self, "__itruediv__", other)
+
+    def __ifloordiv__(self, other):
+        return _host_inplace(self, "__ifloordiv__", other)
+
+    def __imod__(self, other):
+        return _host_inplace(self, "__imod__", other)
+
+    def __ipow__(self, other):
+        return _host_inplace(self, "__ipow__", other)
+
+    def __ilshift__(self, other):
+        return _host_inplace(self, "__ilshift__", other)
+
+    def __irshift__(self, other):
+        return _host_inplace(self, "__irshift__", other)
+
+    def __iand__(self, other):
+        return _host_inplace(self, "__iand__", other)
+
+    def __ior__(self, other):
+        return _host_inplace(self, "__ior__", other)
+
+    def __ixor__(self, other):
+        return _host_inplace(self, "__ixor__", other)
+
+    def _host_unary(self, name, op, payload_op):
+        result = _host_dunder(self, name)
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return payload_op(payload)
+            except TypeError:
+                pass
+        raise TypeError("bad operand type for unary %s: %r"
+                        % (op, self.cls.name))
+
+    def __neg__(self):
+        return self._host_unary("__neg__", "-", lambda v: -v)
+
+    def __pos__(self):
+        return self._host_unary("__pos__", "+", lambda v: +v)
+
+    def __invert__(self):
+        return self._host_unary("__invert__", "~", lambda v: ~v)
+
+    def __abs__(self):
+        result = _host_dunder(self, "__abs__")
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return abs(payload)
+            except TypeError:
+                pass
+        raise TypeError("bad operand type for abs(): %r"
+                        % self.cls.name)
+
+    # Host attribute access.  Names the interpreter itself
+    # parks on the instance (_pyro*) and its own fields stay
+    # host attributes, never user attributes.
+    def __getattr__(self, name):
+        if name.startswith("_pyro"):
+            raise AttributeError(name)
+        try:
+            cls = object.__getattribute__(self, "cls")
+        except AttributeError:
+            raise AttributeError(name)
+        hook = cls.find("__getattribute__")
+        if hook is not _MISSING and not isinstance(
+                hook, types.FunctionType):
+            try:
+                return _host_call(_call_instance_dunder, self,
+                                  hook, (name,))
+            except AttributeError:
+                getattr_hook = cls.find("__getattr__")
+                if getattr_hook is _MISSING:
+                    raise
+                return _host_call(_call_instance_dunder, self,
+                                  getattr_hook, (name,))
+        try:
+            return _host_get_attr(self, name)
+        except AttributeError:
+            getattr_hook = cls.find("__getattr__")
+            if getattr_hook is _MISSING:
+                raise
+            return _host_call(_call_instance_dunder, self,
+                              getattr_hook, (name,))
+
+    def __setattr__(self, name, value):
+        if name.startswith("_pyro") or name in (
+                "cls", "dict", "slot_values", "host_value"):
+            object.__setattr__(self, name, value)
+            return
+        cls = object.__getattribute__(self, "cls")
+        hook = cls.find("__setattr__")
+        if hook is not _MISSING and not isinstance(
+                hook, types.FunctionType):
+            _host_call(_call_instance_dunder, self, hook,
+                       (name, value))
+            return
+        class_value = cls.find(name)
+        if isinstance(class_value, _Property):
+            if class_value.fset is None:
+                raise AttributeError("can't set attribute")
+            _host_call(_call_bound_dunder, class_value.fset,
+                       (self, value))
+            return
+        if class_value is not _MISSING and \
+                _is_host_data_descriptor(class_value):
+            if isinstance(class_value, PyInstance):
+                method = class_value.cls.find("__set__")
+                if method is not _MISSING:
+                    _host_call(_call_instance_dunder,
+                               class_value, method,
+                               (self, value))
+                    return
+            else:
+                setter = getattr(class_value, "__set__", None)
+                if setter is not None:
+                    _host_call(setter, self, value)
+                    return
+        if name in ("message", "exceptions") and \
+                _is_group_value(self):
+            raise AttributeError("readonly attribute")
+        if not cls.has_dict and name not in cls.all_slots():
+            raise AttributeError("%r object has no attribute %r"
+                                 % (cls.name, name))
+        self.dict[name] = value
+
+    def __delattr__(self, name):
+        if name.startswith("_pyro") or name in (
+                "cls", "dict", "slot_values", "host_value"):
+            object.__delattr__(self, name)
+            return
+        cls = object.__getattribute__(self, "cls")
+        hook = cls.find("__delattr__")
+        if hook is not _MISSING and not isinstance(
+                hook, types.FunctionType):
+            _host_call(_call_instance_dunder, self, hook,
+                       (name,))
+            return
+        class_value = cls.find(name)
+        if isinstance(class_value, _Property):
+            if class_value.fdel is None:
+                raise AttributeError("can't delete attribute")
+            _host_call(_call_bound_dunder, class_value.fdel,
+                       (self,))
+            return
+        if class_value is not _MISSING and \
+                _is_host_data_descriptor(class_value):
+            if isinstance(class_value, PyInstance):
+                method = class_value.cls.find("__delete__")
+                if method is not _MISSING:
+                    _host_call(_call_instance_dunder,
+                               class_value, method, (self,))
+                    return
+            else:
+                deleter = getattr(class_value, "__delete__",
+                                  None)
+                if deleter is not None:
+                    _host_call(deleter, self)
+                    return
+        if name in self.dict:
+            del self.dict[name]
+            return
+        if name in self.slot_values:
+            del self.slot_values[name]
+            return
+        raise AttributeError("%r object has no attribute %r"
+                             % (cls.name, name))
 
 
 class PyModule:
@@ -6607,7 +7786,7 @@ class _GeneratedMethod:
         return _BoundGeneratedMethod(self, instance)
 
     def __call__(self, *args, **kwargs):
-        return self.func(*args, **kwargs)
+        return _host_call(self.func, *args, **kwargs)
 
     def __repr__(self):
         return "<function %s>" % self.name
@@ -6628,7 +7807,8 @@ class _BoundGeneratedMethod:
         self.__qualname__ = method.__qualname__
 
     def __call__(self, *args, **kwargs):
-        return self.method.func(self.__self__, *args, **kwargs)
+        return _host_call(self.method.func, self.__self__,
+                          *args, **kwargs)
 
     def __repr__(self):
         return "<bound method %s of %r>" % (
@@ -7110,6 +8290,12 @@ class Interpreter:
             return value.func
         if isinstance(value, _ClassMethod):
             return _BoundClassMethod(self, value.func, cls)
+        if isinstance(value, types.FunctionType):
+            return types.MethodType(value, cls)
+        if isinstance(value, classmethod):
+            return types.MethodType(value.__func__, cls)
+        if isinstance(value, staticmethod):
+            return value.__func__
         get = self._descriptor_method(value, "__get__")
         if get is not None:
             return self.call_value(get, [None, cls], {}, None)
@@ -7220,6 +8406,7 @@ class Interpreter:
                           is_metaclass=is_metaclass)
         except (ValueError, TypeError) as exc:
             raise _Raise(exc)
+        cls._interp = self
         for attr_name, value in list(cls.namespace.items()):
             self._call_set_name(cls, attr_name, value, node)
         seen_hooks = set()
@@ -10004,6 +11191,17 @@ class Interpreter:
             self.error("TypeError: %r object is not callable"
                        % func.cls.name, node)
         if callable(func):
+            register_owner = getattr(func, "__self__", None)
+            if getattr(func, "__name__", None) == "register" and \
+                    isinstance(register_owner, type) and \
+                    isinstance(register_owner,
+                               type(collections.abc.Iterable)) and \
+                    len(args) == 1 and \
+                    isinstance(args[0], PyClass) and not kwargs:
+                # ABCMeta.register only takes real classes; an
+                # interpreted class registers in our registry,
+                # which isinstance/issubclass consult.
+                return _abc_register(register_owner, args[0])
             if isinstance(func, type) or (
                     isinstance(func, types.BuiltinFunctionType)
                     and isinstance(getattr(func, "__self__", None),
@@ -10036,7 +11234,12 @@ class Interpreter:
                 raise
             except Exception as exc:
                 self._note_raised(exc)
-                wrapped = _Raise(exc)
+                # A converted StopIteration/GeneratorExit
+                # subclass comes back as the original
+                # interpreted exception.
+                original = getattr(exc, "_pyro_original", None)
+                wrapped = _Raise(original if original is not None
+                                 else exc)
                 wrapped.pyro_frames = getattr(exc, "pyro_frames", None)
                 raise wrapped
         self.error("TypeError: %r object is not callable"
@@ -10089,6 +11292,8 @@ class Interpreter:
                                "return None", node)
             return instance
         abstract = cls.lookup("__abstractmethods__")
+        if abstract is None:
+            abstract = cls.abstract_methods()
         if abstract:
             names = sorted(abstract)
             if len(names) == 1:
@@ -10204,6 +11409,15 @@ class Interpreter:
             return value.func
         if isinstance(value, _ClassMethod):
             return _BoundClassMethod(self, value.func, instance.cls)
+        if isinstance(value, types.FunctionType):
+            # A plain host function inherited from a host base
+            # (an ABC mixin, a library base class) binds like a
+            # function defined in the class body.
+            return types.MethodType(value, instance)
+        if isinstance(value, classmethod):
+            return types.MethodType(value.__func__, instance.cls)
+        if isinstance(value, staticmethod):
+            return value.__func__
         return value
 
 
@@ -10930,6 +12144,14 @@ class Interpreter:
                 else:
                     current ^= other
                 return current
+            inplace = "__i" + _BINOP_DUNDERS[op][2:]
+            for klass in type(current).__mro__:
+                method = klass.__dict__.get(inplace)
+                if isinstance(method, types.FunctionType):
+                    # A host mixin __iadd__/... (MutableSequence
+                    # +=, MutableSet |=) on a host-built
+                    # instance.
+                    return method(current, value)
         except _Raise:
             raise
         except Exception as exc:
@@ -11983,6 +13205,12 @@ class Interpreter:
                 return obj.namespace["__parameters__"]
             self.error("AttributeError: type object %r has no "
                        "attribute '__parameters__'" % obj.name, node)
+        if name == "__abstractmethods__" and \
+                obj.find(name) is _MISSING and any(
+                    isinstance(cls, type) and
+                    "__abstractmethods__" in cls.__dict__
+                    for cls in obj._full_mro):
+            return obj.abstract_methods()
         meta_value = _MISSING
         if obj.metaclass is not None:
             meta_value = obj.metaclass.find(name)
@@ -16504,8 +17732,8 @@ class _BoundClassMethod:
             else getattr(func, "__qualname__", self.__name__)
 
     def __call__(self, *args, **kwargs):
-        return self.interp.call_value(self.func, [self.cls] + list(args),
-                                      kwargs, None)
+        return _host_call(self.interp.call_value, self.func,
+                          [self.cls] + list(args), kwargs, None)
 
     def __repr__(self):
         return "<bound method %s of %r>" % (
@@ -16584,6 +17812,82 @@ class _PyIterator:
                         raise stop
                     raise
         _raise_value(exc)
+
+
+# -- collections.abc virtual subclasses -------------------------------------
+# An interpreted class cannot be registered with a host ABC
+# (ABCMeta.register only takes real classes) and the host
+# __subclasshook__ cannot see its methods, so registration and
+# the subclasshook checks are kept here, keyed by the ABC.
+# Registration propagates to the ABC's superclasses and to
+# subclasses of the registered class, like CPython.
+
+_ABC_REGISTRY = {}
+
+_ABC_HOOK_REQUIREMENTS = {
+    "Iterable": ("__iter__",),
+    "Iterator": ("__iter__", "__next__"),
+    "Sized": ("__len__",),
+    "Container": ("__contains__",),
+    "Callable": ("__call__",),
+    "Awaitable": ("__await__",),
+    "AsyncIterable": ("__aiter__",),
+    "AsyncIterator": ("__aiter__", "__anext__"),
+    "Buffer": ("__buffer__",),
+}
+
+
+def _abc_register(abc, cls):
+    entry = _ABC_REGISTRY.setdefault(id(abc), (abc, []))
+    if not any(registered is cls for registered in entry[1]):
+        entry[1].append(cls)
+    return cls
+
+
+def _abc_is_registered(abc, cls):
+    """True when cls (or a base of it) was registered with abc
+    or with a subclass of abc."""
+    for registered_abc, classes in _ABC_REGISTRY.values():
+        if not (isinstance(registered_abc, type) and
+                isinstance(abc, type) and
+                issubclass(registered_abc, abc)):
+            continue
+        for registered in classes:
+            if registered is cls:
+                return True
+            if isinstance(cls, PyClass) and \
+                    isinstance(registered, PyClass) and \
+                    cls.is_subclass_of(registered):
+                return True
+    return False
+
+
+def _abc_hook_matches(abc, cls):
+    """The __subclasshook__ verdict for an interpreted class:
+    Hashable is about __hash__ not being None, the rest about
+    the required methods being defined (not None)."""
+    if not isinstance(abc, type) or \
+            abc.__module__ != "collections.abc":
+        return False
+    if abc.__qualname__ == "Hashable":
+        return cls.find("__hash__") is not None
+    requirements = _ABC_HOOK_REQUIREMENTS.get(abc.__qualname__)
+    if requirements is None:
+        return False
+    return all(cls.find(name) is not _MISSING and
+               cls.find(name) is not None
+               for name in requirements)
+
+
+def _abc_class_matches(abc, cls):
+    """issubclass(cls, abc) for an interpreted cls and a host
+    ABC: a real base, a registration, or the subclasshook."""
+    for klass in cls._full_mro:
+        if isinstance(klass, type) and isinstance(abc, type) and \
+                issubclass(klass, abc):
+            return True
+    return _abc_is_registered(abc, cls) or \
+        _abc_hook_matches(abc, cls)
 
 
 # --------------------------------------------------------------------------
@@ -16686,11 +17990,13 @@ def make_builtins(interp):
         if isinstance(value, PyInstance) and isinstance(cls, type):
             if cls is object:
                 return True
-            for klass in value.cls._full_mro:
-                if isinstance(klass, type) and issubclass(klass, cls):
-                    return True
-            return False
+            # A host ABC matches through a real base, a
+            # registration, or its __subclasshook__ seeing the
+            # interpreted class's methods.
+            return _abc_class_matches(cls, value.cls)
         if isinstance(value, PyClass) and isinstance(cls, type):
+            if cls is collections.abc.Callable:
+                return True
             return cls is object or cls is type
         if isinstance(cls, type):
             return isinstance(value, cls)
@@ -16729,10 +18035,7 @@ def make_builtins(interp):
         if isinstance(cls, PyClass) and isinstance(base, type):
             if base is object:
                 return True
-            for klass in cls._full_mro:
-                if isinstance(klass, type) and issubclass(klass, base):
-                    return True
-            return False
+            return _abc_class_matches(base, cls)
         if isinstance(cls, type) and isinstance(base, type):
             return issubclass(cls, base)
         return False
@@ -16936,6 +18239,12 @@ def make_builtins(interp):
                 interp._dict_update(result, source, None)
             elif isinstance(source, dict):
                 result.update(source)
+            elif hasattr(source, "keys"):
+                # A host mapping (an ABCMeta-built Mapping
+                # subclass instance): the keys() protocol,
+                # like CPython's dict().
+                for key in source.keys():
+                    result[key] = source[key]
             else:
                 for key, value in _items(source):
                     result[key] = value

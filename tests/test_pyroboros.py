@@ -5943,6 +5943,276 @@ class B(metaclass=Meta, __opt=1):
     __x = 1
 print(B._B__x)
 """,
+    # Host protocol delegation: library code sees interpreted
+    # objects the way CPython would (itertools, operator,
+    # contextlib, functools), and exceptions raised in
+    # interpreted code reach host except clauses as themselves.
+    """
+import itertools, operator
+class Bag:
+    def __init__(self, items): self.items = items
+    def __iter__(self): return iter(self.items)
+    def __len__(self): return len(self.items)
+    def __contains__(self, x): return x in self.items
+    def __getitem__(self, i): return self.items[i]
+bag = Bag([3, 1, 2])
+print(list(itertools.chain(bag, [4])), sum(bag),
+      list(itertools.accumulate(bag)))
+print(operator.length_hint(bag), operator.contains(bag, 1),
+      operator.itemgetter(0)(bag), operator.truth(Bag([])))
+class Seq:
+    def __getitem__(self, i):
+        if i >= 3: raise IndexError
+        return i * 10
+print(list(itertools.chain(Seq(), [99])), list(Seq()))
+class Counter:
+    def __init__(self): self.n = 0
+    def __iter__(self): return self
+    def __next__(self):
+        self.n += 1
+        if self.n > 3: raise StopIteration
+        return self.n
+print(list(itertools.islice(Counter(), 2)), list(Counter()))
+""",
+    """
+import operator, functools
+class Vec:
+    def __init__(self, v): self.v = v
+    def __add__(self, o): return Vec(self.v + o.v)
+    def __radd__(self, o): return Vec(o + self.v)
+    def __mul__(self, n): return Vec(self.v * n)
+    def __neg__(self): return Vec(-self.v)
+    def __call__(self, x): return self.v + x
+    def __repr__(self): return 'Vec(%d)' % self.v
+print(operator.add(Vec(1), Vec(2)), operator.add(10, Vec(2)),
+      operator.mul(Vec(3), 4), operator.neg(Vec(5)))
+print(sum([Vec(1), Vec(2)]), list(map(Vec(100), [1, 2])))
+print(functools.partial(Vec(7))(3))
+class Named:
+    x = 10
+    def __init__(self): self.y = 20
+    def greet(self, who): return 'hi ' + who
+print(operator.attrgetter('x')(Named()),
+      operator.attrgetter('y')(Named()),
+      operator.methodcaller('greet', 'bob')(Named()))
+print(operator.attrgetter('x')(Named), Named.__name__)
+print(list(map(Named, [])),
+      functools.partial(Named)().y)
+""",
+    """
+import collections.abc as abc
+class It:
+    def __iter__(self): return iter([])
+class Sized:
+    def __len__(self): return 0
+class Both(It):
+    def __next__(self): raise StopIteration
+class Plain: pass
+class Eq:
+    def __eq__(self, o): return True
+class Callable:
+    def __call__(self): pass
+class Awaitable:
+    def __await__(self): yield
+print(isinstance(It(), abc.Iterable),
+      isinstance(Sized(), abc.Sized),
+      isinstance(Both(), abc.Iterator),
+      isinstance(Plain(), abc.Iterable),
+      isinstance(Plain(), abc.Sized),
+      isinstance(Plain(), abc.Hashable),
+      isinstance(Eq(), abc.Hashable),
+      isinstance(Callable(), abc.Callable),
+      isinstance(Awaitable(), abc.Awaitable))
+print(issubclass(It, abc.Iterable),
+      issubclass(Plain, abc.Iterable),
+      isinstance(It, abc.Callable))
+class Registered: pass
+abc.Sequence.register(Registered)
+class Sub(Registered): pass
+print(isinstance(Registered(), abc.Sequence),
+      isinstance(Registered(), abc.Sized),
+      isinstance(Sub(), abc.Sequence),
+      issubclass(Registered, abc.Iterable))
+@abc.Container.register
+class Box: pass
+print(isinstance(Box(), abc.Container))
+""",
+    """
+import collections.abc as abc
+class Mapping(abc.Mapping):
+    def __init__(self, data): self.data = data
+    def __getitem__(self, k): return self.data[k]
+    def __iter__(self): return iter(self.data)
+    def __len__(self): return len(self.data)
+m = Mapping({'x': 1, 'y': 2})
+print(m.get('x'), m.get('z', 9), list(m.keys()),
+      list(m.items()), 'x' in m)
+print(m == Mapping({'x': 1, 'y': 2}), m == {'x': 1, 'y': 2},
+      dict(m), {**m})
+print(isinstance(m, abc.Mapping), isinstance(m, abc.Iterable))
+class Sequence(abc.Sequence):
+    def __len__(self): return 3
+    def __getitem__(self, i):
+        if i >= 3 or i < -3: raise IndexError
+        return [10, 20, 30][i]
+s = Sequence()
+print(list(s), s.index(20), s.count(10), 20 in s,
+      list(reversed(s)))
+class Set(abc.Set):
+    def __contains__(self, x): return x in (1, 2)
+    def __iter__(self): return iter([1, 2])
+    def __len__(self): return 2
+st = Set()
+print(st == {1, 2}, st < {1, 2, 3}, st <= {1, 2},
+      st.isdisjoint([9]))
+try:
+    hash(st)
+except TypeError as e:
+    print(e)
+""",
+    """
+import collections.abc as abc
+class MutableSequence(abc.MutableSequence):
+    def __init__(self): self.data = [1, 2]
+    def __len__(self): return len(self.data)
+    def __getitem__(self, i): return self.data[i]
+    def __setitem__(self, i, v): self.data[i] = v
+    def __delitem__(self, i): del self.data[i]
+    def insert(self, i, v): self.data.insert(i, v)
+s = MutableSequence()
+s.append(3); s.extend([4]); s += [5]
+print(list(s), s.pop(), list(s))
+s.remove(2); s.reverse()
+print(list(s), s.index(3))
+class MutableMapping(abc.MutableMapping):
+    def __init__(self): self.data = {}
+    def __getitem__(self, k): return self.data[k]
+    def __setitem__(self, k, v): self.data[k] = v
+    def __delitem__(self, k): del self.data[k]
+    def __iter__(self): return iter(self.data)
+    def __len__(self): return len(self.data)
+m = MutableMapping()
+m['a'] = 1; m.update(b=2)
+print(dict(m), m.pop('a'), m.setdefault('c', 3), dict(m))
+class MutableSet(abc.MutableSet):
+    def __init__(self): self.data = set()
+    def __contains__(self, x): return x in self.data
+    def __iter__(self): return iter(self.data)
+    def __len__(self): return len(self.data)
+    def add(self, x): self.data.add(x)
+    def discard(self, x): self.data.discard(x)
+st = MutableSet()
+st.add(1); st |= {2, 3}
+print(sorted(st))
+st.remove(2)
+print(sorted(st), st.pop() in (1, 3), sorted(st))
+""",
+    """
+import contextlib
+def boom():
+    raise ValueError('bad')
+with contextlib.suppress(ValueError):
+    boom()
+print('suppressed')
+class Resource:
+    def __enter__(self):
+        print('enter')
+        return 5
+    def __exit__(self, *args):
+        print('exit', args[0].__name__)
+        return True
+with contextlib.ExitStack() as stack:
+    print(stack.enter_context(Resource()))
+    raise KeyError('k')
+print('after')
+@contextlib.contextmanager
+def managed():
+    print('in')
+    yield 7
+    print('out')
+with managed() as value:
+    print(value)
+""",
+    """
+import pprint, operator
+class C:
+    def __repr__(self): return 'see'
+    def __str__(self): return 'ess'
+print([C()], {'k': C()}, pprint.pformat([C()]))
+print(str(C()), format(C()), '{}'.format(C()))
+class Idx:
+    def __index__(self): return 2
+print([10, 20, 30][Idx()], list(range(Idx())),
+      operator.index(Idx()))
+class Num:
+    def __int__(self): return 42
+    def __float__(self): return 1.5
+    def __complex__(self): return 2 + 3j
+print(int(Num()), float(Num()), complex(Num()))
+class Fmt:
+    def __format__(self, spec): return 'fmt[' + spec + ']'
+print(format(Fmt(), '>5'), '{:x}'.format(Fmt()))
+class Dyn:
+    def __getattr__(self, name): return 'dyn:' + name
+print(operator.attrgetter('anything')(Dyn()))
+""",
+    """
+# A host base class's mixin methods are inherited, and a
+# subclass of an interpreted class still registers / matches
+# ABC hooks through its own methods.
+import collections.abc as abc
+class Base(abc.Sequence):
+    def __len__(self): return 2
+    def __getitem__(self, i):
+        if i >= 2: raise IndexError
+        return i + 1
+class Derived(Base):
+    pass
+d = Derived()
+print(list(d), d.index(2), isinstance(d, abc.Sequence))
+try:
+    class Incomplete(abc.Sequence):
+        pass
+    Incomplete()
+except TypeError as e:
+    print(e)
+class WithInit(abc.Mapping):
+    def __init__(self): self.data = {'a': 1}
+    def __getitem__(self, k): return self.data[k]
+    def __iter__(self): return iter(self.data)
+    def __len__(self): return 1
+print(WithInit().get('a'), WithInit().get('b', 'none'))
+""",
+    """
+# Exceptions from interpreted callbacks reach host library
+# except clauses; sorted/heapq/min/max compare through the
+# interpreted dunders.
+import heapq
+class Item:
+    def __init__(self, v): self.v = v
+    def __lt__(self, o): return self.v < o.v
+    def __repr__(self): return 'Item(%d)' % self.v
+items = [Item(3), Item(1), Item(2)]
+print(sorted(items), min(items), max(items))
+heapq.heapify(items)
+print(heapq.heappop(items), heapq.heappop(items))
+def key(item):
+    if item.v == 2:
+        raise ValueError('two')
+    return item.v
+try:
+    sorted([Item(1), Item(2)], key=key)
+except ValueError as e:
+    print('caught', e)
+import itertools
+def gen():
+    yield 1
+    raise RuntimeError('gen boom')
+try:
+    list(itertools.chain(gen(), [2]))
+except RuntimeError as e:
+    print('caught', e)
+""",
 ]
 
 
