@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.34.0
+## What works in v0.35.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -408,8 +408,36 @@ python3 pyroboros.py examples/demo.py
   methods, modules and the `staticmethod`/`classmethod`/
   `property` descriptors. Functions also expose
   `__code__` (`co_name`, `co_varnames`, arg counts,
-  `co_filename`, `co_freevars`, ...), `__globals__`,
-  `__closure__` cells and `__get__`
+  `co_filename`, `co_freevars`, `co_names`, ...),
+  `__globals__`, `__closure__` cells and `__get__`
+- Interpreted frame objects: `inspect.currentframe()`,
+  `inspect.stack()`/`trace()`/`getouterframes()`/
+  `getinnerframes()`/`getframeinfo()`/`getargvalues()`/
+  `getclosurevars()`, `sys._getframe(depth)` and
+  `sys._current_frames()` all answer with real frames for
+  interpreted code -- module, class body, function/lambda
+  (tree-walker and bytecode VM), closures, inlined
+  comprehensions (targets show in the enclosing frame's
+  locals, like CPython 3.12), generator expressions, and
+  parked generator/coroutine/async-generator bodies
+  (`gi_frame`/`cr_frame`/`ag_frame` exist before the body
+  starts and become `None` when it finishes; a running
+  generator's `f_back` is its resumer, an awaited
+  coroutine's is its awaiter). Frame identity matches
+  CPython (`currentframe() is currentframe()`, a callee's
+  `f_back` is the caller's frame object, host/shim frames
+  never appear), `f_lineno` tracks execution, `f_locals`
+  is the live dict for module/class scopes and CPython's
+  re-synced snapshot dict for functions (writing a real
+  local is overwritten, a new key persists without
+  binding), `f_globals`/`f_builtins`/`f_code` (the very
+  object `__code__` returns)/`f_trace`/`f_trace_lines`/
+  `f_trace_opcodes` and `clear()` behave like CPython
+  (clearing a suspended generator frame closes it), and
+  exceptions carry a real `__traceback__` chain
+  (`tb_frame`/`tb_lineno`/`tb_next`, `with_traceback()`,
+  `sys.exc_info()`). `type(frame)`/`inspect.isframe()`
+  and the frame/code/traceback reprs match CPython
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -537,9 +565,12 @@ python3 pyroboros.py examples/demo.py
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, `asdict()` does not deep-copy plain values,
-  `inspect.currentframe()` returns `None` and
-  `stack()`/`trace()` return `[]` (there are no interpreted
-  frame objects yet), and a custom exception class instance
+  frame trace/profile functions are stored and reported
+  (`sys.settrace`/`setprofile`, `f_trace`) but never
+  invoked, `inspect.FrameInfo.positions` is `None` (no
+  column tracking), code objects are descriptive rather
+  than executable (`co_code` is empty), `gi_yieldfrom`
+  is always `None`, and a custom exception class instance
   crossing host library code is not caught by a host
   `except` naming that class -- host exception types are).
   PEP 695 type parameters/aliases are implemented in Pyroboros
@@ -550,7 +581,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-349 differential tests: every snippet must print exactly what CPython
+359 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

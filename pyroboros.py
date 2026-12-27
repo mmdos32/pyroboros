@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.34.0"
+VERSION = "0.35.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -2259,6 +2259,81 @@ def _class_free_names(node):
             | nonlocal_names) - _type_param_names(node)
 
 
+def _true_freevars(func):
+    """The function's real free variables (co_freevars): names
+    it reads from an enclosing function/comprehension scope.
+    func.free_names is wider -- every name read from outside,
+    globals and builtins included -- because capture analysis
+    intersects it with each enclosing scope's locals."""
+    enclosing = set()
+    env = func.closure
+    while env is not None and env.parent is not None:
+        if not env.is_class and env.local_names:
+            enclosing.update(env.local_names)
+        env = env.parent
+    free = (set(func.free_names) & enclosing) \
+        | set(func.nonlocal_names)
+    if func.owner_class is not None and (
+            "__class__" in func.free_names
+            or "super" in func.free_names):
+        free.add("__class__")
+    return tuple(sorted(free))
+
+
+def _code_names(func):
+    """co_names for a function: attribute names and global /
+    builtin name loads in its own body (nested scopes have
+    their own code objects; their decorators, defaults and
+    bases run here), in first-use order."""
+    bound = set(func.local_names or ()) \
+        | set(_true_freevars(func)) | set(func.nonlocal_names)
+    names = []
+
+    def add(name):
+        if name not in names:
+            names.append(name)
+
+    def walk(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        kind = value.kind
+        if kind == "name":
+            if value.id not in bound:
+                add(value.id)
+            return
+        if kind == "attr":
+            walk(value.value)
+            add(value.attr)
+            return
+        if kind in ("def", "lambda"):
+            walk(getattr(value, "decorators", []))
+            walk(list(value.params["defaults"].values()))
+            walk(list(value.params["kwdefaults"].values()))
+            return
+        if kind == "class":
+            walk(value.decorators)
+            walk(value.bases)
+            walk(list(getattr(value, "keywords", {}).values()))
+            return
+        if kind == "genexp":
+            # Its own code object; only the outermost iterable
+            # runs in this scope.
+            walk(value.generators[0].iter)
+            return
+        walk(list(value.fields.values()))
+
+    walk(func.body)
+    return tuple(names)
+
+
 def _genexp_refs(node):
     """Names a generator expression reads from the enclosing
     scope, plus its target names.  The outermost iterable runs
@@ -2969,12 +3044,13 @@ class _VMUnsupported(Exception):
 class _Code:
     __slots__ = ("instrs", "slot_of", "slot_names", "nlocals",
                  "param_slots", "simple_params", "cell_names",
-                 "makes_functions", "scope_slots", "scope_free")
+                 "makes_functions", "scope_slots", "scope_free",
+                 "comp_ranges")
 
     def __init__(self, instrs, slot_of, param_slots, simple_params,
                  nlocals=None, hidden_names=None, cell_names=(),
                  makes_functions=False, scope_slots=None,
-                 scope_free=()):
+                 scope_free=(), comp_ranges=()):
         self.instrs = instrs
         self.slot_of = slot_of
         # Hidden slots past the named locals hold comprehension
@@ -2995,6 +3071,11 @@ class _Code:
         self.scope_slots = dict(slot_of) if scope_slots is None \
             else scope_slots
         self.scope_free = scope_free
+        # (start_pc, end_pc, ((name, slot), ...)) for each inlined
+        # comprehension: while the pc is inside, the targets are
+        # part of the frame's locals, like CPython's inlined
+        # comprehension scope.
+        self.comp_ranges = comp_ranges
 
 
 class _BytecodeCompiler:
@@ -3044,6 +3125,8 @@ class _BytecodeCompiler:
         # and continue know how many to pop.
         self.for_depth = 0
         self.return_slot = None
+        self.comp_ranges = []
+        self.comp_range_starts = []
 
     def alloc_slot(self, name):
         slot = self.next_slot
@@ -3102,7 +3185,8 @@ class _BytecodeCompiler:
                      self.simple_params, self.next_slot,
                      self.hidden_names,
                      tuple(sorted(self.cell_names)),
-                     self.makes_functions)
+                     self.makes_functions,
+                     comp_ranges=tuple(self.comp_ranges))
 
     # -- statements ---------------------------------------------------------
     def stmt(self, node):
@@ -4169,8 +4253,9 @@ class _BytecodeCompiler:
                      sub.simple_params, sub.next_slot,
                      sub.hidden_names,
                      scope_slots=dict({".0": 0}, **scope),
-                     scope_free=tuple(sorted(refs - targets)))
-        return code, tuple(sorted(targets)), \
+                     scope_free=tuple(sorted(refs - targets)),
+                     comp_ranges=tuple(sub.comp_ranges))
+        return code, tuple(scope), \
             tuple(sorted(global_names)), is_async
 
     def comprehension(self, node):
@@ -4225,7 +4310,12 @@ class _BytecodeCompiler:
                         "dictcomp": _OP_BUILD_DICT}[node.kind]
             self.emit(build_op, 0, line)
             self.emit(_OP_STORE_FAST, acc_slot, line)
+        self.comp_range_starts.append(None)
         self.comp_generators(node, 0, acc_slot, scope, env_slot)
+        start = self.comp_range_starts.pop()
+        if start is not None:
+            self.comp_ranges.append(
+                (start, self.here(), tuple(scope.items())))
         if node.kind != "genexp":
             self.emit(_OP_LOAD_FAST, acc_slot, line)
         return scope
@@ -4270,6 +4360,11 @@ class _BytecodeCompiler:
             self.emit(_OP_GET_AITER
                       if getattr(gen, "is_async", False)
                       else _OP_GET_ITER, None, line)
+        if index == 0 and self.comp_range_starts and \
+                self.comp_range_starts[-1] is None:
+            # The comprehension scope starts after the outermost
+            # iterable, which runs in the enclosing scope.
+            self.comp_range_starts[-1] = self.here()
         start = self.here()
         for_iter = self.emit(
             _OP_ASYNC_FOR_ITER
@@ -4450,17 +4545,115 @@ def _set_cause(value, cause, context=False):
     _set_suppress_context(value, True)
 
 
-class _PyroTraceback:
-    """Stand-in for a traceback object: interpreted exceptions
-    have pyro_frames for display, but __traceback__ must at
-    least be present (not None) once raised, like CPython."""
+class traceback:
+    """A traceback object for an interpreted exception: a chain
+    over the frame snapshot taken where it was raised, outermost
+    frame first, like CPython.  tb_frame is the live interpreted
+    frame (its f_lineno keeps moving with execution), while
+    tb_lineno is the line the exception passed through."""
 
-    tb_next = None
-    tb_frame = None
-    tb_lineno = 0
+    __slots__ = ("_entries", "_index", "_next")
+
+    _pyroboros_traceback = True
+
+    def __init__(self, entries, index=0):
+        # entries: snapshot tuples (filename, line, name, record)
+        self._entries = entries
+        self._index = index
+        self._next = _UNBOUND
+
+    @property
+    def tb_frame(self):
+        if self._index >= len(self._entries):
+            return None
+        entry = self._entries[self._index]
+        record = entry[3] if len(entry) > 3 else None
+        return record.materialize() if record is not None else None
+
+    @property
+    def tb_lineno(self):
+        if self._index >= len(self._entries):
+            return 0
+        return self._entries[self._index][1]
+
+    @property
+    def tb_lasti(self):
+        return -1
+
+    @tb_frame.setter
+    def tb_frame(self, value):
+        raise AttributeError("readonly attribute")
+
+    @tb_frame.deleter
+    def tb_frame(self):
+        raise AttributeError("readonly attribute")
+
+    @tb_lineno.setter
+    def tb_lineno(self, value):
+        raise AttributeError(
+            "attribute 'tb_lineno' of 'traceback' objects is "
+            "not writable")
+
+    @tb_lineno.deleter
+    def tb_lineno(self):
+        raise AttributeError(
+            "attribute 'tb_lineno' of 'traceback' objects is "
+            "not writable")
+
+    @tb_lasti.setter
+    def tb_lasti(self, value):
+        raise AttributeError(
+            "attribute 'tb_lasti' of 'traceback' objects is "
+            "not writable")
+
+    @tb_lasti.deleter
+    def tb_lasti(self):
+        raise AttributeError(
+            "attribute 'tb_lasti' of 'traceback' objects is "
+            "not writable")
+
+
+    @property
+    def tb_next(self):
+        if self._next is not _UNBOUND:
+            return self._next
+        if self._index + 1 >= len(self._entries):
+            return None
+        self._next = traceback(self._entries, self._index + 1)
+        return self._next
+
+    @tb_next.setter
+    def tb_next(self, value):
+        if value is not None and not _is_traceback(value):
+            raise TypeError(
+                "expected traceback object, got %r"
+                % (type(value).__name__,))
+        self._next = value
+
+    @tb_next.deleter
+    def tb_next(self):
+        raise TypeError("can't delete tb_next attribute")
+
+    def __dir__(self):
+        return ["tb_frame", "tb_lasti", "tb_lineno", "tb_next"]
 
     def __repr__(self):
-        return "<traceback object>"
+        return "<traceback object at %#x>" % id(self)
+
+
+def _is_traceback(value):
+    return isinstance(value, (traceback, types.TracebackType))
+
+
+def _traceback_entries(value):
+    """The frame snapshot an exception carries, or None."""
+    entries = getattr(value, "_pyro_frames", None)
+    if entries:
+        return entries
+    entries = getattr(value, "pyro_frames", None)
+    if entries:
+        return entries
+    return None
 
 
 def _get_traceback(value):
@@ -4468,22 +4661,71 @@ def _get_traceback(value):
         if "__traceback__" in value.dict:
             return value.dict["__traceback__"]
     else:
+        override = getattr(value, "_pyro_tb_override", _UNBOUND)
+        if override is not _UNBOUND:
+            return override
         parked = getattr(value, "_pyro_traceback", _UNBOUND)
         if parked is not _UNBOUND:
             return parked
+    entries = _traceback_entries(value)
+    if entries:
+        tb = getattr(value, "_pyro_tb_cache", None)
+        if tb is None or \
+                getattr(value, "_pyro_tb_cache_entries", None) \
+                is not entries:
+            tb = traceback(entries)
+            try:
+                value._pyro_tb_cache = tb
+                value._pyro_tb_cache_entries = entries
+            except Exception:
+                pass
+        return tb
+    if not isinstance(value, PyInstance):
         host_tb = getattr(value, "__traceback__", None)
         if host_tb is not None:
             return host_tb
     if getattr(value, "_pyro_raised", False):
         tb = getattr(value, "_pyro_tb_cache", None)
         if tb is None:
-            tb = _PyroTraceback()
+            tb = traceback([])
             try:
                 value._pyro_tb_cache = tb
             except Exception:
                 pass
         return tb
     return None
+
+
+def _set_traceback(value, tb):
+    """e.__traceback__ = tb / e.with_traceback(tb), validated
+    like CPython."""
+    if tb is not None and not _is_traceback(tb):
+        raise TypeError(
+            "__traceback__ must be a traceback or None")
+    if isinstance(value, PyInstance):
+        value.dict["__traceback__"] = tb
+    else:
+        try:
+            value._pyro_tb_override = tb
+        except Exception:
+            pass
+    return value
+
+
+def _strip_pyro_state(state):
+    """A reduce state without Pyroboros's own bookkeeping
+    (_pyro_frames and friends, which now hold live frame
+    records): copy/pickle of an exception must not drag the
+    interpreter's frames -- and through them every module --
+    along, exactly as CPython does not copy __traceback__."""
+    if isinstance(state, dict):
+        return {key: value for key, value in state.items()
+                if not (isinstance(key, str)
+                        and key.startswith("_pyro"))}
+    if isinstance(state, tuple) and len(state) == 2:
+        return (_strip_pyro_state(state[0]),
+                _strip_pyro_state(state[1]))
+    return state
 
 
 def _context_noted(value):
@@ -4542,6 +4784,29 @@ class _ThreadGenerator:
         # thread on the current resume (see _apply_exc_base).
         self._exc_base = []
         self._pending_exc_base = []
+        self._frame_record = None
+
+    @property
+    def gi_frame(self):
+        if self._finished or self._frame_record is None:
+            return None
+        return self._frame_record.materialize()
+
+    @property
+    def gi_code(self):
+        if self._frame_record is None:
+            return None
+        return self._frame_record.code
+
+    @property
+    def gi_yieldfrom(self):
+        return None
+
+    @property
+    def gi_running(self):
+        return bool(self._started and not self._finished
+                    and self._frame_record is not None
+                    and self._frame_record.state == "executing")
 
     def _capture_loop(self):
         # The body runs on its own thread, but asyncio calls made
@@ -4621,8 +4886,15 @@ class _ThreadGenerator:
         raise _Raise(payload)
 
     def _yield(self, value):
+        # Parked at the yield/await point: frame.clear() is
+        # allowed now, and gi_running/cr_running say False.
+        record = self._frame_record
+        if record is not None:
+            record.state = "parked"
         self._to_caller.put(("yield", value))
         kind, payload, base = self._to_generator.get()
+        if record is not None:
+            record.state = "executing"
         self._lend_loop()
         self._apply_exc_base(base)
         if kind == "throw":
@@ -4650,10 +4922,27 @@ class _ThreadGenerator:
         else:
             self._to_caller.put(("return", result))
 
+    def _link_back(self):
+        """While a plain generator runs, its frame's f_back is
+        the resumer's frame (yield-from chains included);
+        suspended, it is None again, like CPython.  Async
+        bodies (kind None) chain through the await instead."""
+        record = self._frame_record
+        if record is not None and self._kind == "generator" \
+                and self.interp is not None:
+            record.back = self.interp._current_record()
+
+    def _unlink_back(self):
+        record = self._frame_record
+        if record is not None and self._kind == "generator":
+            record.back = None
+
     def send(self, value):
         self._capture_loop()
         base = self._capture_exc_base()
+        self._link_back()
         if self._finished:
+            self._unlink_back()
             # The return value rides only on the StopIteration
             # that ends the generator; later ones carry no
             # argument at all, like CPython.
@@ -4663,6 +4952,7 @@ class _ThreadGenerator:
             raise stop
         if not self._started:
             if value is not None:
+                self._unlink_back()
                 raise TypeError("can't send non-None value to a "
                                 "just-started generator")
             self._started = True
@@ -4671,6 +4961,7 @@ class _ThreadGenerator:
         else:
             self._to_generator.put(("send", value, base))
         kind, payload = self._to_caller.get()
+        self._unlink_back()
         if kind == "yield":
             return payload
         self._finished = True
@@ -4706,8 +4997,10 @@ class _ThreadGenerator:
             if self.interp is not None:
                 self.interp._note_context(exc, force=True)
             raise _Raise(exc)
+        self._link_back()
         self._to_generator.put(("throw", (exc, args), base))
         kind, payload = self._to_caller.get()
+        self._unlink_back()
         if kind == "yield":
             return payload
         self._finished = True
@@ -4898,6 +5191,26 @@ class _AsyncDriver:
         while True:
             if self._pending is not None:
                 pending = self._pending
+                # An awaited coroutine's frame chains back to
+                # the awaiting frame while it runs (and keeps
+                # that back link while suspended), like
+                # CPython; generators keep f_back None.
+                pending_record = getattr(
+                    pending, "_frame_record", None)
+                if pending_record is None:
+                    agen = getattr(pending, "_agen", None)
+                    if agen is not None:
+                        pending_record = getattr(
+                            agen, "_frame_record", None)
+                own_record = getattr(
+                    self._gen, "_frame_record", None)
+                if pending_record is not None and \
+                        own_record is not None:
+                    pending_record.set_weak_back(own_record)
+                # This frame stays alive while the body runs;
+                # its locals must not retain the awaited object
+                # (async-generator finalizers depend on it).
+                pending_record = own_record = agen = None
                 try:
                     if throw_exc is not None:
                         yielded = self._throw_into(pending, throw_exc)
@@ -5092,6 +5405,30 @@ class PyroCoroutine(collections.abc.Coroutine):
                                     kind="coroutine")
         self.__name__ = name
         self.__qualname__ = name
+        self._frame_record = None
+
+    @property
+    def cr_frame(self):
+        if self._driver.finished or self._frame_record is None:
+            return None
+        return self._frame_record.materialize()
+
+    @property
+    def cr_code(self):
+        if self._frame_record is None:
+            return None
+        return self._frame_record.code
+
+    @property
+    def cr_running(self):
+        return bool(self._driver.started
+                    and not self._driver.finished
+                    and self._frame_record is not None
+                    and self._frame_record.state == "executing")
+
+    @property
+    def cr_await(self):
+        return self._driver._pending
 
     def send(self, value):
         if self._driver.finished:
@@ -5346,6 +5683,30 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
         self._finalized = False
         self._loop_proxy = None
         self._loop = None
+        self._frame_record = None
+
+    @property
+    def ag_frame(self):
+        if self._driver.finished or self._frame_record is None:
+            return None
+        return self._frame_record.materialize()
+
+    @property
+    def ag_code(self):
+        if self._frame_record is None:
+            return None
+        return self._frame_record.code
+
+    @property
+    def ag_running(self):
+        return bool(self._driver.started
+                    and not self._driver.finished
+                    and self._frame_record is not None
+                    and self._frame_record.state == "executing")
+
+    @property
+    def ag_await(self):
+        return self._driver._pending
 
     def _register_with_loop(self, loop):
         if loop._asyncgens_shutdown_called:
@@ -5594,48 +5955,562 @@ class _Cell:
 class _FunctionCode:
     """Enough of a code object for inspect/library code:
     co_name/co_varnames/co_filename/co_firstlineno and friends,
-    derived from the interpreted function's parameters."""
+    derived from the interpreted function, or described directly
+    for a module/class/genexp frame (which has no function)."""
 
-    def __init__(self, func):
-        params = func.params
-        positional = params["posonly"] + params["args"]
-        varnames = list(positional)
-        if params["vararg"]:
-            varnames.append(params["vararg"])
-        varnames += list(params["kwonly"])
-        if params["kwarg"]:
-            varnames.append(params["kwarg"])
-        locals_ = func.local_names or set()
-        varnames += sorted(name for name in locals_
-                           if name not in varnames)
-        self.co_name = func.name
-        self.co_qualname = func.qualname
-        self.co_varnames = tuple(varnames)
-        self.co_argcount = len(params["args"])
-        self.co_posonlyargcount = len(params["posonly"])
-        self.co_kwonlyargcount = len(params["kwonly"])
-        self.co_filename = func.filename
-        self.co_firstlineno = func.line
-        self.co_freevars = tuple(sorted(func.free_names))
-        self.co_cellvars = ()
-        self.co_consts = (func.doc,)
-        self.co_names = ()
-        flags = 0x01 | 0x02  # CO_OPTIMIZED | CO_NEWLOCALS
-        if params["vararg"]:
-            flags |= 0x04
-        if params["kwarg"]:
-            flags |= 0x08
-        if func.is_generator and func.is_async:
-            flags |= 0x200
-        elif func.is_generator:
-            flags |= 0x20
-        elif func.is_async:
-            flags |= 0x80
-        self.co_flags = flags
+    _pyroboros_code = True
+
+    __slots__ = ("_co_name", "_co_qualname", "_co_varnames", "_co_argcount", "_co_posonlyargcount", "_co_kwonlyargcount", "_co_filename", "_co_firstlineno", "_co_freevars", "_co_cellvars", "_co_consts", "_co_names", "_co_flags", "_co_nlocals", "_co_stacksize", "_co_code", "_co_linetable", "_co_lnotab", "_co_exceptiontable",)
+
+    @property
+    def co_name(self):
+        return self._co_name
+
+    @property
+    def co_qualname(self):
+        return self._co_qualname
+
+    @property
+    def co_varnames(self):
+        return self._co_varnames
+
+    @property
+    def co_argcount(self):
+        return self._co_argcount
+
+    @property
+    def co_posonlyargcount(self):
+        return self._co_posonlyargcount
+
+    @property
+    def co_kwonlyargcount(self):
+        return self._co_kwonlyargcount
+
+    @property
+    def co_filename(self):
+        return self._co_filename
+
+    @property
+    def co_firstlineno(self):
+        return self._co_firstlineno
+
+    @property
+    def co_freevars(self):
+        return self._co_freevars
+
+    @property
+    def co_cellvars(self):
+        return self._co_cellvars
+
+    @property
+    def co_consts(self):
+        return self._co_consts
+
+    @property
+    def co_names(self):
+        return self._co_names
+
+    @property
+    def co_flags(self):
+        return self._co_flags
+
+    @property
+    def co_nlocals(self):
+        return self._co_nlocals
+
+    @property
+    def co_stacksize(self):
+        return self._co_stacksize
+
+    @property
+    def co_code(self):
+        return self._co_code
+
+    @property
+    def co_linetable(self):
+        return self._co_linetable
+
+    @property
+    def co_lnotab(self):
+        return self._co_lnotab
+
+    @property
+    def co_exceptiontable(self):
+        return self._co_exceptiontable
+
+    def __init__(self, func=None, name=None, qualname=None,
+                 filename=None, firstlineno=0, varnames=(),
+                 flags=0, consts=(None,), freevars=(), cellvars=(),
+                 argcount=0, posonlyargcount=0, kwonlyargcount=0,
+                 names=()):
+        if func is not None:
+            params = func.params
+            positional = params["posonly"] + params["args"]
+            # CPython's co_varnames order: positional, keyword-only,
+            # *args, **kwargs, then the other locals (cell variables
+            # live in co_cellvars instead).
+            varnames = list(positional) + list(params["kwonly"])
+            if params["vararg"]:
+                varnames.append(params["vararg"])
+            if params["kwarg"]:
+                varnames.append(params["kwarg"])
+            locals_ = func.local_names or set()
+            if locals_:
+                captured, _makes = _captured_names(
+                    func.body, locals_)
+                cellvars = tuple(sorted(captured & locals_))
+            varnames += sorted(
+                name for name in locals_
+                if name not in varnames and name not in cellvars)
+            name = func.name
+            qualname = func.qualname
+            filename = func.filename
+            firstlineno = func.line
+            argcount = len(params["posonly"]) + len(params["args"])
+            posonlyargcount = len(params["posonly"])
+            kwonlyargcount = len(params["kwonly"])
+            freevars = _true_freevars(func)
+            consts = (func.doc,)
+            names = _code_names(func)
+            flags = 0x01 | 0x02  # CO_OPTIMIZED | CO_NEWLOCALS
+            if params["vararg"]:
+                flags |= 0x04
+            if params["kwarg"]:
+                flags |= 0x08
+            if func.is_generator and func.is_async:
+                flags |= 0x200
+            elif func.is_generator:
+                flags |= 0x20
+            elif func.is_async:
+                flags |= 0x80
+        self._co_name = name
+        self._co_qualname = qualname if qualname is not None else name
+        self._co_varnames = tuple(varnames)
+        self._co_argcount = argcount
+        self._co_posonlyargcount = posonlyargcount
+        self._co_kwonlyargcount = kwonlyargcount
+        self._co_filename = filename
+        self._co_firstlineno = firstlineno
+        self._co_freevars = tuple(freevars)
+        self._co_cellvars = tuple(cellvars)
+        self._co_consts = tuple(consts)
+        self._co_names = tuple(names)
+        self._co_flags = flags
+        self._co_nlocals = len(self.co_varnames)
+        self._co_stacksize = 0
+        self._co_code = b""
+        self._co_linetable = b""
+        self._co_lnotab = b""
+        self._co_exceptiontable = b""
+
+    def co_lines(self):
+        yield (0, 0, self.co_firstlineno)
+
+    def co_positions(self):
+        yield (self.co_firstlineno, self.co_firstlineno, None, None)
+
+    def replace(self, **kwargs):
+        fields = {
+            "co_name": "name", "co_qualname": "qualname",
+            "co_filename": "filename",
+            "co_firstlineno": "firstlineno",
+            "co_varnames": "varnames", "co_flags": "flags",
+            "co_consts": "consts", "co_freevars": "freevars",
+            "co_cellvars": "cellvars", "co_argcount": "argcount",
+            "co_posonlyargcount": "posonlyargcount",
+            "co_kwonlyargcount": "kwonlyargcount",
+            "co_names": "names",
+        }
+        values = {
+            "name": self.co_name, "qualname": self.co_qualname,
+            "filename": self.co_filename,
+            "firstlineno": self.co_firstlineno,
+            "varnames": self.co_varnames, "flags": self.co_flags,
+            "consts": self.co_consts, "freevars": self.co_freevars,
+            "cellvars": self.co_cellvars,
+            "argcount": self.co_argcount,
+            "posonlyargcount": self.co_posonlyargcount,
+            "kwonlyargcount": self.co_kwonlyargcount,
+            "names": self.co_names,
+        }
+        for key, value in kwargs.items():
+            if key not in fields:
+                raise TypeError(
+                    "%r is an invalid keyword argument for "
+                    "replace()" % key)
+            values[fields[key]] = value
+        return _FunctionCode(**values)
+
+    def __dir__(self):
+        return [
+            "__class__", "__delattr__", "__dir__", "__doc__",
+            "__eq__", "__format__", "__ge__", "__getattribute__",
+            "__getstate__", "__gt__", "__hash__", "__init__",
+            "__init_subclass__", "__le__", "__lt__", "__ne__",
+            "__new__", "__reduce__", "__reduce_ex__", "__repr__",
+            "__setattr__", "__sizeof__", "__str__",
+            "__subclasshook__", "co_argcount", "co_cellvars",
+            "co_code", "co_consts", "co_exceptiontable",
+            "co_filename", "co_firstlineno", "co_flags",
+            "co_freevars", "co_kwonlyargcount", "co_lines",
+            "co_linetable", "co_lnotab", "co_name", "co_names",
+            "co_nlocals", "co_positions", "co_posonlyargcount",
+            "co_qualname", "co_stacksize", "co_varnames",
+            "replace"]
 
     def __repr__(self):
-        return "<code object %s, file %r, line %d>" % (
-            self.co_name, self.co_filename, self.co_firstlineno)
+        return "<code object %s at %#x, file %r, line %d>" % (
+            self.co_name, id(self), self.co_filename,
+            self.co_firstlineno)
+
+
+def _function_code(func):
+    """The function's code object, built once and shared by
+    __code__, frame.f_code and gi_code/cr_code/ag_code, like
+    CPython."""
+    code = func._function_code
+    if code is None:
+        code = _FunctionCode(func)
+        func._function_code = code
+        if func._unbound is not None:
+            func._unbound._function_code = code
+    return code
+
+
+class _FrameRecord:
+    """One interpreted activation: module, class body, function,
+    lambda, genexp, generator/coroutine body.  Records are cheap
+    and always kept (the traceback snapshot and f_back chain need
+    them); the user-visible frame object is materialized lazily,
+    once, and then shared, so identity matches CPython
+    (currentframe() is currentframe(), a callee's f_back is the
+    caller's frame object)."""
+
+    __slots__ = (
+        "interp", "filename", "line", "name", "code",
+        "globals_dict", "locals_provider", "_back_strong",
+        "_back_weak", "frame_obj",
+        "trace", "trace_lines", "trace_opcodes", "state",
+        "locals_dict", "synced_keys", "overlays", "pc",
+        "clear_callback", "cleared", "finish_callback",
+        "__weakref__")
+
+    def __init__(self, interp, filename, line, name, code,
+                 globals_dict, locals_provider):
+        self.interp = interp
+        self.filename = filename
+        self.line = line
+        self.name = name
+        self.code = code
+        self.globals_dict = globals_dict
+        # A live dict for module/class scopes, a callable
+        # returning a snapshot for function scopes.
+        self.locals_provider = locals_provider
+        self._back_strong = None
+        self._back_weak = None
+        self.frame_obj = None
+        self.trace = interp._trace_func if interp is not None \
+            else None
+        self.trace_lines = True
+        self.trace_opcodes = False
+        # created (generator/coroutine not started), executing,
+        # parked (suspended at a yield/await), finished.
+        self.state = "created"
+        self.locals_dict = None
+        self.synced_keys = set()
+        # Comprehension target dicts currently inlined in this
+        # frame (tree-walker); the VM merges its targets through
+        # the locals provider instead.
+        self.overlays = []
+        self.pc = -1
+        self.clear_callback = None
+        self.cleared = False
+        # Set for generator/coroutine/async-generator frames:
+        # clearing a suspended such frame closes the generator
+        # (gi_frame becomes None) like CPython.
+        self.finish_callback = None
+
+    @property
+    def back(self):
+        if self._back_strong is not None:
+            return self._back_strong
+        if self._back_weak is not None:
+            return self._back_weak()
+        return None
+
+    @back.setter
+    def back(self, record):
+        self._back_strong = record
+        self._back_weak = None
+
+    def set_weak_back(self, record):
+        """The await link: an awaited coroutine/async-generator
+        frame chains back to its awaiter, but weakly -- a
+        strong link would let a parked body thread retain the
+        awaiter's frame (and through its locals the awaited
+        object itself), breaking async-generator finalizers."""
+        self._back_strong = None
+        self._back_weak = weakref.ref(record) \
+            if record is not None else None
+
+    def materialize(self):
+        if self.frame_obj is None:
+            self.frame_obj = frame(self)
+        return self.frame_obj
+
+    def synced_locals(self):
+        """f_locals / locals() for this frame.  Module and class
+        scopes are the live namespace dict itself; a function
+        scope is one cached dict re-synced from the real locals
+        on every access, so writes to a real local are
+        overwritten by its value (and deleting one brings it
+        back), while a brand-new key persists -- CPython's
+        fast-locals dict behaviour."""
+        if self.cleared and self.locals_dict is not None:
+            return self.locals_dict
+        provider = self.locals_provider
+        if isinstance(provider, dict) and not self.overlays:
+            return provider
+        snapshot = dict(provider() if callable(provider)
+                        else provider)
+        for overlay in self.overlays:
+            snapshot.update(overlay)
+        if self.locals_dict is None:
+            self.locals_dict = {}
+        result = self.locals_dict
+        for key in self.synced_keys - set(snapshot):
+            result.pop(key, None)
+        result.update(snapshot)
+        self.synced_keys = set(snapshot)
+        return result
+
+    def clear(self):
+        if self.state == "executing":
+            raise RuntimeError("cannot clear an executing frame")
+        if self.finish_callback is not None:
+            # A suspended generator/coroutine frame: CPython
+            # closes the generator; the detached frame keeps
+            # its last locals snapshot.
+            self.locals_dict = dict(self.synced_locals())
+            self.cleared = True
+            if self.clear_callback is not None:
+                self.clear_callback()
+            self.finish_callback()
+            self.state = "finished"
+            return
+        if self.clear_callback is not None:
+            self.clear_callback()
+
+
+def _attach_frame_record(obj, record):
+    """Give a generator/coroutine/async-generator its frame
+    record, including the close-on-clear behaviour."""
+    obj._frame_record = record
+    driver = getattr(obj, "_driver", None)
+    if driver is not None:
+        driver._gen._frame_record = record
+    ref = weakref.ref(obj)
+
+    def finish():
+        target = ref()
+        if target is None:
+            return
+        target_driver = getattr(target, "_driver", None)
+        if target_driver is not None:
+            target_driver.finished = True
+            target_driver._gen._finished = True
+        else:
+            target._finished = True
+
+    record.finish_callback = finish
+
+
+_FRAME_DIR = [
+    "__class__", "__delattr__", "__dir__", "__doc__", "__eq__",
+    "__format__", "__ge__", "__getattribute__", "__getstate__",
+    "__gt__", "__hash__", "__init__", "__init_subclass__",
+    "__le__", "__lt__", "__ne__", "__new__", "__reduce__",
+    "__reduce_ex__", "__repr__", "__setattr__", "__sizeof__",
+    "__str__", "__subclasshook__", "clear", "f_back",
+    "f_builtins", "f_code", "f_globals", "f_lasti", "f_lineno",
+    "f_locals", "f_trace", "f_trace_lines", "f_trace_opcodes"]
+
+
+class frame:
+    """An interpreted frame object, like CPython's frame type.
+    f_trace/f_trace_lines/f_trace_opcodes are stored but never
+    invoked: Pyroboros does not run trace functions."""
+
+    __slots__ = ("_record",)
+
+    _pyroboros_frame = True
+
+    def __init__(self, record):
+        self._record = record
+
+    @property
+    def f_back(self):
+        back = self._record.back
+        return back.materialize() if back is not None else None
+
+    @property
+    def f_code(self):
+        return self._record.code
+
+    @property
+    def f_globals(self):
+        return self._record.globals_dict
+
+    @property
+    def f_locals(self):
+        return self._record.synced_locals()
+
+    @property
+    def f_builtins(self):
+        globals_dict = self._record.globals_dict or {}
+        builtins_dict = globals_dict.get("__builtins__")
+        if isinstance(builtins_dict, dict):
+            return builtins_dict
+        interp = self._record.interp
+        return interp.builtins if interp is not None else {}
+
+    @property
+    def f_lineno(self):
+        return self._record.line
+
+    @f_lineno.setter
+    def f_lineno(self, value):
+        raise ValueError(
+            "f_lineno can only be set in a trace function")
+
+    @property
+    def f_lasti(self):
+        return self._record.pc
+
+    @f_back.setter
+    def f_back(self, value):
+        raise AttributeError(
+            "attribute 'f_back' of 'frame' objects is not "
+            "writable")
+
+    @f_back.deleter
+    def f_back(self):
+        raise AttributeError(
+            "attribute 'f_back' of 'frame' objects is not "
+            "writable")
+
+    @f_code.setter
+    def f_code(self, value):
+        raise AttributeError(
+            "attribute 'f_code' of 'frame' objects is not "
+            "writable")
+
+    @f_code.deleter
+    def f_code(self):
+        raise AttributeError(
+            "attribute 'f_code' of 'frame' objects is not "
+            "writable")
+
+    @f_globals.setter
+    def f_globals(self, value):
+        raise AttributeError(
+            "attribute 'f_globals' of 'frame' objects is not "
+            "writable")
+
+    @f_globals.deleter
+    def f_globals(self):
+        raise AttributeError(
+            "attribute 'f_globals' of 'frame' objects is not "
+            "writable")
+
+    @f_locals.setter
+    def f_locals(self, value):
+        raise AttributeError(
+            "attribute 'f_locals' of 'frame' objects is not "
+            "writable")
+
+    @f_locals.deleter
+    def f_locals(self):
+        raise AttributeError(
+            "attribute 'f_locals' of 'frame' objects is not "
+            "writable")
+
+    @f_builtins.setter
+    def f_builtins(self, value):
+        raise AttributeError(
+            "attribute 'f_builtins' of 'frame' objects is not "
+            "writable")
+
+    @f_builtins.deleter
+    def f_builtins(self):
+        raise AttributeError(
+            "attribute 'f_builtins' of 'frame' objects is not "
+            "writable")
+
+    @f_lasti.setter
+    def f_lasti(self, value):
+        raise AttributeError(
+            "attribute 'f_lasti' of 'frame' objects is not "
+            "writable")
+
+    @f_lasti.deleter
+    def f_lasti(self):
+        raise AttributeError(
+            "attribute 'f_lasti' of 'frame' objects is not "
+            "writable")
+
+    @f_lineno.deleter
+    def f_lineno(self):
+        raise AttributeError(
+            "attribute 'f_lineno' of 'frame' objects is not "
+            "writable")
+
+    @property
+    def f_trace(self):
+        return self._record.trace
+
+    @f_trace.setter
+    def f_trace(self, value):
+        self._record.trace = value
+
+    @f_trace.deleter
+    def f_trace(self):
+        self._record.trace = None
+
+    @property
+    def f_trace_lines(self):
+        return self._record.trace_lines
+
+    @f_trace_lines.setter
+    def f_trace_lines(self, value):
+        self._record.trace_lines = bool(value)
+
+    @f_trace_lines.deleter
+    def f_trace_lines(self):
+        self._record.trace_lines = True
+
+    @property
+    def f_trace_opcodes(self):
+        return self._record.trace_opcodes
+
+    @f_trace_opcodes.setter
+    def f_trace_opcodes(self, value):
+        self._record.trace_opcodes = bool(value)
+
+    @f_trace_opcodes.deleter
+    def f_trace_opcodes(self):
+        self._record.trace_opcodes = False
+
+    def clear(self):
+        self._record.clear()
+
+    def __dir__(self):
+        return list(_FRAME_DIR)
+
+    def __repr__(self):
+        record = self._record
+        return "<frame at %#x, file %r, line %d, code %s>" % (
+            id(self), record.filename, record.line, record.name)
 
 
 _PYFUNCTION_FIELDS = (
@@ -5645,7 +6520,7 @@ _PYFUNCTION_FIELDS = (
     "local_names", "global_names", "nonlocal_names", "free_names",
     "annotations", "type_params", "_code", "_vm_env", "doc",
     "module_name",
-    "_defaults_raw", "_kwdefaults_raw")
+    "_defaults_raw", "_kwdefaults_raw", "_function_code")
 
 
 def _function_defaults_tuple(func):
@@ -5724,6 +6599,7 @@ class PyFunction:
         self.module_name = None
         self._defaults_raw = _UNBOUND
         self._kwdefaults_raw = _UNBOUND
+        self._function_code = None
 
     def bind(self, instance):
         bound = PyFunction(self.interp, self.name, self.params, self.body,
@@ -5748,6 +6624,7 @@ class PyFunction:
         bound.module_name = self.module_name
         bound._defaults_raw = self._defaults_raw
         bound._kwdefaults_raw = self._kwdefaults_raw
+        bound._function_code = self._function_code
         return bound
 
     def __getattr__(self, name):
@@ -5784,6 +6661,10 @@ class PyFunction:
             return _function_kwdefaults_dict(self)
         if name == "__isabstractmethod__":
             return False
+        if name == "__code__":
+            return _function_code(self)
+        if name == "__globals__":
+            return self.closure.root().vars
         if name == "__self__" and self.bound_self is not None:
             return self.bound_self
         if name == "__func__" and self.bound_self is not None:
@@ -8328,6 +9209,14 @@ class Interpreter:
         self.base_dir = base_dir or os.getcwd()
         self.modules = {}
         self._tls = threading.local()
+        # sys.settrace/setprofile state for interpreted code:
+        # stored and reported back, never invoked (and never
+        # handed to the host, which would trace Pyroboros itself).
+        self._trace_func = None
+        self._profile_func = None
+        # Thread ident -> that thread's frame-record list, for
+        # sys._current_frames().
+        self._thread_frames = {}
         self.builtins = make_builtins(self)
 
     @property
@@ -8365,6 +9254,13 @@ class Interpreter:
             value._pyro_raised = True
         except Exception:
             pass
+        if getattr(value, "_pyro_frames", None) is None:
+            frames = self._frames()
+            if frames:
+                try:
+                    value._pyro_frames = self._snapshot_frames()
+                except Exception:
+                    pass
         if _context_noted(value):
             return
         if handled is _UNBOUND:
@@ -8455,7 +9351,13 @@ class Interpreter:
             break
         old_filename = getattr(self, "filename", None)
         self.filename = filename
-        self._push_frame(filename, 1, "<module>")
+        record = self._make_record(
+            filename, 1, "<module>",
+            _FunctionCode(name="<module>", filename=filename,
+                          firstlineno=1,
+                          consts=(_docstring_of(tree.body),)),
+            env.vars, env.vars)
+        self._push_record(record)
         # Module scope: globals() and locals() are the very
         # same live dict, like CPython.
         self._push_scope(env.vars, env.vars)
@@ -8463,7 +9365,7 @@ class Interpreter:
             self.exec_body(tree.body, env)
         finally:
             self._pop_scope()
-            self._pop_frame()
+            self._pop_record(record)
             self.filename = old_filename
         return env
 
@@ -8500,6 +9402,14 @@ class Interpreter:
         if not stack:
             return {}
         provider = stack[-1][1]
+        # locals() is the running frame's f_locals -- the very
+        # same dict, like CPython -- when the scope on top is
+        # that frame's own (a comprehension scope pushed over it
+        # has its own provider and answers for itself).
+        record = self._current_record()
+        if record is not None and \
+                record.locals_provider is provider:
+            return record.synced_locals()
         return provider() if callable(provider) else provider
 
     def _free_var_values(self, free_names, env, func=None):
@@ -8525,7 +9435,7 @@ class Interpreter:
             values["__class__"] = func.owner_class
         return values
 
-    def _push_function_scope(self, func, local):
+    def _function_locals_provider(self, func, local):
         def snapshot():
             result = {name: value
                       for name, value in local.vars.items()
@@ -8538,27 +9448,96 @@ class Interpreter:
                 result.setdefault(name, value)
             return result
 
-        self._push_scope(local.root().vars, snapshot)
+        return snapshot
 
-    # -- traceback frames -----------------------------------------------------
+    def _push_function_scope(self, func, local, provider=None):
+        if provider is None:
+            provider = self._function_locals_provider(func, local)
+        self._push_scope(local.root().vars, provider)
+        return provider
+
+    # -- interpreted frames ---------------------------------------------------
+    # A per-thread stack of _FrameRecords, innermost last.  Only
+    # interpreted activations are on it: host and shim calls
+    # (inspect.currentframe, sys._getframe, library callbacks)
+    # never appear, so f_back/stack() show exactly the
+    # interpreted call chain.  Generator/coroutine bodies run on
+    # their own threads with their own stack, and their record's
+    # f_back is None, like CPython.
     def _frames(self):
         frames = getattr(self._tls, "frames", None)
         if frames is None:
             frames = []
             self._tls.frames = frames
+            self._thread_frames[threading.get_ident()] = frames
         return frames
 
-    def _push_frame(self, filename, line, name):
-        self._frames().append([filename, line, name])
+    def _current_record(self):
+        frames = self._frames()
+        return frames[-1] if frames else None
 
-    def _pop_frame(self):
+    def _set_line(self, node):
+        """Move the running frame's line to node's line, so a
+        callee (or a parked generator) sees the call/yield line
+        in f_back/f_lineno, like CPython.  The VM does this per
+        instruction; the tree-walker does it at the points that
+        can run user code."""
+        if node is not None and node.line:
+            frames = self._frames()
+            if frames:
+                frames[-1].line = node.line
+
+    def _make_record(self, filename, line, name, code,
+                     globals_dict, locals_provider, parked=False):
+        record = _FrameRecord(self, filename, line, name, code,
+                              globals_dict, locals_provider)
+        if not parked:
+            record.back = self._current_record()
+        return record
+
+    def _function_record(self, func, globals_dict, provider,
+                         parked=False):
+        record = self._make_record(
+            func.filename, func.line, func.name,
+            _function_code(func), globals_dict, provider,
+            parked=parked)
+        return record
+
+    def _push_record(self, record):
+        record.state = "executing"
+        self._frames().append(record)
+        return record
+
+    def _pop_record(self, record=None):
         frames = self._frames()
         if frames:
-            frames.pop()
+            popped = frames.pop()
+            if record is None:
+                record = popped
+        if record is not None and record.state != "finished":
+            record.state = "finished"
 
     def _snapshot_frames(self):
-        return [(frame[0], frame[1], frame[2])
-                for frame in self._frames()]
+        return [(record.filename, record.line, record.name,
+                 record)
+                for record in self._frames()]
+
+    def _getframe(self, depth=0):
+        """sys._getframe: the interpreted frame depth levels
+        above the caller (negative counts as 0, like CPython)."""
+        record = self._current_record()
+        for _ in range(max(depth, 0)):
+            if record is not None:
+                record = record.back
+        if record is None:
+            raise _Raise(ValueError(
+                "call stack is not deep enough"))
+        return record.materialize()
+
+    def _current_frames(self):
+        return {ident: frames[-1].materialize()
+                for ident, frames in self._thread_frames.items()
+                if frames}
 
     def error(self, message, node=None):
         # "NameError: ..." and friends become real, catchable
@@ -8841,15 +9820,23 @@ class Interpreter:
         class_env.local_names = local_names
         class_env.global_names = set(global_names)
         class_env.nonlocal_names = set(nonlocal_names)
-        self._push_frame(getattr(self, "filename", "<pyroboros>"),
-                         node.line, node.name)
+        filename = env.root().vars.get(
+            "__file__", getattr(self, "filename", "<pyroboros>"))
+        record = self._make_record(
+            filename, node.line, node.name,
+            _FunctionCode(name=node.name, qualname=qualname,
+                          filename=filename,
+                          firstlineno=node.line,
+                          consts=(_docstring_of(node.body),)),
+            env.root().vars, class_env.vars)
+        self._push_record(record)
         # Class body: locals() is the namespace being built.
         self._push_scope(env.root().vars, class_env.vars)
         try:
             self.exec_body(node.body, class_env)
         finally:
             self._pop_scope()
-            self._pop_frame()
+            self._pop_record(record)
         if "__doc__" not in class_env.vars:
             class_env.vars["__doc__"] = _docstring_of(node.body)
         if type_params:
@@ -8900,7 +9887,7 @@ class Interpreter:
     def exec_stmt(self, node, env):
         frames = self._frames()
         if frames:
-            frames[-1][1] = node.line
+            frames[-1].line = node.line
         try:
             return self._exec_stmt(node, env)
         except (_Raise, PyroborosError) as exc:
@@ -8977,7 +9964,7 @@ class Interpreter:
                 # call it makes) points at the while line, not the body.
                 frames = self._frames()
                 if frames:
-                    frames[-1][1] = node.line
+                    frames[-1].line = node.line
                 if not self.truthy(self.evaluate(node.test, env)):
                     break
                 try:
@@ -8996,7 +9983,7 @@ class Interpreter:
             while True:
                 frames = self._frames()
                 if frames:
-                    frames[-1][1] = node.line
+                    frames[-1].line = node.line
                 try:
                     item = next(iterator)
                 except StopIteration:
@@ -10011,7 +10998,7 @@ class Interpreter:
         while True:
             frames = self._frames()
             if frames:
-                frames[-1][1] = node.line
+                frames[-1].line = node.line
             anext_method = self.get_attr(iterator, "__anext__", node)
             awaitable = self.call_value(anext_method, [], {}, node)
             try:
@@ -10168,89 +11155,20 @@ class Interpreter:
             func._vm_env = env
         return env
 
-    def _make_vm_generator(self, func, code, slots, super_func):
-        """A lazy generator whose body is bytecode.  Arguments
-        are already bound into slots by the caller, so binding
-        errors raised at call time like CPython; the body runs
-        on the generator thread, parked at each YIELD."""
-        def executor(yield_fn, _func=func, _code=code,
-                     _slots=slots, _super=super_func):
-            return self._execute_vm(_func, _code, _slots, _super,
-                                    yield_fn)
+    def _vm_locals_provider(self, code, slots, holder, func,
+                            record):
+        """Snapshot callable for a VM frame's f_locals: named
+        slots (captured locals from the cell Env), free
+        variables, and inlined comprehension targets whose pc
+        range contains the frame's current pc.  holder["env"]
+        is swapped for the real cell Env when execution starts,
+        so a not-yet-started generator/coroutine frame already
+        answers f_locals from its bound arguments."""
+        record_ref = weakref.ref(record) \
+            if record is not None else None
 
-        gen = _ThreadGenerator(executor)
-        gen.interp = self
-        return gen
-
-    def _make_vm_async(self, func, code, slots, super_func):
-        """A coroutine (or async generator) whose body is
-        bytecode.  Arguments are already bound into slots by
-        the caller, so binding errors raised at call time like
-        CPython; the body runs on the _AsyncDriver thread,
-        parked at each AWAIT (and each YIELD, for an async
-        generator), exactly like a tree-walker async body."""
-        def executor(yield_fn, _func=func, _code=code,
-                     _slots=slots, _super=super_func):
-            return self._execute_vm(_func, _code, _slots, _super,
-                                    yield_fn)
-
-        if func.is_generator:
-            return PyroAsyncGenerator(self, func.name, executor)
-        return PyroCoroutine(self, func.name, executor)
-
-    def _execute_vm(self, func, code, slots, super_func,
-                    yield_fn=None):
-        outer_async = getattr(self._tls, "in_async", False)
-        outer_yield = getattr(self._tls, "yield_fn", None)
-        # Only an async body may await; a plain function called
-        # from inside one is not itself async, like CPython.
-        self._tls.in_async = func.is_async
-        # A plain function called from a generator body must not
-        # inherit its yield point; a generator body gets its own.
-        self._tls.yield_fn = yield_fn
-        frames = self._frames()
-        frame = [func.filename, func.line, func.name]
-        frames.append(frame)
-        if code.cell_names or code.makes_functions:
-            # Captured locals live in this Env, shared with every
-            # nested function this activation creates, so it must
-            # be fresh per call (recursion included) -- the cached
-            # read-only Env is only for plain slot functions.
-            env = Env(func.closure)
-            env.local_names = func.local_names
-            env.global_names = set(func.global_names)
-            env.nonlocal_names = set(func.nonlocal_names)
-            env.qualname_prefix = func.qualname + ".<locals>."
-            for name in code.cell_names:
-                value = slots[code.slot_of[name]]
-                if value is not _UNBOUND:
-                    env.vars[name] = value
-        else:
-            env = self._vm_env_for(func)
-        try:
-            return self._run_code(code, slots, env,
-                                  super_func, frame, yield_fn,
-                                  func=func)
-        except BaseException as exc:
-            # Leaving the function: if nothing inside chained
-            # it, the caller's handled exception is its context.
-            self._note_raised(exc)
-            if isinstance(exc, (_Raise, PyroborosError)) and \
-                    getattr(exc, "pyro_frames", None) is None:
-                exc.pyro_frames = self._snapshot_frames()
-            raise
-        finally:
-            frames.pop()
-            self._tls.in_async = outer_async
-            self._tls.yield_fn = outer_yield
-
-    def _run_code(self, code, slots, env, super_func, frame,
-                  yield_fn=None, func=None):
-        stack = []
-        handlers = []
-        pc = 0
-
-        def locals_snapshot():
+        def snapshot():
+            env = holder["env"]
             snapshot = {}
             for name, slot in code.scope_slots.items():
                 if name in env.global_names or \
@@ -10268,9 +11186,167 @@ class Interpreter:
             for name, value in self._free_var_values(
                     free_names, env, func).items():
                 snapshot.setdefault(name, value)
+            live_record = record_ref() \
+                if record_ref is not None else None
+            pc = live_record.pc if live_record is not None else -1
+            for start, end, targets in code.comp_ranges:
+                if start <= pc < end:
+                    for name, slot in targets:
+                        if slots[slot] is not _UNBOUND:
+                            snapshot[name] = slots[slot]
+                        else:
+                            snapshot.pop(name, None)
             return snapshot
 
-        self._push_scope(env.root().vars, locals_snapshot)
+        return snapshot
+
+    def _vm_parked_record(self, func, code, slots):
+        """The frame record for a lazy VM body (generator,
+        coroutine, async generator), created at call time so
+        gi_frame/cr_frame/ag_frame work before it starts, with
+        f_back None like CPython."""
+        holder = {"env": None}
+        env = Env(func.closure)
+        env.local_names = func.local_names
+        env.global_names = set(func.global_names)
+        env.nonlocal_names = set(func.nonlocal_names)
+        holder["env"] = env
+        record = self._function_record(
+            func, func.closure.root().vars, None, parked=True)
+        provider = self._vm_locals_provider(
+            code, slots, holder, func, record)
+        record.locals_provider = provider
+
+        def clear_locals(_slots=slots, _holder=holder):
+            for index in range(len(_slots)):
+                _slots[index] = _UNBOUND
+            _holder["env"].vars.clear()
+
+        record.clear_callback = clear_locals
+        return record, holder, provider
+
+    def _make_vm_generator(self, func, code, slots, super_func):
+        """A lazy generator whose body is bytecode.  Arguments
+        are already bound into slots by the caller, so binding
+        errors raised at call time like CPython; the body runs
+        on the generator thread, parked at each YIELD."""
+        record, holder, provider = self._vm_parked_record(
+            func, code, slots)
+
+        def executor(yield_fn, _func=func, _code=code,
+                     _slots=slots, _super=super_func,
+                     _record=record, _holder=holder,
+                     _provider=provider):
+            return self._execute_vm(_func, _code, _slots, _super,
+                                    yield_fn, _record, _holder,
+                                    _provider)
+
+        gen = _ThreadGenerator(executor)
+        gen.interp = self
+        _attach_frame_record(gen, record)
+        return gen
+
+    def _make_vm_async(self, func, code, slots, super_func):
+        """A coroutine (or async generator) whose body is
+        bytecode.  Arguments are already bound into slots by
+        the caller, so binding errors raised at call time like
+        CPython; the body runs on the _AsyncDriver thread,
+        parked at each AWAIT (and each YIELD, for an async
+        generator), exactly like a tree-walker async body."""
+        record, holder, provider = self._vm_parked_record(
+            func, code, slots)
+
+        def executor(yield_fn, _func=func, _code=code,
+                     _slots=slots, _super=super_func,
+                     _record=record, _holder=holder,
+                     _provider=provider):
+            return self._execute_vm(_func, _code, _slots, _super,
+                                    yield_fn, _record, _holder,
+                                    _provider)
+
+        if func.is_generator:
+            result = PyroAsyncGenerator(self, func.name, executor)
+        else:
+            result = PyroCoroutine(self, func.name, executor)
+        _attach_frame_record(result, record)
+        return result
+
+    def _execute_vm(self, func, code, slots, super_func,
+                    yield_fn=None, record=None, holder=None,
+                    provider=None):
+        outer_async = getattr(self._tls, "in_async", False)
+        outer_yield = getattr(self._tls, "yield_fn", None)
+        # Only an async body may await; a plain function called
+        # from inside one is not itself async, like CPython.
+        self._tls.in_async = func.is_async
+        # A plain function called from a generator body must not
+        # inherit its yield point; a generator body gets its own.
+        self._tls.yield_fn = yield_fn
+        if record is None:
+            # A plain function: its frame's caller is whoever is
+            # running now.  A lazy body arrives with its record
+            # already made (f_back None, like CPython).
+            record = self._function_record(
+                func, func.closure.root().vars, None)
+            holder = {"env": None}
+        frame = record
+        self._push_record(record)
+        if code.cell_names or code.makes_functions:
+            # Captured locals live in this Env, shared with every
+            # nested function this activation creates, so it must
+            # be fresh per call (recursion included) -- the cached
+            # read-only Env is only for plain slot functions.
+            env = Env(func.closure)
+            env.local_names = func.local_names
+            env.global_names = set(func.global_names)
+            env.nonlocal_names = set(func.nonlocal_names)
+            env.qualname_prefix = func.qualname + ".<locals>."
+            for name in code.cell_names:
+                value = slots[code.slot_of[name]]
+                if value is not _UNBOUND:
+                    env.vars[name] = value
+        else:
+            env = self._vm_env_for(func)
+        holder["env"] = env
+        if provider is None:
+            provider = self._vm_locals_provider(
+                code, slots, holder, func, record)
+            record.locals_provider = provider
+
+            def clear_locals(_slots=slots, _holder=holder):
+                for index in range(len(_slots)):
+                    _slots[index] = _UNBOUND
+                _holder["env"].vars.clear()
+
+            record.clear_callback = clear_locals
+        record.globals_dict = env.root().vars
+        try:
+            return self._run_code(code, slots, env,
+                                  super_func, frame, yield_fn,
+                                  func=func, provider=provider)
+        except BaseException as exc:
+            # Leaving the function: if nothing inside chained
+            # it, the caller's handled exception is its context.
+            self._note_raised(exc)
+            if isinstance(exc, (_Raise, PyroborosError)) and \
+                    getattr(exc, "pyro_frames", None) is None:
+                exc.pyro_frames = self._snapshot_frames()
+            raise
+        finally:
+            self._pop_record(record)
+            self._tls.in_async = outer_async
+            self._tls.yield_fn = outer_yield
+
+    def _run_code(self, code, slots, env, super_func, frame,
+                  yield_fn=None, func=None, provider=None):
+        stack = []
+        handlers = []
+        pc = 0
+        if provider is None:
+            provider = self._vm_locals_provider(
+                code, slots, {"env": env}, func, frame)
+            frame.locals_provider = provider
+        self._push_scope(env.root().vars, provider)
         try:
             while True:
                 try:
@@ -10422,7 +11498,7 @@ class Interpreter:
                 if not with_exit:
                     continue
                 del stack[entry[3]:]
-                frame[1] = entry[4]
+                frame.line = entry[4]
                 self._note_raised(exc)
                 pushed = not isinstance(
                     exc, (_Return, _Break, _Continue))
@@ -10466,6 +11542,10 @@ class Interpreter:
         push = stack.append
         pop = stack.pop
         last_line = -1
+        # Only bodies with an inlined comprehension pay for pc
+        # tracking (it decides which comprehension targets are
+        # in the frame's locals right now).
+        track_pc = bool(code.comp_ranges)
         while True:
             # Branch temporaries must not retain the last
             # operand values while this body is parked at a
@@ -10487,9 +11567,11 @@ class Interpreter:
                 gen_env = closure = iterable = aiter = None
                 anext_method = None
             pc += 1
+            if track_pc:
+                frame.pc = pc
             if line != last_line:
                 last_line = line
-                frame[1] = line
+                frame.line = line
             if op == _OP_LOAD_FAST:
                 if slots[arg] is _UNBOUND:
                     self.error("UnboundLocalError: cannot access local "
@@ -10627,27 +11709,53 @@ class Interpreter:
                 gen_env.global_names = set(global_names)
                 gen_env.qualname_prefix = \
                     closure.qualname_prefix + "<genexpr>."
-                filename = frame[0]
+                filename = frame.filename
                 gen_line = line
+                gen_slots = [_UNBOUND] * gen_code.nlocals
+                gen_slots[0] = iterator
+                # The frame exists from creation, like CPython:
+                # gi_frame.f_locals is {".0": iterator} before
+                # the first item is pulled.
+                record = self._make_record(
+                    filename, gen_line, "<genexpr>",
+                    _FunctionCode(
+                        name="<genexpr>",
+                        qualname=closure.qualname_prefix
+                        + "<genexpr>",
+                        filename=filename,
+                        firstlineno=gen_line,
+                        varnames=(".0",) + tuple(targets),
+                        flags=0x23 | (0x200 if gen_is_async
+                                      else 0),
+                        freevars=gen_code.scope_free,
+                        argcount=1),
+                    gen_env.root().vars, None, parked=True)
+                provider = self._vm_locals_provider(
+                    gen_code, gen_slots, {"env": gen_env}, None,
+                    record)
+                record.locals_provider = provider
+
+                def clear_locals(_slots=gen_slots):
+                    for index in range(len(_slots)):
+                        _slots[index] = _UNBOUND
+
+                record.clear_callback = clear_locals
 
                 def executor(yield_fn, _code=gen_code,
-                             _iterator=iterator, _env=gen_env,
-                             _filename=filename, _line=gen_line,
-                             _is_async=gen_is_async):
+                             _slots=gen_slots, _env=gen_env,
+                             _is_async=gen_is_async,
+                             _record=record, _provider=provider):
                     # Runs on the generator thread, parked at
                     # each YIELD (and each AWAIT, for an async
                     # genexp), like a tree-walker genexp.
                     self._tls.yield_fn = yield_fn
                     self._tls.in_async = _is_async
-                    gen_frame = [_filename, _line, "<genexpr>"]
-                    frames = self._frames()
-                    frames.append(gen_frame)
-                    gen_slots = [_UNBOUND] * _code.nlocals
-                    gen_slots[0] = _iterator
+                    self._push_record(_record)
                     try:
                         return self._run_code(
-                            _code, gen_slots, _env, None,
-                            gen_frame, yield_fn)
+                            _code, _slots, _env, None,
+                            _record, yield_fn,
+                            provider=_provider)
                     except (_Raise, PyroborosError) as exc:
                         if getattr(exc, "pyro_frames",
                                    None) is None:
@@ -10655,14 +11763,17 @@ class Interpreter:
                                 self._snapshot_frames()
                         raise
                     finally:
-                        frames.pop()
+                        self._pop_record(_record)
 
                 if gen_is_async:
-                    push(PyroAsyncGenerator(self, "<genexpr>",
-                                            executor))
+                    agen = PyroAsyncGenerator(self, "<genexpr>",
+                                              executor)
+                    _attach_frame_record(agen, record)
+                    push(agen)
                 else:
                     gen = _ThreadGenerator(executor)
                     gen.interp = self
+                    _attach_frame_record(gen, record)
                     push(gen)
             elif op == _OP_YIELD:
                 # Park this thread until the consumer sends,
@@ -10745,7 +11856,7 @@ class Interpreter:
                     node, closure,
                     node.name if node.kind == "def" else "<lambda>",
                     defaults, kwdefaults)
-                func.filename = frame[0]
+                func.filename = frame.filename
                 push(func)
             elif op == _OP_MAKE_CLASS:
                 node, nbases, keyword_names = arg
@@ -11426,11 +12537,20 @@ class Interpreter:
                                                super_func)
             return self._execute_vm(func, code, slots, super_func)
         if func.is_generator or func.is_async:
-            def executor(yield_fn, _func=func, _local=local):
+            # The frame exists from call time, like CPython:
+            # gi_frame/cr_frame/ag_frame answer before the body
+            # starts, with f_back None.
+            provider = self._function_locals_provider(func, local)
+            record = self._function_record(
+                func, local.root().vars, provider, parked=True)
+            record.clear_callback = local.vars.clear
+
+            def executor(yield_fn, _func=func, _local=local,
+                         _record=record, _provider=provider):
                 self._tls.yield_fn = yield_fn
                 self._tls.in_async = _func.is_async
-                self._push_frame(_func.filename, _func.line, _func.name)
-                self._push_function_scope(_func, _local)
+                self._push_record(_record)
+                self._push_function_scope(_func, _local, _provider)
                 try:
                     self.exec_body(_func.body, _local)
                 except _Return as ret:
@@ -11440,22 +12560,29 @@ class Interpreter:
                     raise
                 finally:
                     self._pop_scope()
-                    self._pop_frame()
+                    self._pop_record(_record)
                 return None
 
             if func.is_async and func.is_generator:
-                return PyroAsyncGenerator(self, func.name, executor)
-            if func.is_async:
-                return PyroCoroutine(self, func.name, executor)
-            gen = _ThreadGenerator(executor)
-            gen.interp = self
-            return gen
+                result = PyroAsyncGenerator(self, func.name,
+                                            executor)
+            elif func.is_async:
+                result = PyroCoroutine(self, func.name, executor)
+            else:
+                result = _ThreadGenerator(executor)
+                result.interp = self
+            _attach_frame_record(result, record)
+            return result
         # A plain function called from inside an async body is not
         # itself async: await in it is an error, like CPython.
         outer_async = getattr(self._tls, "in_async", False)
         self._tls.in_async = False
-        self._push_frame(func.filename, func.line, func.name)
-        self._push_function_scope(func, local)
+        provider = self._function_locals_provider(func, local)
+        record = self._function_record(
+            func, local.root().vars, provider)
+        record.clear_callback = local.vars.clear
+        self._push_record(record)
+        self._push_function_scope(func, local, provider)
         try:
             self.exec_body(func.body, local)
         except _Return as ret:
@@ -11467,7 +12594,7 @@ class Interpreter:
             raise
         finally:
             self._pop_scope()
-            self._pop_frame()
+            self._pop_record(record)
             self._tls.in_async = outer_async
         return None
 
@@ -12014,15 +13141,18 @@ class Interpreter:
             value = self.evaluate(node.operand, env)
             if node.op == "not":
                 return not self.truthy(value)
+            self._set_line(node)
             return self.unary(node.op, value, node)
         if kind == "binop":
             left = self.evaluate(node.left, env)
             right = self.evaluate(node.right, env)
+            self._set_line(node)
             return self.binary(node.op, left, right, node)
         if kind == "compare":
             left = self.evaluate(node.left, env)
             for op, comparator in zip(node.ops, node.comparators):
                 right = self.evaluate(comparator, env)
+                self._set_line(node)
                 if not self.compare(op, left, right, node):
                     return False
                 left = right
@@ -12046,12 +13176,16 @@ class Interpreter:
                     self._dict_update(kwargs, self.evaluate(value_node, env), node)
                 else:
                     kwargs[name] = self.evaluate(value_node, env)
+            self._set_line(node)
             return self.call_value(func, args, kwargs, node)
         if kind == "attr":
-            return self.get_attr(self.evaluate(node.value, env), node.attr, node)
+            obj = self.evaluate(node.value, env)
+            self._set_line(node)
+            return self.get_attr(obj, node.attr, node)
         if kind == "subscript":
             obj = self.evaluate(node.value, env)
             key = self.evaluate(node.slice, env)
+            self._set_line(node)
             return self.get_item(obj, key, node)
         if kind == "slice":
             lower = self.evaluate(node.lower, env) if node.lower else None
@@ -12063,7 +13197,9 @@ class Interpreter:
                     not getattr(self._tls, "in_async", False):
                 self.error("SyntaxError: 'await' outside async function",
                            node)
-            return self.await_value(self.evaluate(node.value, env), node)
+            value = self.evaluate(node.value, env)
+            self._set_line(node)
+            return self.await_value(value, node)
         if kind == "lambda":
             return self.make_function(node, env, "<lambda>")
         if kind in ("listcomp", "setcomp", "dictcomp", "genexp"):
@@ -12073,6 +13209,7 @@ class Interpreter:
             if yield_fn is None:
                 self.error("SyntaxError: 'yield' outside function", node)
             value = self.evaluate(node.value, env) if node.value else None
+            self._set_line(node)
             return yield_fn(value)
         if kind == "yieldfrom":
             yield_fn = getattr(self._tls, "yield_fn", None)
@@ -12080,6 +13217,7 @@ class Interpreter:
                 self.error("SyntaxError: 'yield' outside function", node)
             delegate = self.evaluate(node.value, env)
             iterator = self.iterate(delegate, node)
+            self._set_line(node)
             return self.yield_from(iterator, yield_fn)
         if kind == "starred":
             return self.evaluate(node.value, env)
@@ -12194,18 +13332,47 @@ class Interpreter:
                 first = self.call_value(aiter, [], {}, node)
             else:
                 first = self.iterate(first, node)
-            filename = getattr(self, "filename", None) or "<pyroboros>"
+            filename = env.root().vars.get(
+                "__file__",
+                getattr(self, "filename", None) or "<pyroboros>")
+            refs, targets = _genexp_refs(node)
+            ordered_targets = []
+            for gen in node.generators:
+                names = set()
+                _target_names(gen.target, names)
+                for name in sorted(names):
+                    if name not in ordered_targets:
+                        ordered_targets.append(name)
 
-            def executor(yield_fn, _filename=filename, _line=node.line,
-                         _is_async=is_async_gen, _first=first):
+            def genexp_locals(_first=first):
+                # A genexp is its own scope: locals() is the
+                # outermost iterator as ".0", free variables,
+                # plus the targets.
+                snapshot = {".0": _first}
+                snapshot.update(self._free_var_values(
+                    refs - targets, comp_env))
+                snapshot.update(comp_env.vars)
+                return snapshot
+
+            record = self._make_record(
+                filename, node.line, "<genexpr>",
+                _FunctionCode(
+                    name="<genexpr>",
+                    qualname=env.qualname_prefix + "<genexpr>",
+                    filename=filename, firstlineno=node.line,
+                    varnames=(".0",) + tuple(ordered_targets),
+                    flags=0x23 | (0x200 if is_async_gen else 0),
+                    freevars=tuple(sorted(refs - targets)),
+                    argcount=1),
+                parent_scope[0], genexp_locals, parked=True)
+            record.clear_callback = comp_env.vars.clear
+
+            def executor(yield_fn, _is_async=is_async_gen,
+                         _first=first, _record=record):
                 self._tls.yield_fn = yield_fn
                 self._tls.in_async = _is_async
-                self._push_frame(_filename, _line, "<genexpr>")
-                # A genexp is its own scope: locals() is the
-                # outermost iterator as ".0" plus the targets.
-                self._push_scope(
-                    parent_scope[0],
-                    lambda: dict({".0": _first}, **comp_env.vars))
+                self._push_record(_record)
+                self._push_scope(parent_scope[0], genexp_locals)
                 try:
                     walk(0, yield_fn, _first)
                 except (_Raise, PyroborosError) as exc:
@@ -12214,19 +13381,31 @@ class Interpreter:
                     raise
                 finally:
                     self._pop_scope()
-                    self._pop_frame()
+                    self._pop_record(_record)
                 return None
 
             if is_async_gen:
-                return PyroAsyncGenerator(self, "<genexpr>", executor)
-            gen = _ThreadGenerator(executor)
-            gen.interp = self
-            return gen
+                result = PyroAsyncGenerator(self, "<genexpr>",
+                                            executor)
+            else:
+                result = _ThreadGenerator(executor)
+                result.interp = self
+            _attach_frame_record(result, record)
+            return result
+        # An inlined comprehension has no frame of its own in
+        # CPython: its targets join the enclosing frame's locals
+        # for the duration.
+        record = self._current_record()
+        if record is not None:
+            record.overlays.append(comp_env.vars)
         self._push_scope(parent_scope[0], comp_locals)
         try:
             walk(0, results.append)
         finally:
             self._pop_scope()
+            if record is not None and comp_env.vars in \
+                    record.overlays:
+                record.overlays.remove(comp_env.vars)
         if node.kind == "listcomp":
             return results
         if node.kind == "setcomp":
@@ -13104,6 +14283,8 @@ class Interpreter:
                 elif isinstance(cls, type):
                     names.update(cls.__dict__.keys())
             names.discard("__qualname__")
+            names = {name for name in names
+                     if not name.startswith("_pyroboros_")}
             if obj.cls.has_dict:
                 names.add("__dict__")
             if self._weakref_supported(obj.cls):
@@ -13127,6 +14308,8 @@ class Interpreter:
                 elif isinstance(cls, type):
                     names.update(cls.__dict__.keys())
             names.discard("__qualname__")
+            names = {name for name in names
+                     if not name.startswith("_pyroboros_")}
             if obj.has_dict:
                 names.add("__dict__")
             if self._weakref_supported(obj):
@@ -13145,6 +14328,8 @@ class Interpreter:
                 result = self.call_value(custom, [], {}, None)
                 return sorted(self.iterate(result, None))
             return sorted(obj.env.vars.keys())
+        if isinstance(obj, (frame, traceback, _FunctionCode)):
+            return obj.__dir__()
         return _host_builtins.dir(obj)
 
     def _object_attr(self, obj, name, bound=True):
@@ -13297,7 +14482,7 @@ class Interpreter:
             if name == "__isabstractmethod__":
                 return False
             if name == "__code__":
-                return _FunctionCode(obj)
+                return _function_code(obj)
             if name == "__globals__":
                 return obj.closure.root().vars
             if name == "__builtins__":
@@ -13355,20 +14540,75 @@ class Interpreter:
                     if isinstance(iterable, PyInstance)
                     else iterable, value)
             return fromkeys
-        if obj is sys and name in ("exception", "exc_info"):
+        if name == "__class__":
+            if isinstance(obj, frame):
+                return types.FrameType
+            if isinstance(obj, traceback):
+                return types.TracebackType
+            if isinstance(obj, _FunctionCode):
+                return types.CodeType
+        if name == "with_traceback" and _is_exception_value(obj):
+            def with_traceback(tb, _obj=obj):
+                try:
+                    return _set_traceback(_obj, tb)
+                except TypeError as exc:
+                    raise _Raise(exc)
+            return with_traceback
+        if obj is sys and name in (
+                "exception", "exc_info", "_getframe",
+                "_current_frames", "settrace", "gettrace",
+                "setprofile", "getprofile"):
             # The host functions would report the interpreter's
-            # own _Raise wrapper; answer from the handled stack.
+            # own _Raise wrapper and host frames; answer from
+            # the interpreted exception/frame stacks instead.
             if name == "exception":
                 return lambda: self.exception_stack[-1] \
                     if self.exception_stack else None
-            def exc_info():
-                if not self.exception_stack:
-                    return (None, None, None)
-                value = self.exception_stack[-1]
-                exc_type = value.cls \
-                    if isinstance(value, PyInstance) else type(value)
-                return (exc_type, value, _get_traceback(value))
-            return exc_info
+            if name == "exc_info":
+                def exc_info():
+                    if not self.exception_stack:
+                        return (None, None, None)
+                    value = self.exception_stack[-1]
+                    exc_type = value.cls \
+                        if isinstance(value, PyInstance) \
+                        else type(value)
+                    return (exc_type, value, _get_traceback(value))
+                return exc_info
+            if name == "_getframe":
+                def getframe(*args):
+                    if len(args) > 1:
+                        raise _Raise(TypeError(
+                            "_getframe expected at most 1 "
+                            "argument, got %d" % len(args)))
+                    depth = self._index_value(
+                        args[0] if args else 0, node)
+                    if not isinstance(depth, int):
+                        raise _Raise(TypeError(
+                            "'%s' object cannot be interpreted "
+                            "as an integer"
+                            % self._type_name(args[0])))
+                    return self._getframe(depth)
+                return getframe
+            if name == "_current_frames":
+                return lambda: self._current_frames()
+            if name == "settrace":
+                def settrace(func):
+                    # CPython: the current frame's f_trace is
+                    # unchanged; frames created afterwards
+                    # inherit the trace function (see
+                    # _FrameRecord).  It is stored and reported
+                    # but never invoked.
+                    self._trace_func = func
+                    return None
+                return settrace
+            if name == "gettrace":
+                return lambda: self._trace_func
+            if name == "setprofile":
+                def setprofile(func):
+                    self._profile_func = func
+                    return None
+                return setprofile
+            return lambda: self._profile_func
         if name in ("__cause__", "__context__") and \
                 _is_exception_value(obj):
             return _get_chain(obj, name)
@@ -13640,6 +14880,12 @@ class Interpreter:
             self.error("AttributeError: %r object has no attribute "
                        "'__dict__'" % obj.cls.name, node)
         if name == "__class__" and class_value is _MISSING:
+            if obj.cls.lookup("_pyroboros_frame") is True:
+                return types.FrameType
+            if obj.cls.lookup("_pyroboros_traceback") is True:
+                return types.TracebackType
+            if obj.cls.lookup("_pyroboros_code") is True:
+                return types.CodeType
             return obj.cls
         if name in obj.dict:
             return obj.dict[name]
@@ -13651,6 +14897,14 @@ class Interpreter:
             return False
         if name == "__traceback__" and _is_exception_value(obj):
             return _get_traceback(obj)
+        if name == "with_traceback" and _is_exception_value(obj) \
+                and class_value is _MISSING:
+            def with_traceback(tb, _obj=obj):
+                try:
+                    return _set_traceback(_obj, tb)
+                except TypeError as exc:
+                    raise _Raise(exc)
+            return with_traceback
         if class_value is not _MISSING:
             get = self._descriptor_method(class_value, "__get__")
             if get is not None:
@@ -14047,6 +15301,26 @@ class Interpreter:
                    % name, node)
 
     def set_attr(self, obj, name, value, node):
+        if (isinstance(obj, _FunctionCode) or (
+                isinstance(obj, PyInstance)
+                and obj.cls.lookup("_pyroboros_code") is True)) \
+                and not name.startswith("_co_"):
+            if name.startswith("co_") or name in (
+                    "replace", "_pyroboros_code"):
+                self.error("AttributeError: readonly attribute",
+                           node)
+            self.error(
+                "AttributeError: 'code' object has no "
+                "attribute %r" % name, node)
+        if name == "__traceback__" and _is_exception_value(obj) \
+                and not (isinstance(obj, PyInstance)
+                         and obj.cls.find("__traceback__")
+                         is not _MISSING):
+            try:
+                _set_traceback(obj, value)
+            except TypeError as exc:
+                raise _Raise(exc)
+            return
         if isinstance(obj, PyInstance):
             hook = obj.cls.find("__setattr__")
             if hook is not _MISSING:
@@ -14215,6 +15489,17 @@ class Interpreter:
         obj.dict[name] = value
 
     def del_attr(self, obj, name, node, use_hook=True):
+        if (isinstance(obj, _FunctionCode) or (
+                isinstance(obj, PyInstance)
+                and obj.cls.lookup("_pyroboros_code") is True)) \
+                and not name.startswith("_co_"):
+            if name.startswith("co_") or name in (
+                    "replace", "_pyroboros_code"):
+                self.error("AttributeError: readonly attribute",
+                           node)
+            self.error(
+                "AttributeError: 'code' object has no "
+                "attribute %r" % name, node)
         if isinstance(obj, PyInstance):
             if use_hook:
                 hook = obj.cls.find("__delattr__")
@@ -16150,6 +17435,7 @@ class Interpreter:
             if deep:
                 memo[id(x)] = y
             if state is not None:
+                state = _strip_pyro_state(state)
                 if deep:
                     state = deepcopy(state, memo)
                 setstate = _MISSING
@@ -16274,6 +17560,10 @@ class Interpreter:
                 return "cannot pickle 'staticmethod' object"
             if isinstance(x, _ClassMethod):
                 return "cannot pickle 'classmethod' object"
+            if isinstance(x, frame):
+                return "cannot pickle 'frame' object"
+            if isinstance(x, traceback):
+                return "cannot pickle 'traceback' object"
             return None
 
         def copy(x):
@@ -16301,7 +17591,8 @@ class Interpreter:
                 return reconstruct(x, None, *rv)
             if isinstance(x, (PyClass, _Property, TypeVar,
                               TypeVarTuple, ParamSpec,
-                              TypeAliasType, _PyGenericAlias)):
+                              TypeAliasType, _PyGenericAlias,
+                              _FunctionCode)):
                 return x
             if isinstance(x, PyFunction):
                 if x.bound_self is not None:
@@ -16391,7 +17682,8 @@ class Interpreter:
                 return reconstruct(x, memo, *rv)
             if isinstance(x, (PyClass, _Property, TypeVar,
                               TypeVarTuple, ParamSpec,
-                              TypeAliasType, _PyGenericAlias)):
+                              TypeAliasType, _PyGenericAlias,
+                              _FunctionCode)):
                 return x
             if isinstance(x, PyFunction):
                 if x.bound_self is not None:
@@ -17113,6 +18405,7 @@ class Interpreter:
             if dictitems is not None:
                 batch_setitems(state, dictitems)
             if state_arg is not None:
+                state_arg = _strip_pyro_state(state_arg)
                 if state_setter is None:
                     save(state, state_arg)
                     write(state, op["BUILD"])
@@ -17189,6 +18482,15 @@ class Interpreter:
             if isinstance(obj, _ClassMethod):
                 raise _Raise(TypeError(
                     "cannot pickle 'classmethod' object"))
+            if isinstance(obj, frame):
+                raise _Raise(TypeError(
+                    "cannot pickle 'frame' object"))
+            if isinstance(obj, traceback):
+                raise _Raise(TypeError(
+                    "cannot pickle 'traceback' object"))
+            if isinstance(obj, _FunctionCode):
+                raise _Raise(TypeError(
+                    "cannot pickle code objects"))
             if isinstance(obj, PyInstance):
                 reduce_ex = obj.cls.find("__reduce_ex__")
                 if reduce_ex is not _MISSING and \
@@ -18262,6 +19564,7 @@ class Interpreter:
         interp = self
         host = importlib.import_module("inspect")
         host_functools = importlib.import_module("functools")
+        host_linecache = importlib.import_module("linecache")
         Parameter = host.Parameter
         Signature = host.Signature
         empty = Parameter.empty
@@ -18279,7 +19582,8 @@ class Interpreter:
                 PyFunction, PyClass, PyInstance, PyModule,
                 _GeneratedMethod, _BoundGeneratedMethod,
                 _BoundClassMethod, _StaticMethod, _ClassMethod,
-                _Property, member_descriptor, _FunctionCode, _Cell))
+                _Property, member_descriptor, _FunctionCode, _Cell,
+                frame, traceback))
 
         def builtin_name(obj):
             # A builtin wrapper (len, print, int, ...) stands
@@ -19186,6 +20490,8 @@ class Interpreter:
             return result
 
         def getfile(obj):
+            if isinstance(obj, frame):
+                return obj.f_code.co_filename
             if isinstance(obj, PyFunction):
                 return obj.filename
             if isinstance(obj, _BoundClassMethod) and isinstance(
@@ -19217,7 +20523,9 @@ class Interpreter:
 
         def getmodule(obj):
             name = None
-            if isinstance(obj, PyFunction):
+            if isinstance(obj, frame):
+                name = obj.f_globals.get("__name__")
+            elif isinstance(obj, PyFunction):
                 name = obj.module_name
             elif isinstance(obj, PyClass):
                 name = obj.namespace.get("__module__")
@@ -19235,6 +20543,9 @@ class Interpreter:
         def getsourcelines(obj):
             filename = None
             line = None
+            if isinstance(obj, frame):
+                # CPython cannot get source lines for a frame.
+                raise _Raise(OSError("could not get source code"))
             if isinstance(obj, PyFunction):
                 filename, line = obj.filename, obj.line
             elif isinstance(obj, PyClass):
@@ -19294,6 +20605,143 @@ class Interpreter:
                 return host.GEN_CREATED
             return host.getgeneratorstate(gen)
 
+        # -- frames ---------------------------------------------------
+        # Only interpreted frames exist here: the shim's own host
+        # frames never appear, so stack()[0] is the caller and
+        # currentframe() is the interpreted frame running now.
+        def isframe(obj):
+            return isinstance(obj, frame) or host.isframe(obj)
+
+        def currentframe():
+            record = interp._current_record()
+            return record.materialize() if record is not None \
+                else None
+
+        def frame_info(record, lineno, context):
+            code_context = None
+            index = None
+            if context > 0:
+                start = lineno - 1 - context // 2
+                try:
+                    lines = host_linecache.getlines(
+                        record.filename)[start:start + context]
+                except Exception:
+                    lines = None
+                if lines:
+                    code_context = lines
+                    index = min(lineno - 1 - start,
+                                len(lines) - 1)
+            return host.FrameInfo(record.materialize(),
+                                  record.filename, lineno,
+                                  record.name, code_context,
+                                  index)
+
+        def getframeinfo(frm, context=1):
+            if isinstance(frm, frame):
+                record = frm._record
+                return frame_info(record, record.line, context)
+            return host.getframeinfo(frm, context)
+
+        def getouterframes(frm, context=1):
+            if isinstance(frm, frame):
+                result = []
+                record = frm._record
+                while record is not None:
+                    result.append(frame_info(
+                        record, record.line, context))
+                    record = record.back
+                return result
+            return host.getouterframes(frm, context)
+
+        def getinnerframes(tb, context=1):
+            if isinstance(tb, traceback):
+                result = []
+                while tb is not None:
+                    if isinstance(tb, traceback):
+                        frm = tb.tb_frame
+                        if frm is not None:
+                            result.append(frame_info(
+                                frm._record, tb.tb_lineno,
+                                context))
+                        tb = tb.tb_next
+                    else:
+                        result.extend(
+                            host.getinnerframes(tb, context))
+                        break
+                return result
+            return host.getinnerframes(tb, context)
+
+        def stack(context=1):
+            record = interp._current_record()
+            result = []
+            while record is not None:
+                result.append(frame_info(
+                    record, record.line, context))
+                record = record.back
+            return result
+
+        def trace(context=1):
+            if not interp.exception_stack:
+                return []
+            entries = _traceback_entries(
+                interp.exception_stack[-1])
+            if not entries:
+                return []
+            return [frame_info(entry[3], entry[1], context)
+                    for entry in entries if len(entry) > 3
+                    and entry[3] is not None]
+
+        def getargvalues(frm):
+            if isinstance(frm, frame):
+                code = frm.f_code
+                varnames = code.co_varnames
+                count = code.co_argcount + code.co_kwonlyargcount
+                args = list(varnames[:count])
+                varargs = None
+                keywords = None
+                if code.co_flags & 0x04:  # CO_VARARGS
+                    varargs = varnames[count]
+                    count += 1
+                if code.co_flags & 0x08:  # CO_VARKEYWORDS
+                    keywords = varnames[count]
+                return host.ArgInfo(args, varargs, keywords,
+                                    frm.f_locals)
+            return host.getargvalues(frm)
+
+        def getclosurevars(func):
+            if not isinstance(func, PyFunction):
+                return host.getclosurevars(func)
+            # CPython's algorithm: nonlocals from co_freevars,
+            # globals/builtins/unbound from co_names.
+            nonlocals = {}
+            for name in _true_freevars(func):
+                if name == "__class__" and \
+                        func.owner_class is not None:
+                    nonlocals[name] = func.owner_class
+                    continue
+                env = func.closure
+                while env is not None and env.parent is not None:
+                    if not env.is_class and name in env.vars:
+                        nonlocals[name] = env.vars[name]
+                        break
+                    env = env.parent
+            globals_dict = func.closure.root().vars \
+                if func.closure is not None else {}
+            globals_found = {}
+            builtins_found = {}
+            unbound = set()
+            for name in _code_names(func):
+                if name in ("None", "True", "False"):
+                    continue
+                if name in globals_dict:
+                    globals_found[name] = globals_dict[name]
+                elif name in interp.builtins:
+                    builtins_found[name] = interp.builtins[name]
+                else:
+                    unbound.add(name)
+            return host.ClosureVars(nonlocals, globals_found,
+                                    builtins_found, unbound)
+
         env = Env()
         env.vars["__name__"] = "inspect"
         env.vars["__package__"] = ""
@@ -19345,12 +20793,15 @@ class Interpreter:
             "getsourcelines": getsourcelines,
             "getsource": getsource,
             "getgeneratorstate": getgeneratorstate,
-            # No interpreted frames to show: currentframe()
-            # answers None, as CPython allows when frame support
-            # is missing, instead of leaking host frames.
-            "currentframe": lambda: None,
-            "stack": lambda context=1: [],
-            "trace": lambda context=1: [],
+            "isframe": isframe,
+            "currentframe": currentframe,
+            "getframeinfo": getframeinfo,
+            "getouterframes": getouterframes,
+            "getinnerframes": getinnerframes,
+            "stack": stack,
+            "trace": trace,
+            "getargvalues": getargvalues,
+            "getclosurevars": getclosurevars,
         }
         for name, value in overrides.items():
             if hasattr(value, "__name__"):
@@ -19689,6 +21140,10 @@ def make_builtins(interp):
             return types.MemberDescriptorType
         if isinstance(value, _FunctionCode):
             return types.CodeType
+        if isinstance(value, frame):
+            return types.FrameType
+        if isinstance(value, traceback):
+            return types.TracebackType
         if isinstance(value, _Cell):
             return types.CellType
         pyro_class = getattr(value, "_pyroboros_class", None)
@@ -19762,6 +21217,14 @@ def make_builtins(interp):
         if cls is types.MemberDescriptorType:
             return isinstance(value, member_descriptor) or \
                 isinstance(value, types.MemberDescriptorType)
+        if cls is types.FrameType:
+            return isinstance(value, (frame, types.FrameType))
+        if cls is types.TracebackType:
+            return isinstance(value, (traceback,
+                                      types.TracebackType))
+        if cls is types.CodeType:
+            return isinstance(value, (_FunctionCode,
+                                      types.CodeType))
         if isinstance(cls, type):
             return isinstance(value, cls)
         return False
@@ -20116,27 +21579,48 @@ def make_builtins(interp):
             else scope_globals
         return env, scope_globals, scope_locals, None
 
+    def _eval_record(scope_globals, scope_locals, live_locals):
+        # eval/exec run in their own <module> frame, like
+        # CPython, with the caller as f_back.  At module level
+        # its locals are the live module dict.
+        provider = scope_globals if live_locals is scope_globals \
+            else scope_locals
+        record = interp._make_record(
+            "<string>", 1, "<module>",
+            _FunctionCode(name="<module>", filename="<string>",
+                          firstlineno=1),
+            scope_globals, provider)
+        return record, provider
+
     def _evaluate_builtin(source, globals_dict=None, locals_dict=None):
         # Interpreted by Pyroboros itself, never by the host evaluator.
-        env, scope_globals, scope_locals, _live = _eval_env(
+        env, scope_globals, scope_locals, live_locals = _eval_env(
             globals_dict, locals_dict)
         tree = parse(source, "<eval>")
-        interp._push_scope(scope_globals, scope_locals)
+        record, provider = _eval_record(
+            scope_globals, scope_locals, live_locals)
+        interp._push_record(record)
+        interp._push_scope(scope_globals, provider)
         try:
             if len(tree.body) == 1 and tree.body[0].kind == "expr":
                 return interp.evaluate(tree.body[0].value, env)
             return interp.exec_body(tree.body, env)
         finally:
             interp._pop_scope()
+            interp._pop_record(record)
 
     def _execute_builtin(source, globals_dict=None, locals_dict=None):
         env, scope_globals, scope_locals, live_locals = _eval_env(
             globals_dict, locals_dict)
-        interp._push_scope(scope_globals, scope_locals)
+        record, provider = _eval_record(
+            scope_globals, scope_locals, live_locals)
+        interp._push_record(record)
+        interp._push_scope(scope_globals, provider)
         try:
             interp.exec_body(parse(source, "<exec>").body, env)
         finally:
             interp._pop_scope()
+            interp._pop_record(record)
         if globals_dict is not None:
             globals_dict.update(env.vars)
         elif live_locals is scope_globals:
@@ -20380,7 +21864,8 @@ def format_error(exc, interp, _seen=None):
         message = "%s: %s" % (type(exc).__name__, exc)
     if frames:
         lines = ["Traceback (most recent call last):"]
-        for filename, line, name in frames:
+        for entry in frames:
+            filename, line, name = entry[0], entry[1], entry[2]
             location = '  File "%s"' % filename
             if line:
                 location += ", line %d" % line
@@ -20471,11 +21956,19 @@ def repl():
             continue
         try:
             tree = parse(source, "<stdin>")
+            record = interp._make_record(
+                "<stdin>", 1, "<module>",
+                _FunctionCode(name="<module>",
+                              filename="<stdin>",
+                              firstlineno=1),
+                env.vars, env.vars)
+            interp._push_record(record)
             interp._push_scope(env.vars, env.vars)
             try:
                 result = interp.exec_body(tree.body, env)
             finally:
                 interp._pop_scope()
+                interp._pop_record(record)
             if result is not None:
                 print(interp.to_repr(result))
         except (_Raise, PyroborosError) as exc:

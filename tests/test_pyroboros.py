@@ -6470,6 +6470,268 @@ coro.close()
 agen = agf(1)
 print(inspect.isasyncgen(agen))
 """,
+    # interpreted frame objects (v0.35.0)
+    """
+import inspect, sys
+def inner(x):
+    fr = inspect.currentframe()
+    print(fr.f_code.co_name, fr.f_lineno, fr.f_back.f_code.co_name,
+          fr.f_back.f_lineno, sorted(fr.f_locals), fr.f_locals['x'])
+    print(sys._getframe(0) is fr, sys._getframe(1).f_code.co_name,
+          sys._getframe(2).f_code.co_name)
+    print(inspect.isframe(fr), type(fr).__name__,
+          fr.f_globals['__name__'], type(fr.f_builtins).__name__)
+    return fr
+def outer():
+    return inner(41)
+fr = outer()
+print('after return', fr.f_code.co_name, fr.f_lineno,
+      fr.f_back.f_code.co_name, sorted(fr.f_locals),
+      fr.f_locals['x'])
+try:
+    sys._getframe(10000)
+except ValueError as e:
+    print(type(e).__name__, e)
+try:
+    sys._getframe('x')
+except TypeError as e:
+    print(type(e).__name__, e)
+print(inspect.currentframe().f_code.co_name)
+""",
+    """
+import inspect
+def leaf():
+    return inspect.stack()
+def mid():
+    return leaf()
+stack = mid()
+print([(s.function, s.lineno, s.code_context, s.index)
+       for s in stack[:3]])
+print(stack[0].frame.f_code.co_name, stack[1].filename)
+print([s.function for s in inspect.stack(0)[:1]],
+      inspect.stack(0)[0].code_context)
+fr = stack[0].frame
+print([s.function for s in inspect.getouterframes(fr)[:3]])
+info = inspect.getframeinfo(fr)
+print(info.function, info.lineno, info.code_context, info.index)
+""",
+    """
+import inspect, sys
+def boom():
+    raise ValueError('bang')
+try:
+    boom()
+except ValueError as e:
+    print([(s.function, s.lineno) for s in inspect.trace()])
+    tb = e.__traceback__
+    chain = []
+    while tb is not None:
+        chain.append((tb.tb_frame.f_code.co_name, tb.tb_lineno))
+        tb = tb.tb_next
+    print(chain)
+    print(sys.exc_info()[0].__name__,
+          sys.exc_info()[2].tb_frame.f_code.co_name)
+    print([s.function for s in
+           inspect.getinnerframes(e.__traceback__)])
+print(inspect.trace())
+""",
+    """
+import inspect
+def gen(start):
+    total = start
+    print('gen stack', [s.function for s in inspect.stack()[:2]])
+    yield total
+    total += 1
+    yield total
+g = gen(10)
+print(g.gi_frame.f_code.co_name, g.gi_frame.f_lineno,
+      g.gi_frame.f_locals, g.gi_frame.f_back, g.gi_running)
+print(next(g))
+print(g.gi_frame.f_lineno, g.gi_frame.f_locals, g.gi_running)
+print(next(g), g.gi_frame.f_locals)
+try:
+    next(g)
+except StopIteration:
+    pass
+print(g.gi_frame, g.gi_code.co_name)
+def inner_gen():
+    print('inner stack', [s.function for s in inspect.stack()[:3]])
+    yield 1
+def outer_gen():
+    yield from inner_gen()
+print(list(outer_gen()))
+""",
+    """
+import inspect
+class C:
+    fr = inspect.currentframe()
+    print(fr.f_code.co_name, fr.f_back.f_code.co_name,
+          fr.f_locals is not fr.f_globals)
+    x = 5
+    print(fr.f_locals['x'])
+    fr.f_locals['y'] = 6
+print(C.x, C.y, C.fr.f_locals['y'])
+lam = lambda q: (inspect.currentframe().f_code.co_name,
+                 inspect.currentframe().f_locals['q'],
+                 inspect.currentframe().f_back.f_code.co_name)
+print(lam(7))
+def compfn():
+    a = 10
+    return [(inspect.currentframe().f_code.co_name,
+             inspect.currentframe().f_locals.get('i'),
+             inspect.currentframe().f_locals.get('a'))
+            for i in range(2)]
+print(compfn())
+print([(inspect.currentframe().f_locals.get('i'),
+        'i' in globals()) for i in range(2)])
+gx = (inspect.currentframe().f_code.co_name for i in range(2))
+print(gx.gi_frame.f_code.co_name, sorted(gx.gi_frame.f_locals))
+print(list(gx), gx.gi_frame)
+""",
+    """
+import inspect
+value = 'global'
+def f(a, b=2):
+    value = 'local'
+    fr = inspect.currentframe()
+    fr.f_locals['value'] = 'written'
+    fr.f_locals['brand_new'] = 99
+    print(value, fr.f_locals['value'], fr.f_locals['brand_new'],
+          fr.f_globals['value'], locals() is fr.f_locals)
+    del fr.f_locals['a']
+    print(fr.f_locals['a'])
+    return fr
+fr = f(1)
+print(sorted(fr.f_locals), fr.f_locals['value'],
+      fr.f_locals['brand_new'])
+fr.clear()
+print('cleared', fr.f_locals, fr.f_back.f_code.co_name)
+mod_fr = inspect.currentframe()
+print(mod_fr.f_locals is mod_fr.f_globals)
+mod_fr.f_locals['made_by_frame'] = 123
+print(made_by_frame)
+def withargs(a, b=2, *c, d=4, **e):
+    x = 5
+    print(inspect.getargvalues(inspect.currentframe()))
+withargs(1, 2, 3, d=4, z=9)
+""",
+    """
+import inspect, sys
+fr = inspect.currentframe()
+print(fr.f_trace, fr.f_trace_lines, fr.f_trace_opcodes)
+fr.f_trace_lines = False
+fr.f_trace_opcodes = True
+print(fr.f_trace_lines, fr.f_trace_opcodes)
+try:
+    fr.f_lineno = 1
+except ValueError as e:
+    print(type(e).__name__, e)
+try:
+    fr.f_code = None
+except AttributeError as e:
+    print(type(e).__name__, e)
+try:
+    fr.newattr = 1
+except AttributeError as e:
+    print(type(e).__name__, e)
+try:
+    fr.clear()
+except RuntimeError as e:
+    print(type(e).__name__, e)
+print([name for name in dir(fr) if name.startswith('f_')])
+print(sys.gettrace())
+def tracer(frame, event, arg):
+    return tracer
+sys.settrace(tracer)
+print(sys.gettrace() is tracer,
+      inspect.currentframe().f_trace)
+def probe():
+    return inspect.currentframe().f_trace is tracer
+print(probe())
+sys.settrace(None)
+print(sys.gettrace(), probe())
+""",
+    """
+import asyncio, inspect
+async def inner_async(x):
+    print('async stack',
+          [s.function for s in inspect.stack()[:2]])
+    print('async locals', inspect.currentframe().f_locals)
+    return x + 1
+async def outer_async():
+    return await inner_async(41)
+print(asyncio.run(outer_async()))
+async def agen():
+    yield inspect.currentframe().f_code.co_name
+    yield 2
+async def use_agen():
+    ag = agen()
+    print('ag frame', ag.ag_frame.f_code.co_name,
+          ag.ag_frame.f_lineno, ag.ag_running)
+    print([item async for item in ag])
+    print('ag done', ag.ag_frame, ag.ag_code.co_name)
+asyncio.run(use_agen())
+async def coro():
+    return 5
+c = coro()
+print(c.cr_frame.f_code.co_name, c.cr_frame.f_locals, c.cr_running)
+print(asyncio.run(c), c.cr_frame, c.cr_code.co_name)
+""",
+    """
+import inspect
+def outer():
+    v = 42
+    def inner():
+        fr = inspect.currentframe()
+        print(fr.f_code.co_name, sorted(fr.f_locals),
+              fr.f_locals['v'],
+              fr.f_code.co_freevars, fr.f_back.f_code.co_name)
+        return v
+    cv = inspect.getclosurevars(inner)
+    print(cv.nonlocals, sorted(cv.globals), sorted(cv.builtins),
+          sorted(cv.unbound))
+    return inner
+print(outer()())
+def f(a, /, b, *c, d, **e):
+    pass
+code = f.__code__
+print(code.co_name, code.co_varnames, code.co_argcount,
+      code.co_posonlyargcount, code.co_kwonlyargcount,
+      code.co_filename, code.co_firstlineno)
+def g():
+    return inspect.currentframe()
+print(g().f_code is g.__code__, type(code).__name__,
+      inspect.iscode(code))
+try:
+    code.co_name = 'x'
+except AttributeError as e:
+    print(type(e).__name__, e)
+print(code.replace(co_name='h').co_name, code.co_name)
+""",
+    """
+import inspect, sys, threading
+def keyfn(x):
+    print('key stack', [s.function for s in inspect.stack()[:2]])
+    return -x
+print(sorted([1, 2], key=keyfn))
+frames = sys._current_frames()
+print(threading.get_ident() in frames,
+      frames[threading.get_ident()].f_code.co_name)
+def worker():
+    print('thread stack',
+          [s.function for s in inspect.stack()[:1]])
+t = threading.Thread(target=worker)
+t.start(); t.join()
+def rec(n):
+    if n == 0:
+        return [s.function for s in inspect.stack()[:5]]
+    return rec(n - 1)
+print(rec(3))
+exec("print('exec frame', "
+     "__import__('inspect').currentframe().f_code.co_name, "
+     "__import__('inspect').currentframe().f_back.f_code.co_name)")
+print(eval("__import__('inspect').currentframe().f_code.co_name"))
+""",
 ]
 
 
