@@ -6213,6 +6213,263 @@ try:
 except RuntimeError as e:
     print('caught', e)
 """,
+    # inspect, implemented in Pyroboros itself: signature and
+    # friends recognise interpreted functions/classes, and
+    # __doc__ exists for modules, classes and functions.
+    """
+import inspect
+def f(a, /, b=2, *args, c, d=4, **kw) -> int:
+    "doc f"
+    return a
+print(inspect.signature(f), inspect.signature(lambda x, y=1: x))
+print([(p.name, p.kind.name, p.default) for p in
+       inspect.signature(f).parameters.values()])
+sig = inspect.signature(f)
+print(sig.bind(1, c=3).arguments, sig.bind_partial(1).arguments)
+try:
+    sig.bind(1)
+except TypeError as e:
+    print('bind err', e)
+class C:
+    "doc C"
+    def m(self, y=3): return y
+    @classmethod
+    def cm(cls, z): return z
+    @staticmethod
+    def sm(w=1): return w
+print(inspect.signature(C), inspect.signature(C.m),
+      inspect.signature(C().m), inspect.signature(C.cm),
+      inspect.signature(C.sm))
+print(inspect.getdoc(f), inspect.getdoc(C), f.__doc__, C.__doc__)
+""",
+    """
+import inspect, functools, dataclasses
+def orig(a, b=2) -> int:
+    "orig doc"
+    return a
+@functools.wraps(orig)
+def wrap(*args, **kwargs):
+    return orig(*args, **kwargs)
+print(inspect.signature(wrap),
+      inspect.signature(wrap, follow_wrapped=False),
+      inspect.unwrap(wrap) is orig, wrap.__name__, wrap.__doc__)
+print(inspect.signature(functools.partial(orig, 1)),
+      inspect.signature(functools.partial(orig, b=9)))
+class WithInit:
+    def __init__(self, a, b=2): pass
+class WithNew:
+    def __new__(cls, a): return super().__new__(cls)
+class Both:
+    def __new__(cls, a): return super().__new__(cls)
+    def __init__(self, b): pass
+class Callable:
+    def __call__(self, x, y=2): return x
+print(inspect.signature(WithInit), inspect.signature(WithNew),
+      inspect.signature(Both), inspect.signature(Callable()),
+      inspect.signature(Callable))
+@dataclasses.dataclass
+class Point:
+    x: int
+    y: str = 'a'
+    z: list = dataclasses.field(default_factory=list)
+print(inspect.signature(Point))
+""",
+    """
+import inspect
+class C:
+    x = 1
+    def __init__(self): self.y = 2
+    def m(self): pass
+    @classmethod
+    def cm(cls): pass
+    @staticmethod
+    def sm(): pass
+    @property
+    def p(self): return 9
+print(inspect.isfunction(C.m), inspect.ismethod(C().m),
+      inspect.isclass(C), inspect.ismodule(inspect),
+      inspect.isfunction(len), inspect.isbuiltin(len),
+      inspect.isroutine(C().m))
+print([n for n, v in inspect.getmembers(C)])
+print([n for n, v in inspect.getmembers(C, inspect.isfunction)])
+print([n for n, v in inspect.getmembers(C())
+       if not n.startswith('__')])
+print(type(inspect.getattr_static(C, 'm')).__name__,
+      type(inspect.getattr_static(C, 'p')).__name__,
+      type(inspect.getattr_static(C, 'cm')).__name__,
+      inspect.getattr_static(C(), 'y'),
+      inspect.getattr_static(C, 'missing', 'dflt'))
+print([(a.name, a.kind) for a in inspect.classify_class_attrs(C)
+       if a.name in ('x', 'm', 'cm', 'sm', 'p')])
+""",
+    """
+import inspect
+def f(a, b=2, *args, c, d=4, **kw) -> int:
+    return a
+print(inspect.getfullargspec(f))
+class C:
+    def __init__(self, a, b=2): pass
+    def m(self, y=3): pass
+print(inspect.getfullargspec(C), inspect.getfullargspec(C(1).m))
+print(inspect.getcallargs(f, 1, c=3))
+def g(x: 'int') -> 'str': pass
+print(inspect.signature(g), inspect.signature(g, eval_str=True))
+print(inspect.get_annotations(g),
+      inspect.get_annotations(g, eval_str=True))
+class Ann:
+    x: int
+    y: 'str'
+print(inspect.get_annotations(Ann),
+      inspect.get_annotations(Ann, eval_str=True))
+print(inspect.Signature.from_callable(f))
+""",
+    """
+"module doc here"
+import inspect
+def f():
+    "doc f"
+    return 1
+f.custom = 1
+print(__doc__, f.__dict__, f.custom, inspect.getdoc(f))
+del f.custom
+print(f.__dict__)
+def h(a, b=2):
+    return b
+h.__defaults__ = (9,)
+print(h(1), h.__defaults__, inspect.signature(h))
+def k(a, *, b=2):
+    return b
+k.__kwdefaults__ = {'b': 7}
+print(k(1), inspect.signature(k))
+class A:
+    "doc A"
+class B(A):
+    pass
+print(B.__doc__, inspect.getdoc(B), inspect.getdoc(A()))
+f.__doc__ = 'new doc'
+print(f.__doc__, inspect.getdoc(f))
+""",
+    """
+class C:
+    x = 1
+    def m(self): pass
+    @property
+    def p(self): return 9
+print(dir(C))
+print(dir(C()))
+def f(a, b=2):
+    return a
+f.custom = 1
+print(dir(f), dir(C().m))
+class S:
+    __slots__ = ('x',)
+print(dir(S), dir(S()))
+import collections.abc as abc
+class Seq(abc.Sequence):
+    def __len__(self): return 0
+    def __getitem__(self, i): raise IndexError
+print(dir(Seq()))
+class MyInt(int): pass
+print(len(dir(MyInt(1))), 'real' in dir(MyInt(1)))
+print(f.__code__.co_name, f.__code__.co_varnames,
+      f.__code__.co_argcount, 'C' in f.__globals__)
+def outer():
+    y = 5
+    def inner(): return y
+    return inner
+print(outer().__closure__[0].cell_contents,
+      outer().__code__.co_freevars, f.__closure__)
+""",
+    """
+import inspect
+def f(a):
+    return a
+f.__signature__ = inspect.Signature([
+    inspect.Parameter('z', inspect.Parameter.POSITIONAL_ONLY,
+                      default=9)])
+print(inspect.signature(f))
+class C:
+    __signature__ = inspect.Signature([
+        inspect.Parameter('q',
+                          inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+    def __init__(self, a): pass
+print(inspect.signature(C))
+for obj in [42, int]:
+    try:
+        inspect.signature(obj)
+    except (TypeError, ValueError) as e:
+        print(type(e).__name__, e)
+class MyInt(int): pass
+class MyList(list): pass
+for cls in [MyInt, MyList]:
+    try:
+        print(cls.__name__, inspect.signature(cls))
+    except ValueError as e:
+        print(cls.__name__, type(e).__name__, e)
+class P:
+    @property
+    def p(self): return 1
+try:
+    inspect.signature(vars(P)['p'])
+except TypeError as e:
+    print('property sig', type(e).__name__)
+print(inspect.signature(len), inspect.signature(object))
+""",
+    """
+import inspect
+class A: pass
+class B(A): pass
+class D(A): pass
+print([c.__name__ for c in inspect.getmro(B)])
+tree = inspect.getclasstree([A, B, D])
+print(tree[0][0].__name__, tree[1][0][0].__name__,
+      [entry[0].__name__ for entry in tree[1][1]])
+def f(a):
+    return a
+print(inspect.getfile(f), inspect.getmodule(f).__name__,
+      inspect.getmodule(A).__name__)
+try:
+    inspect.getsource(f)
+except OSError as e:
+    print('getsource', type(e).__name__, e)
+import abc
+class Ab(abc.ABC):
+    @abc.abstractmethod
+    def m(self): pass
+print(inspect.isabstract(Ab), inspect.isabstract(A))
+class S:
+    __slots__ = ('x',)
+print(inspect.ismemberdescriptor(vars(S)['x']),
+      inspect.isdatadescriptor(vars(S)['x']))
+""",
+    """
+import inspect
+async def af(x): pass
+def gf(x): yield x
+async def agf(x): yield x
+class C:
+    async def am(self): pass
+    def gm(self): yield 1
+print(inspect.iscoroutinefunction(af),
+      inspect.isgeneratorfunction(gf),
+      inspect.isasyncgenfunction(agf),
+      inspect.iscoroutinefunction(C().am),
+      inspect.isgeneratorfunction(C().gm))
+gen = gf(1)
+print(inspect.isgenerator(gen), inspect.getgeneratorstate(gen))
+next(gen)
+print(inspect.getgeneratorstate(gen))
+try:
+    next(gen)
+except StopIteration:
+    pass
+print(inspect.getgeneratorstate(gen))
+coro = af(1)
+print(inspect.iscoroutine(coro), inspect.isawaitable(coro))
+coro.close()
+agen = agf(1)
+print(inspect.isasyncgen(agen))
+""",
 ]
 
 

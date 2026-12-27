@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.33.0
+## What works in v0.34.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -369,6 +369,47 @@ python3 pyroboros.py examples/demo.py
   and `SomeABC.register(InterpretedClass)` registers a
   virtual subclass (propagating to the ABC's superclasses
   and to subclasses of the registered class)
+- `inspect`, implemented in Pyroboros itself (the host module
+  cannot see interpreted objects, so `inspect.signature`
+  raised "no signature found for builtin" and `isfunction`
+  said `False`): `signature`/`Signature.from_callable` for
+  interpreted functions, lambdas, bound methods,
+  classmethods/staticmethods, classes (metaclass `__call__`
+  first, then the user-defined `__new__`/`__init__` chosen
+  the way CPython chooses, host-base fallbacks like
+  `signature(MyList)`), callable instances and classes,
+  dataclasses (including `<factory>` defaults),
+  `functools.partial`, `functools.wraps` chains
+  (`follow_wrapped`, `unwrap` with cycle detection) and
+  `__signature__` overrides (a `Signature`, a string, or a
+  callable), with real `Signature`/`Parameter` objects so
+  `bind()`/`bind_partial()` work; `getfullargspec` (which
+  does not follow `__wrapped__`), `getcallargs` with
+  CPython's argument order, the predicates (`isfunction`,
+  `ismethod`, `isclass`, `ismodule`, `isbuiltin`,
+  `isroutine`, coroutine/generator/async-generator
+  function and object checks, `isabstract`, the descriptor
+  predicates, `iscode`), `getmembers`/`getmembers_static`
+  (no interpreter internals leak), `getattr_static`,
+  `classify_class_attrs`, `getdoc`, `get_annotations`
+  (`eval_str` included), `getmro`, `getclasstree`,
+  `getfile`/`getsourcefile`/`getmodule`,
+  `getsource`/`getsourcelines` from the recorded file and
+  line, and `getgeneratorstate`. Docstrings are real now:
+  module, class and function `__doc__` (a class or module
+  without one gets `None`), functions carry a real
+  `__dict__` for custom attributes (`functools.wraps`
+  copies them), and `__defaults__`/`__kwdefaults__` can be
+  read and reassigned with CPython's validation and
+  alignment. `dir()` matches CPython for classes,
+  instances, functions, bound methods, modules, `__slots__`
+  classes, ABC instances and host-type subclasses, and
+  `type()`/`isinstance()` recognise functions, bound
+  methods, modules and the `staticmethod`/`classmethod`/
+  `property` descriptors. Functions also expose
+  `__code__` (`co_name`, `co_varnames`, arg counts,
+  `co_filename`, `co_freevars`, ...), `__globals__`,
+  `__closure__` cells and `__get__`
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -496,8 +537,9 @@ python3 pyroboros.py examples/demo.py
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, `asdict()` does not deep-copy plain values,
-  `inspect.signature` does not recognise interpreted
-  functions/classes yet, and a custom exception class instance
+  `inspect.currentframe()` returns `None` and
+  `stack()`/`trace()` return `[]` (there are no interpreted
+  frame objects yet), and a custom exception class instance
   crossing host library code is not caught by a host
   `except` naming that class -- host exception types are).
   PEP 695 type parameters/aliases are implemented in Pyroboros
@@ -508,7 +550,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-340 differential tests: every snippet must print exactly what CPython
+349 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

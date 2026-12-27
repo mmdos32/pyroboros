@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.33.0"
+VERSION = "0.34.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -1933,6 +1933,17 @@ def _contains_kind(body, kinds):
 
 def _contains_yield(body):
     return _contains_kind(body, ("yield", "yieldfrom"))
+
+
+def _docstring_of(body):
+    """The docstring of a function/class/module body: a string
+    literal as the first statement, else None, like CPython."""
+    if isinstance(body, list) and body:
+        stmt = body[0]
+        if stmt.kind == "expr" and stmt.value.kind == "const" \
+                and isinstance(stmt.value.value, str):
+            return stmt.value.value
+    return None
 
 
 def _target_names(target, out):
@@ -5540,7 +5551,150 @@ class _AnextDefault(collections.abc.Coroutine):
             value = yield yielded
 
 
+_OBJECT_DIR = (
+    "__class__", "__delattr__", "__dir__", "__doc__", "__eq__",
+    "__format__", "__ge__", "__getattribute__", "__getstate__",
+    "__gt__", "__hash__", "__init__", "__init_subclass__",
+    "__le__", "__lt__", "__ne__", "__new__", "__reduce__",
+    "__reduce_ex__", "__repr__", "__setattr__", "__sizeof__",
+    "__str__", "__subclasshook__")
+
+_FUNCTION_DIR = (
+    "__annotations__", "__builtins__", "__call__", "__class__",
+    "__closure__", "__code__", "__defaults__", "__delattr__",
+    "__dict__", "__dir__", "__doc__", "__eq__", "__format__",
+    "__ge__", "__get__", "__getattribute__", "__getstate__",
+    "__globals__", "__gt__", "__hash__", "__init__",
+    "__init_subclass__", "__kwdefaults__", "__le__", "__lt__",
+    "__module__", "__name__", "__ne__", "__new__", "__qualname__",
+    "__reduce__", "__reduce_ex__", "__repr__", "__setattr__",
+    "__sizeof__", "__str__", "__subclasshook__", "__type_params__")
+
+_METHOD_DIR = (
+    "__call__", "__class__", "__delattr__", "__dir__", "__doc__",
+    "__eq__", "__format__", "__func__", "__ge__",
+    "__getattribute__", "__getstate__", "__gt__", "__hash__",
+    "__init__", "__init_subclass__", "__le__", "__lt__", "__ne__",
+    "__new__", "__reduce__", "__reduce_ex__", "__repr__",
+    "__self__", "__setattr__", "__sizeof__", "__str__",
+    "__subclasshook__")
+
+
+class _Cell:
+    """A closure cell, like types.CellType: cell_contents is
+    the captured variable's current value."""
+
+    def __init__(self, contents):
+        self.cell_contents = contents
+
+    def __repr__(self):
+        return "<cell: %r>" % (self.cell_contents,)
+
+
+class _FunctionCode:
+    """Enough of a code object for inspect/library code:
+    co_name/co_varnames/co_filename/co_firstlineno and friends,
+    derived from the interpreted function's parameters."""
+
+    def __init__(self, func):
+        params = func.params
+        positional = params["posonly"] + params["args"]
+        varnames = list(positional)
+        if params["vararg"]:
+            varnames.append(params["vararg"])
+        varnames += list(params["kwonly"])
+        if params["kwarg"]:
+            varnames.append(params["kwarg"])
+        locals_ = func.local_names or set()
+        varnames += sorted(name for name in locals_
+                           if name not in varnames)
+        self.co_name = func.name
+        self.co_qualname = func.qualname
+        self.co_varnames = tuple(varnames)
+        self.co_argcount = len(params["args"])
+        self.co_posonlyargcount = len(params["posonly"])
+        self.co_kwonlyargcount = len(params["kwonly"])
+        self.co_filename = func.filename
+        self.co_firstlineno = func.line
+        self.co_freevars = tuple(sorted(func.free_names))
+        self.co_cellvars = ()
+        self.co_consts = (func.doc,)
+        self.co_names = ()
+        flags = 0x01 | 0x02  # CO_OPTIMIZED | CO_NEWLOCALS
+        if params["vararg"]:
+            flags |= 0x04
+        if params["kwarg"]:
+            flags |= 0x08
+        if func.is_generator and func.is_async:
+            flags |= 0x200
+        elif func.is_generator:
+            flags |= 0x20
+        elif func.is_async:
+            flags |= 0x80
+        self.co_flags = flags
+
+    def __repr__(self):
+        return "<code object %s, file %r, line %d>" % (
+            self.co_name, self.co_filename, self.co_firstlineno)
+
+
+_PYFUNCTION_FIELDS = (
+    "interp", "name", "params", "body", "closure", "defaults",
+    "kwdefaults", "owner_class", "qualname", "bound_self",
+    "_unbound", "is_generator", "is_async", "filename", "line",
+    "local_names", "global_names", "nonlocal_names", "free_names",
+    "annotations", "type_params", "_code", "_vm_env", "doc",
+    "module_name",
+    "_defaults_raw", "_kwdefaults_raw")
+
+
+def _function_defaults_tuple(func):
+    if func._defaults_raw is not _UNBOUND:
+        return func._defaults_raw
+    positional = func.params["posonly"] + func.params["args"]
+    defaults = [func.defaults[param] for param in positional
+                if param in func.defaults]
+    return tuple(defaults) if defaults else None
+
+
+def _function_kwdefaults_dict(func):
+    if func._kwdefaults_raw is not _UNBOUND:
+        return func._kwdefaults_raw
+    return dict(func.kwdefaults) or None
+
+
+def _set_function_defaults(func, value):
+    if value is not None and not isinstance(value, tuple):
+        raise TypeError("__defaults__ must be set to a tuple object")
+    func._defaults_raw = value
+    positional = func.params["posonly"] + func.params["args"]
+    # Mutate in place: a bound method shares this dict with its
+    # function, so it sees the new defaults like CPython.
+    func.defaults.clear()
+    if value:
+        # A defaults tuple longer than the parameter list
+        # aligns to the last parameters, like CPython.
+        aligned = value[-len(positional):] if positional else ()
+        names = positional[len(positional) - len(aligned):]
+        func.defaults.update(zip(names, aligned))
+
+
+def _set_function_kwdefaults(func, value):
+    if value is not None and not isinstance(value, dict):
+        raise TypeError("__kwdefaults__ must be set to a dict object")
+    func._kwdefaults_raw = value
+    func.kwdefaults.clear()
+    if value:
+        func.kwdefaults.update(value)
+
+
 class PyFunction:
+    # The interpreter's own fields live in slots so the instance
+    # __dict__ holds only user attributes, like a CPython
+    # function: f.custom = 1 lands in f.__dict__, and
+    # functools.wraps can copy __dict__/__name__/__doc__ across.
+    __slots__ = _PYFUNCTION_FIELDS + ("__dict__", "__weakref__")
+
     def __init__(self, interp, name, params, body, closure, defaults,
                  kwdefaults):
         self.interp = interp
@@ -5566,6 +5720,10 @@ class PyFunction:
         self.type_params = ()
         self._code = _CODE_UNSET
         self._vm_env = None
+        self.doc = None
+        self.module_name = None
+        self._defaults_raw = _UNBOUND
+        self._kwdefaults_raw = _UNBOUND
 
     def bind(self, instance):
         bound = PyFunction(self.interp, self.name, self.params, self.body,
@@ -5586,7 +5744,126 @@ class PyFunction:
         bound.type_params = self.type_params
         bound._code = self._code
         bound._vm_env = self._vm_env
+        bound.doc = self.doc
+        bound.module_name = self.module_name
+        bound._defaults_raw = self._defaults_raw
+        bound._kwdefaults_raw = self._kwdefaults_raw
         return bound
+
+    def __getattr__(self, name):
+        # Host-side attribute access (functools.wraps, library
+        # code): the CPython function attributes, plus user
+        # attributes a bound method delegates to its function.
+        if name.startswith("_pyro") or name in _PYFUNCTION_FIELDS:
+            raise AttributeError(name)
+        custom = object.__getattribute__(self, "__dict__")
+        if name in custom:
+            return custom[name]
+        if self.bound_self is not None and self._unbound is not None:
+            unbound_custom = object.__getattribute__(
+                self._unbound, "__dict__")
+            if name in unbound_custom:
+                return unbound_custom[name]
+        if name == "__name__":
+            return self.name
+        if name == "__qualname__":
+            return self.qualname
+        if name == "__doc__":
+            return self.doc
+        if name == "__module__":
+            if self.module_name is not None:
+                return self.module_name
+            return self.closure.root().vars.get("__name__", "__main__")
+        if name == "__annotations__":
+            return self.annotations
+        if name == "__type_params__":
+            return self.type_params
+        if name == "__defaults__":
+            return _function_defaults_tuple(self)
+        if name == "__kwdefaults__":
+            return _function_kwdefaults_dict(self)
+        if name == "__isabstractmethod__":
+            return False
+        if name == "__self__" and self.bound_self is not None:
+            return self.bound_self
+        if name == "__func__" and self.bound_self is not None:
+            return self._unbound if self._unbound is not None else self
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        if name in _PYFUNCTION_FIELDS:
+            object.__setattr__(self, name, value)
+            return
+        if self.bound_self is not None:
+            raise AttributeError(
+                "'method' object has no attribute %r" % name)
+        if name in ("__name__", "__qualname__"):
+            if not isinstance(value, str):
+                raise TypeError(
+                    "%s must be set to a string object" % name)
+            object.__setattr__(
+                self, "name" if name == "__name__" else "qualname",
+                value)
+            return
+        if name == "__doc__":
+            object.__setattr__(self, "doc", value)
+            return
+        if name == "__module__":
+            object.__setattr__(self, "module_name", value)
+            return
+        if name == "__type_params__":
+            object.__setattr__(self, "type_params", value)
+            return
+        if name == "__annotations__":
+            if not isinstance(value, dict):
+                raise TypeError(
+                    "__annotations__ must be set to a dict object")
+            object.__setattr__(self, "annotations", value)
+            return
+        if name == "__defaults__":
+            _set_function_defaults(self, value)
+            return
+        if name == "__kwdefaults__":
+            _set_function_kwdefaults(self, value)
+            return
+        object.__getattribute__(self, "__dict__")[name] = value
+
+    def __delattr__(self, name):
+        if name in _PYFUNCTION_FIELDS:
+            object.__delattr__(self, name)
+            return
+        if self.bound_self is not None:
+            raise AttributeError(
+                "'method' object has no attribute %r" % name)
+        if name == "__doc__":
+            object.__setattr__(self, "doc", None)
+            return
+        custom = object.__getattribute__(self, "__dict__")
+        if name in custom:
+            del custom[name]
+            return
+        raise AttributeError(name)
+
+    # __doc__/__module__ as data descriptors, like CPython's
+    # function type: host code reading f.__doc__ must not get
+    # this class's own docstring/module instead.
+    @property
+    def __doc__(self):
+        return self.doc
+
+    @__doc__.setter
+    def __doc__(self, value):
+        self.doc = value
+
+    @property
+    def __module__(self):
+        if self.module_name is not None:
+            return self.module_name
+        return self.closure.root().vars.get("__name__", "__main__")
+
+    @__module__.setter
+    def __module__(self, value):
+        self.module_name = value
 
     def __call__(self, *args, **kwargs):
         # Lets host code (e.g. sorted(key=...)) call interpreted
@@ -5969,6 +6246,8 @@ class PyClass:
         self.type_params = ()
         self.orig_bases = None
         self._interp = None
+        self.filename = None
+        self.line = 0
         # Defining __eq__ without __hash__ makes instances
         # unhashable, like CPython: __hash__ becomes None in the
         # namespace (a subclass that redefines __eq__ alone loses
@@ -6301,7 +6580,7 @@ class PyClass:
         if name.startswith("_") or name in (
                 "name", "bases", "namespace", "metaclass",
                 "is_metaclass", "type_params", "orig_bases",
-                "own_slots", "has_dict"):
+                "own_slots", "has_dict", "filename", "line"):
             object.__setattr__(self, name, value)
             return
         if name == "__name__":
@@ -6316,7 +6595,7 @@ class PyClass:
         if name.startswith("_") or name in (
                 "name", "bases", "namespace", "metaclass",
                 "is_metaclass", "type_params", "orig_bases",
-                "own_slots", "has_dict"):
+                "own_slots", "has_dict", "filename", "line"):
             object.__delattr__(self, name)
             return
         namespace = object.__getattribute__(self, "namespace")
@@ -6969,6 +7248,18 @@ class PyInstance:
         # dict, ...) the real host value the instance carries;
         # _MISSING for ordinary interpreted instances.
         self.host_value = _MISSING
+
+    # Host code reading obj.__dict__ (functools.wraps copying a
+    # function's attributes, library introspection) must see
+    # the interpreted instance dict, not this object's own
+    # bookkeeping fields.
+    @property
+    def __dict__(self):
+        return self.dict
+
+    @__dict__.setter
+    def __dict__(self, value):
+        self.dict = value
 
     # Host __hash__/__eq__ (and the other comparisons) delegate
     # to the interpreted class, so a user class's __hash__/__eq__
@@ -7716,17 +8007,21 @@ class PySuper:
         self.instance = instance
 
 
-class _StaticMethod:
+class _StaticMethod(_host_builtins.staticmethod):
+    # A real staticmethod subclass, so isinstance(x, staticmethod)
+    # and host library checks see what CPython would.
     def __init__(self, func):
         self.func = func
+        super().__init__(func)
 
     def __get__(self, obj, objtype=None):
         return self.func
 
 
-class _ClassMethod:
+class _ClassMethod(_host_builtins.classmethod):
     def __init__(self, func):
         self.func = func
+        super().__init__(func)
 
     def __get__(self, obj, objtype=None):
         cls = objtype if objtype is not None else type(obj)
@@ -7736,19 +8031,23 @@ class _ClassMethod:
 
 
 class _Property:
-    def __init__(self, fget=None, fset=None, fdel=None):
+    def __init__(self, fget=None, fset=None, fdel=None, doc=None):
         self.fget = fget
         self.fset = fset
         self.fdel = fdel
+        if doc is None and fget is not None:
+            doc = fget.doc if isinstance(fget, PyFunction) else \
+                getattr(fget, "__doc__", None)
+        self.doc = doc
 
     def setter(self, fset):
-        return _Property(self.fget, fset, self.fdel)
+        return _Property(self.fget, fset, self.fdel, self.doc)
 
     def getter(self, fget):
-        return _Property(fget, self.fset, self.fdel)
+        return _Property(fget, self.fset, self.fdel, self.doc)
 
     def deleter(self, fdel):
-        return _Property(self.fget, self.fset, fdel)
+        return _Property(self.fget, self.fset, fdel, self.doc)
 
     def __get__(self, obj, objtype=None):
         if obj is None:
@@ -7776,11 +8075,16 @@ class _GeneratedMethod:
     bind_maybe() binds them to an instance, calling the unbound
     form passes the instance explicitly, like CPython."""
 
-    def __init__(self, func, name):
+    def __init__(self, func, name, signature=None):
         self.func = func
         self.name = name
         self.__name__ = name
         self.__qualname__ = name
+        # (parameters, return_annotation) for inspect, where
+        # parameters are (name, kind, default, annotation)
+        # tuples; _MISSING marks an empty default/annotation.
+        # None means: derive it from the host function.
+        self.signature = signature
 
     def bind(self, instance):
         return _BoundGeneratedMethod(self, instance)
@@ -7910,8 +8214,9 @@ class _DataclassParams:
                    self.unsafe_hash, self.frozen))
 
 
-OBJECT_CLASS = PyClass("object", [], {"__module__": "builtins",
-                                      "__qualname__": "object"})
+OBJECT_CLASS = PyClass("object", [], {
+    "__module__": "builtins", "__qualname__": "object",
+    "__doc__": _host_builtins.object.__doc__})
 OBJECT_CLASS.has_dict = False
 
 # ExceptionGroup / BaseExceptionGroup (PEP 654) as interpreted
@@ -7924,7 +8229,8 @@ OBJECT_CLASS.has_dict = False
 BASE_EXCEPTION_GROUP_CLASS = PyClass(
     "BaseExceptionGroup", [BaseException],
     {"__qualname__": "BaseExceptionGroup",
-     "__module__": "builtins"})
+     "__module__": "builtins",
+     "__doc__": _HOST_BASE_EXCEPTION_GROUP.__doc__})
 # CPython: BaseExceptionGroup.__bases__ is (BaseException,)
 # and ExceptionGroup.__bases__ is (BaseExceptionGroup,
 # Exception); the MROs are patched to match, with the host
@@ -7935,7 +8241,8 @@ BASE_EXCEPTION_GROUP_CLASS._full_mro = [
     BASE_EXCEPTION_GROUP_CLASS, BaseException, OBJECT_CLASS]
 EXCEPTION_GROUP_CLASS = PyClass(
     "ExceptionGroup", [BASE_EXCEPTION_GROUP_CLASS],
-    {"__qualname__": "ExceptionGroup", "__module__": "builtins"})
+    {"__qualname__": "ExceptionGroup", "__module__": "builtins",
+     "__doc__": _HOST_EXCEPTION_GROUP.__doc__})
 EXCEPTION_GROUP_CLASS.bases = [BASE_EXCEPTION_GROUP_CLASS,
                                Exception]
 EXCEPTION_GROUP_CLASS._full_mro = [
@@ -8134,6 +8441,8 @@ class Interpreter:
             # sys.modules["__main__"], instead of the host's.
             self.modules["__main__"] = PyModule("__main__", env)
         tree = parse(source, filename)
+        if "__doc__" not in env.vars:
+            env.vars["__doc__"] = _docstring_of(tree.body)
         for stmt in tree.body:
             if stmt.kind == "expr" and stmt.value.kind == "const" \
                     and isinstance(stmt.value.value, str):
@@ -8399,8 +8708,10 @@ class Interpreter:
             base is type_builtin or _resolve_type(base) is type or
             (isinstance(base, PyClass) and base.is_metaclass)
             for base in bases)
+        namespace = dict(namespace)
+        namespace.setdefault("__doc__", None)
         try:
-            cls = PyClass(name, list(bases), dict(namespace),
+            cls = PyClass(name, list(bases), namespace,
                           metaclass=metaclass
                           if isinstance(metaclass, PyClass) else None,
                           is_metaclass=is_metaclass)
@@ -8539,6 +8850,8 @@ class Interpreter:
         finally:
             self._pop_scope()
             self._pop_frame()
+        if "__doc__" not in class_env.vars:
+            class_env.vars["__doc__"] = _docstring_of(node.body)
         if type_params:
             class_env.vars["__type_params__"] = type_params
             class_env.vars["__parameters__"] = type_params
@@ -8568,6 +8881,8 @@ class Interpreter:
         if isinstance(cls, PyClass):
             cls.type_params = type_params
             cls.orig_bases = orig_bases
+            cls.filename = getattr(self, "filename", None)
+            cls.line = node.line
         # Fill the __class__ cell only now: a method called
         # while the body is still running sees it unbound, like
         # CPython, and a decorator replacing the class does not
@@ -9804,6 +10119,8 @@ class Interpreter:
         func.line = node.line
         func.annotations = annotations
         func.type_params = type_params
+        func.doc = _docstring_of(node.body)
+        func.module_name = env.root().vars.get("__name__", "__main__")
         local_names, global_names, nonlocal_names = _analyze_scope(
             node.body, node.params)
         func.local_names = local_names
@@ -12631,6 +12948,14 @@ class Interpreter:
         return (copyreg.__newobj__, (cls,), state, None, None)
 
     def _object_special(self, name):
+        result = self._object_special_impl(name)
+        if result is not None:
+            # A builtin-like descriptor in CPython, not a
+            # function: inspect.isfunction must say False.
+            result._pyro_object_attr = True
+        return result
+
+    def _object_special_impl(self, name):
         """object.__new__/__init__/__setattr__/... as plain callables."""
         if name == "__new__":
             def object_new(cls, *args, **kwargs):
@@ -12747,6 +13072,127 @@ class Interpreter:
             return lambda *args, **kwargs: {}
         return None
 
+    def _weakref_supported(self, cls):
+        for base in cls.mro():
+            declared = base.namespace.get("__slots__", ())
+            if isinstance(declared, str):
+                declared = (declared,)
+            if "__weakref__" in declared:
+                return True
+        if not cls.has_dict:
+            return False
+        # A solid host base (int, list, ...) gives instances a
+        # __dict__ in a subclass but no weak references.
+        return cls._host_base is None
+
+    def _dir_names(self, obj):
+        """dir(obj) for interpreted objects, like CPython: the
+        class/instance/function attribute names, honouring a
+        custom __dir__."""
+        if isinstance(obj, PyInstance):
+            custom = obj.cls.find("__dir__")
+            if custom is not _MISSING:
+                result = self.call_value(
+                    self.bind_maybe(custom, obj), [], {}, None)
+                return sorted(self.iterate(result, None))
+            names = set(obj.dict.keys())
+            names.update(_OBJECT_DIR)
+            for cls in obj.cls._full_mro:
+                if isinstance(cls, PyClass):
+                    names.update(cls.namespace.keys())
+                    names.update(cls.own_slots)
+                elif isinstance(cls, type):
+                    names.update(cls.__dict__.keys())
+            names.discard("__qualname__")
+            if obj.cls.has_dict:
+                names.add("__dict__")
+            if self._weakref_supported(obj.cls):
+                names.add("__weakref__")
+            return sorted(names)
+        if isinstance(obj, PyClass):
+            if obj is OBJECT_CLASS:
+                return sorted(_OBJECT_DIR)
+            if obj.metaclass is not None:
+                custom = obj.metaclass.find("__dir__")
+                if custom is not _MISSING:
+                    result = self.call_value(
+                        self._bind_for_class(custom, obj), [], {},
+                        None)
+                    return sorted(self.iterate(result, None))
+            names = set(_OBJECT_DIR)
+            for cls in obj._full_mro:
+                if isinstance(cls, PyClass):
+                    names.update(cls.namespace.keys())
+                    names.update(cls.own_slots)
+                elif isinstance(cls, type):
+                    names.update(cls.__dict__.keys())
+            names.discard("__qualname__")
+            if obj.has_dict:
+                names.add("__dict__")
+            if self._weakref_supported(obj):
+                names.add("__weakref__")
+            return sorted(names)
+        if isinstance(obj, PyFunction):
+            names = set(_METHOD_DIR if obj.bound_self is not None
+                        else _FUNCTION_DIR)
+            names.update(obj.__dict__.keys())
+            if obj._unbound is not None:
+                names.update(obj._unbound.__dict__.keys())
+            return sorted(names)
+        if isinstance(obj, PyModule):
+            custom = obj.env.vars.get("__dir__")
+            if custom is not None:
+                result = self.call_value(custom, [], {}, None)
+                return sorted(self.iterate(result, None))
+            return sorted(obj.env.vars.keys())
+        return _host_builtins.dir(obj)
+
+    def _object_attr(self, obj, name, bound=True):
+        """An object-level dunder for obj (obj.__dir__,
+        obj.__format__, ...), bound to obj for an instance and
+        unbound for a class (C.__dir__(c)), like CPython's
+        method descriptors.  _MISSING when name is not one.
+        Used so dir()/getmembers() names are all readable."""
+        if name == "__subclasshook__":
+            result = lambda subclass: NotImplemented
+            result._pyro_object_attr = True
+            return result
+        if name == "__dir__":
+            if bound:
+                result = lambda: self._dir_names(obj)
+            else:
+                result = lambda target: self._dir_names(target)
+            result._pyro_object_attr = True
+            return result
+        if name == "__format__":
+            def object_format(target, spec=""):
+                return _host_builtins.format(
+                    self.to_str(target), spec)
+            result = (lambda spec="": object_format(obj, spec)) \
+                if bound else object_format
+            result._pyro_object_attr = True
+            return result
+        if name == "__sizeof__":
+            result = (lambda: 16) if bound else \
+                (lambda target: 16)
+            result._pyro_object_attr = True
+            return result
+        if name in ("__lt__", "__le__", "__gt__", "__ge__"):
+            result = (lambda other: NotImplemented) if bound \
+                else (lambda target, other: NotImplemented)
+            result._pyro_object_attr = True
+            return result
+        special = self._object_special(name)
+        if special is not None:
+            if bound:
+                result = lambda *args, **kwargs: special(
+                    obj, *args, **kwargs)
+            else:
+                result = special
+            result._pyro_object_attr = True
+            return result
+        return _MISSING
+
     def get_attr(self, obj, name, node):
         return self._get_attr(obj, name, node, use_hook=True)
 
@@ -12805,15 +13251,34 @@ class Interpreter:
             if name == "fdel":
                 return obj.fdel
         if isinstance(obj, PyFunction):
+            # User attributes live in the function's __dict__
+            # (a bound method delegates to its function's), and
+            # win over the computed attributes below, the way
+            # functools.wraps overwriting __name__/__doc__ does.
+            # The interpreter's own fields are not visible.
+            custom = obj.__dict__
+            if name in custom:
+                return custom[name]
+            if obj.bound_self is not None and obj._unbound is not None \
+                    and name in obj._unbound.__dict__:
+                return obj._unbound.__dict__[name]
             if name == "__name__":
                 return obj.name
             if name == "__qualname__":
                 return obj.qualname
+            if name == "__doc__":
+                return obj.doc
+            if name == "__dict__":
+                if obj.bound_self is not None and \
+                        obj._unbound is not None:
+                    return obj._unbound.__dict__
+                return custom
             if name == "__module__":
-                # The module the function was defined in, from
-                # its closure root -- not the host class's
-                # __module__, which is wherever pyroboros.py
-                # itself was loaded from.
+                # The module the function was defined in -- not
+                # the host class's __module__, which is wherever
+                # pyroboros.py itself was loaded from.
+                if obj.module_name is not None:
+                    return obj.module_name
                 return obj.closure.root().vars.get(
                     "__name__", "__main__")
             if name == "__self__" and obj.bound_self is not None:
@@ -12826,12 +13291,54 @@ class Interpreter:
             if name == "__type_params__":
                 return obj.type_params
             if name == "__kwdefaults__":
-                return dict(obj.kwdefaults) or None
+                return _function_kwdefaults_dict(obj)
             if name == "__defaults__":
-                positional = obj.params["posonly"] + obj.params["args"]
-                defaults = [obj.defaults[param] for param in positional
-                            if param in obj.defaults]
-                return tuple(defaults) if defaults else None
+                return _function_defaults_tuple(obj)
+            if name == "__isabstractmethod__":
+                return False
+            if name == "__code__":
+                return _FunctionCode(obj)
+            if name == "__globals__":
+                return obj.closure.root().vars
+            if name == "__builtins__":
+                root = obj.closure.root().vars
+                return root.get("__builtins__", self.builtins)
+            if name == "__closure__":
+                if not obj.free_names:
+                    return None
+                cells = []
+                for free in sorted(obj.free_names):
+                    env = obj.closure
+                    value = None
+                    while env is not None:
+                        if free in env.vars:
+                            value = env.vars[free]
+                            break
+                        env = env.parent
+                    cells.append(_Cell(value))
+                return tuple(cells)
+            if name == "__get__":
+                def function_get(instance, objtype=None):
+                    if instance is None and objtype is None:
+                        raise _Raise(TypeError(
+                            "__get__(None, None) is invalid"))
+                    if instance is None:
+                        return obj
+                    return obj.bind(instance)
+                return function_get
+            if name == "__call__":
+                return lambda *a, **k: self.call_value(
+                    obj, list(a), k, node)
+            if name == "__class__":
+                return types.MethodType if obj.bound_self is not None \
+                    else types.FunctionType
+            attr = self._object_attr(obj, name)
+            if attr is not _MISSING:
+                return attr
+            self.error(
+                "AttributeError: %r object has no attribute %r"
+                % ("method" if obj.bound_self is not None
+                   else "function", name), node)
         if obj is self.builtins.get("type"):
             special = self._type_special(name)
             if special is not None:
@@ -13162,9 +13669,12 @@ class Interpreter:
                 obj.dict["args"] = tuple(a)
                 return None
             return exception_init
-        special = self._object_special(name)
-        if special is not None:
-            return lambda *a, **k: special(obj, *a, **k)
+        if name == "__weakref__" and \
+                self._weakref_supported(obj.cls):
+            return None
+        attr = self._object_attr(obj, name)
+        if attr is not _MISSING:
+            return attr
         self.error("AttributeError: %r object has no attribute %r"
                    % (obj.cls.name, name), node)
 
@@ -13315,6 +13825,13 @@ class Interpreter:
             return self._object_special(name)
         if name == "__new__":
             return self._object_special("__new__")
+        if name == "__annotations__":
+            return {}
+        if name == "__weakref__" and self._weakref_supported(obj):
+            return member_descriptor("__weakref__", obj.name)
+        attr = self._object_attr(obj, name, bound=False)
+        if attr is not _MISSING:
+            return attr
         self.error("AttributeError: type object %r has no attribute %r"
                    % (obj.name, name), node)
 
@@ -13567,6 +14084,51 @@ class Interpreter:
             if isinstance(value, PyFunction):
                 value.owner_class = obj
             return
+        if isinstance(obj, PyFunction):
+            if obj.bound_self is not None:
+                self.error(
+                    "AttributeError: 'method' object has no "
+                    "attribute %r" % name, node)
+            if name in ("__name__", "__qualname__"):
+                if not isinstance(value, str):
+                    self.error(
+                        "TypeError: %s must be set to a string "
+                        "object" % name, node)
+                if name == "__name__":
+                    obj.name = value
+                else:
+                    obj.qualname = value
+                return
+            if name == "__doc__":
+                obj.doc = value
+                return
+            if name == "__module__":
+                obj.module_name = value
+                return
+            if name == "__type_params__":
+                obj.type_params = value
+                return
+            if name == "__annotations__":
+                if not isinstance(value, dict):
+                    self.error(
+                        "TypeError: __annotations__ must be set "
+                        "to a dict object", node)
+                obj.annotations = value
+                return
+            if name == "__defaults__":
+                try:
+                    _set_function_defaults(obj, value)
+                except TypeError as exc:
+                    raise _Raise(exc)
+                return
+            if name == "__kwdefaults__":
+                try:
+                    _set_function_kwdefaults(obj, value)
+                except TypeError as exc:
+                    raise _Raise(exc)
+                return
+            obj.__dict__[name] = value
+            return
         if isinstance(obj, PyModule):
             obj.env.vars[name] = value
             return
@@ -13712,6 +14274,20 @@ class Interpreter:
                 return
             self.error("AttributeError: type object %r has no attribute "
                        "%r" % (obj.name, name), node)
+        if isinstance(obj, PyFunction):
+            if obj.bound_self is not None:
+                self.error(
+                    "AttributeError: 'method' object has no "
+                    "attribute %r" % name, node)
+            if name == "__doc__":
+                obj.doc = None
+                return
+            if name in obj.__dict__:
+                del obj.__dict__[name]
+                return
+            self.error(
+                "AttributeError: 'function' object has no "
+                "attribute %r" % name, node)
         if isinstance(obj, PyModule):
             if name in obj.env.vars:
                 del obj.env.vars[name]
@@ -14342,8 +14918,22 @@ class Interpreter:
                         self_obj, "__post_init__", None)
                     interp.call_value(post_init, initvars, {}, None)
 
+            dc_params = [("self", "POSITIONAL_OR_KEYWORD",
+                          _MISSING, _MISSING)]
+            for field in init_fields:
+                if field.default_factory is not _MISSING:
+                    dc_default = importlib.import_module(
+                        "dataclasses")._HAS_DEFAULT_FACTORY
+                else:
+                    dc_default = field.default
+                dc_params.append((
+                    field.name,
+                    "KEYWORD_ONLY" if field.kw_only
+                    else "POSITIONAL_OR_KEYWORD",
+                    dc_default, field.type))
             cls.namespace["__init__"] = _GeneratedMethod(
-                dc_init, "__init__")
+                dc_init, "__init__",
+                signature=(dc_params, None))
 
         if repr_ and "__repr__" not in cls.namespace:
             repr_names = [f.name for f in real_fields if f.repr]
@@ -15123,7 +15713,9 @@ class Interpreter:
             "__qualname__": "JSONEncoder",
             "item_separator": ", ",
             "key_separator": ": ",
-            "__init__": _GeneratedMethod(encoder_init, "__init__"),
+            "__init__": _GeneratedMethod(
+                encoder_init, "__init__",
+                signature=([("self", "POSITIONAL_OR_KEYWORD", _MISSING, _MISSING), ("skipkeys", "KEYWORD_ONLY", False, _MISSING), ("ensure_ascii", "KEYWORD_ONLY", True, _MISSING), ("check_circular", "KEYWORD_ONLY", True, _MISSING), ("allow_nan", "KEYWORD_ONLY", True, _MISSING), ("sort_keys", "KEYWORD_ONLY", False, _MISSING), ("indent", "KEYWORD_ONLY", None, _MISSING), ("separators", "KEYWORD_ONLY", None, _MISSING), ("default", "KEYWORD_ONLY", None, _MISSING)], _MISSING)),
             "default": _GeneratedMethod(encoder_default, "default"),
             "iterencode": _GeneratedMethod(
                 encoder_iterencode, "iterencode"),
@@ -15246,7 +15838,9 @@ class Interpreter:
         decoder_class = interp.make_class("JSONDecoder", [], {
             "__module__": "json.decoder",
             "__qualname__": "JSONDecoder",
-            "__init__": _GeneratedMethod(decoder_init, "__init__"),
+            "__init__": _GeneratedMethod(
+                decoder_init, "__init__",
+                signature=([("self", "POSITIONAL_OR_KEYWORD", _MISSING, _MISSING), ("object_hook", "KEYWORD_ONLY", None, _MISSING), ("parse_float", "KEYWORD_ONLY", None, _MISSING), ("parse_int", "KEYWORD_ONLY", None, _MISSING), ("parse_constant", "KEYWORD_ONLY", None, _MISSING), ("strict", "KEYWORD_ONLY", True, _MISSING), ("object_pairs_hook", "KEYWORD_ONLY", None, _MISSING)], _MISSING)),
             "decode": _GeneratedMethod(decoder_decode, "decode"),
             "raw_decode": _GeneratedMethod(
                 decoder_raw_decode, "raw_decode"),
@@ -16116,7 +16710,8 @@ class Interpreter:
             namespace there) -- how the shim functions and
             classes, whose host closures carry no useful
             __module__, pickle by their real names."""
-            shims = ("dataclasses", "json", "json.encoder",
+            shims = ("dataclasses", "inspect", "json",
+                     "json.encoder",
                      "json.decoder", "json.scanner", "copy",
                      "pickle")
             for module_name, module in list(
@@ -17474,7 +18069,8 @@ class Interpreter:
             "__module__": "_pickle",
             "__qualname__": "Pickler",
             "__init__": _GeneratedMethod(
-                pickler_init, "__init__"),
+                pickler_init, "__init__",
+                signature=([("self", "POSITIONAL_OR_KEYWORD", _MISSING, _MISSING), ("file", "POSITIONAL_OR_KEYWORD", _MISSING, _MISSING), ("protocol", "POSITIONAL_OR_KEYWORD", None, _MISSING), ("fix_imports", "POSITIONAL_OR_KEYWORD", True, _MISSING), ("buffer_callback", "POSITIONAL_OR_KEYWORD", None, _MISSING)], _MISSING)),
             "dump": _GeneratedMethod(pickler_dump, "dump"),
             "clear_memo": _GeneratedMethod(
                 pickler_clear_memo, "clear_memo"),
@@ -17541,7 +18137,8 @@ class Interpreter:
             "__module__": "_pickle",
             "__qualname__": "Unpickler",
             "__init__": _GeneratedMethod(
-                unpickler_init, "__init__"),
+                unpickler_init, "__init__",
+                signature=([("self", "POSITIONAL_OR_KEYWORD", _MISSING, _MISSING), ("file", "POSITIONAL_OR_KEYWORD", _MISSING, _MISSING), ("fix_imports", "KEYWORD_ONLY", True, _MISSING), ("encoding", "KEYWORD_ONLY", 'ASCII', _MISSING), ("errors", "KEYWORD_ONLY", 'strict', _MISSING), ("buffers", "KEYWORD_ONLY", (), _MISSING)], _MISSING)),
             "load": _GeneratedMethod(unpickler_load, "load"),
             "find_class": generated["find_class"],
             "persistent_load": generated["persistent_load"],
@@ -17648,6 +18245,1121 @@ class Interpreter:
             env.vars[_name] = _value
         return PyModule("pickle", env)
 
+    def _inspect_module(self):
+        # The host inspect module cannot see interpreted objects:
+        # signature() died with "no signature found for builtin",
+        # isfunction/isclass answered False, and getmembers()
+        # leaked the interpreter's own fields.  `import inspect`
+        # therefore returns a module implemented here, in
+        # Pyroboros itself: signature/getfullargspec are built
+        # from the interpreted parameters (real host
+        # Signature/Parameter objects, so bind() and friends
+        # work), the predicates recognise interpreted
+        # functions/methods/classes/modules, and
+        # getmembers/getattr_static walk the interpreted
+        # namespaces.  Host objects are delegated to the real
+        # inspect module.
+        interp = self
+        host = importlib.import_module("inspect")
+        host_functools = importlib.import_module("functools")
+        Parameter = host.Parameter
+        Signature = host.Signature
+        empty = Parameter.empty
+        kinds = {
+            "POSITIONAL_ONLY": Parameter.POSITIONAL_ONLY,
+            "POSITIONAL_OR_KEYWORD":
+                Parameter.POSITIONAL_OR_KEYWORD,
+            "VAR_POSITIONAL": Parameter.VAR_POSITIONAL,
+            "KEYWORD_ONLY": Parameter.KEYWORD_ONLY,
+            "VAR_KEYWORD": Parameter.VAR_KEYWORD,
+        }
+
+        def is_interpreted(obj):
+            return isinstance(obj, (
+                PyFunction, PyClass, PyInstance, PyModule,
+                _GeneratedMethod, _BoundGeneratedMethod,
+                _BoundClassMethod, _StaticMethod, _ClassMethod,
+                _Property, member_descriptor, _FunctionCode, _Cell))
+
+        def builtin_name(obj):
+            # A builtin wrapper (len, print, int, ...) stands
+            # for the host builtin of the same name.
+            for name, value in interp.builtins.items():
+                if value is obj:
+                    return name
+            # When Pyroboros runs Pyroboros, a value like
+            # C.__class__ can be the outer layer's builtin
+            # wrapper function instead of this layer's.
+            if isinstance(obj, types.FunctionType) and \
+                    getattr(obj, "__module__", None) in (
+                        "__main__", "pyroboros", "builtins") and \
+                    getattr(obj, "__name__", None) in \
+                    interp.builtins:
+                return obj.__name__
+            return None
+
+        def host_builtin(obj):
+            name = builtin_name(obj)
+            if name is not None and hasattr(_host_builtins, name):
+                return getattr(_host_builtins, name)
+            return None
+
+        def call_any(func, args, kwargs=None):
+            if is_interpreted(func) or isinstance(func, PyInstance):
+                return interp.call_value(func, list(args),
+                                         kwargs or {}, None)
+            try:
+                return func(*args, **(kwargs or {}))
+            except _Raise:
+                raise
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        def wrapped_of(obj):
+            if isinstance(obj, PyFunction):
+                if "__wrapped__" in obj.__dict__:
+                    return obj.__dict__["__wrapped__"]
+                if obj._unbound is not None and \
+                        "__wrapped__" in obj._unbound.__dict__:
+                    return obj._unbound.__dict__["__wrapped__"]
+                return _MISSING
+            if isinstance(obj, PyInstance):
+                if "__wrapped__" in obj.dict:
+                    return obj.dict["__wrapped__"]
+                raw = obj.cls.find("__wrapped__")
+                if raw is not _MISSING:
+                    return interp.bind_maybe(raw, obj)
+                return _MISSING
+            if isinstance(obj, PyClass):
+                raw = obj.find("__wrapped__")
+                return _MISSING if raw is _MISSING else raw
+            return getattr(obj, "__wrapped__", _MISSING)
+
+        def unwrap(obj, *, stop=None):
+            seen = []
+            while True:
+                if stop is not None and \
+                        interp.truthy(call_any(stop, [obj])):
+                    return obj
+                wrapped = wrapped_of(obj)
+                if wrapped is _MISSING:
+                    return obj
+                if any(wrapped is item for item in seen):
+                    raise _Raise(ValueError(
+                        "wrapper loop when unwrapping %r"
+                        % (interp.to_repr(obj),)))
+                seen.append(obj)
+                obj = wrapped
+
+        def signature_override(obj):
+            if isinstance(obj, PyFunction):
+                if "__signature__" in obj.__dict__:
+                    return obj.__dict__["__signature__"]
+                if obj._unbound is not None and \
+                        "__signature__" in obj._unbound.__dict__:
+                    return obj._unbound.__dict__["__signature__"]
+                return _MISSING
+            if isinstance(obj, PyClass):
+                raw = obj.find("__signature__")
+                return raw
+            if isinstance(obj, PyInstance):
+                if "__signature__" in obj.dict:
+                    return obj.dict["__signature__"]
+                raw = obj.cls.find("__signature__")
+                if raw is not _MISSING:
+                    return interp.bind_maybe(raw, obj)
+                return _MISSING
+            if isinstance(obj, (_GeneratedMethod,
+                                _BoundGeneratedMethod,
+                                _BoundClassMethod)):
+                return _MISSING
+            return getattr(obj, "__signature__", _MISSING)
+
+        def make_parameter(name, kind, default, annotation):
+            return Parameter(
+                name, kinds[kind],
+                default=empty if default is _MISSING
+                else _resolve_type(default),
+                annotation=empty if annotation is _MISSING
+                else _resolve_type(annotation))
+
+        def bound_adjust(parameters):
+            # A bound method drops its first parameter, like
+            # CPython: *args stays, a keyword-only first
+            # parameter is an invalid method signature.
+            if not parameters:
+                return parameters
+            first = parameters[0]
+            if first.kind is Parameter.VAR_POSITIONAL:
+                return parameters
+            if first.kind in (Parameter.POSITIONAL_ONLY,
+                              Parameter.POSITIONAL_OR_KEYWORD):
+                return parameters[1:]
+            raise _Raise(ValueError("invalid method signature"))
+
+        def function_parameters(func):
+            params = func.params
+            result = []
+            for name in params["posonly"]:
+                result.append(make_parameter(
+                    name, "POSITIONAL_ONLY",
+                    func.defaults.get(name, _MISSING),
+                    func.annotations.get(name, _MISSING)))
+            for name in params["args"]:
+                result.append(make_parameter(
+                    name, "POSITIONAL_OR_KEYWORD",
+                    func.defaults.get(name, _MISSING),
+                    func.annotations.get(name, _MISSING)))
+            if params["vararg"]:
+                result.append(make_parameter(
+                    params["vararg"], "VAR_POSITIONAL", _MISSING,
+                    func.annotations.get(params["vararg"],
+                                         _MISSING)))
+            for name in params["kwonly"]:
+                result.append(make_parameter(
+                    name, "KEYWORD_ONLY",
+                    func.kwdefaults.get(name, _MISSING),
+                    func.annotations.get(name, _MISSING)))
+            if params["kwarg"]:
+                result.append(make_parameter(
+                    params["kwarg"], "VAR_KEYWORD", _MISSING,
+                    func.annotations.get(params["kwarg"],
+                                         _MISSING)))
+            return result
+
+        def generated_parameters(method):
+            if method.signature is not None:
+                declared, return_annotation = method.signature
+                return [make_parameter(name, kind, default,
+                                       annotation)
+                        for name, kind, default, annotation
+                        in declared], return_annotation
+            # Derive from the host function, renaming its first
+            # parameter to self.
+            try:
+                host_sig = host.signature(method.func)
+            except (TypeError, ValueError):
+                return [make_parameter(
+                    "self", "POSITIONAL_OR_KEYWORD", _MISSING,
+                    _MISSING),
+                    make_parameter("args", "VAR_POSITIONAL",
+                                   _MISSING, _MISSING),
+                    make_parameter("kwargs", "VAR_KEYWORD",
+                                   _MISSING, _MISSING)], _MISSING
+            result = []
+            for index, param in enumerate(
+                    host_sig.parameters.values()):
+                name = "self" if index == 0 else param.name
+                result.append(Parameter(
+                    name, param.kind, default=param.default,
+                    annotation=param.annotation))
+            return result, host_sig.return_annotation
+
+        def eval_annotation(value, globals_dict, locals_dict,
+                            fallback_globals):
+            if not isinstance(value, str):
+                return value
+            env = Env()
+            env.vars.update(fallback_globals or {})
+            if globals_dict:
+                env.vars.update(globals_dict)
+            if locals_dict:
+                env.vars.update(locals_dict)
+            tree = parse(value, "<annotation>")
+            if len(tree.body) == 1 and \
+                    tree.body[0].kind == "expr":
+                return _resolve_type(
+                    interp.evaluate(tree.body[0].value, env))
+            raise _Raise(ValueError(
+                "invalid annotation %r" % value))
+
+        def finish_signature(parameters, return_annotation,
+                             eval_str, globals_dict, locals_dict,
+                             fallback_globals):
+            if eval_str:
+                parameters = [
+                    Parameter(
+                        param.name, param.kind,
+                        default=param.default,
+                        annotation=eval_annotation(
+                            param.annotation, globals_dict,
+                            locals_dict, fallback_globals)
+                        if param.annotation is not empty else empty)
+                    for param in parameters]
+                if return_annotation is not _MISSING and \
+                        return_annotation is not empty:
+                    return_annotation = eval_annotation(
+                        return_annotation, globals_dict,
+                        locals_dict, fallback_globals)
+            return Signature(
+                parameters,
+                return_annotation=empty
+                if return_annotation is _MISSING
+                else _resolve_type(return_annotation))
+
+        def raw_in_mro(full_mro, name):
+            for entry in full_mro:
+                if isinstance(entry, PyClass):
+                    if name in entry.namespace:
+                        return entry.namespace[name], entry
+                elif isinstance(entry, type):
+                    if name in entry.__dict__:
+                        return entry.__dict__[name], entry
+            return _MISSING, None
+
+        def user_defined_method(raw):
+            return isinstance(raw, (PyFunction, _GeneratedMethod,
+                                    _StaticMethod, _ClassMethod,
+                                    types.FunctionType,
+                                    _host_builtins.classmethod,
+                                    _host_builtins.staticmethod))
+
+        def class_signature(cls, follow, skip_bound, eval_str,
+                            globals_dict, locals_dict):
+            # A metaclass __call__ wins, like CPython.
+            if cls.metaclass is not None:
+                raw, _owner = raw_in_mro(
+                    cls.metaclass._full_mro, "__call__")
+                if raw is not _MISSING and user_defined_method(raw):
+                    bound = interp._bind_for_class(raw, cls)
+                    return sig_of(bound, follow, skip_bound,
+                                  eval_str, globals_dict,
+                                  locals_dict)
+            new_raw, _new_owner = raw_in_mro(cls._full_mro,
+                                             "__new__")
+            init_raw, _init_owner = raw_in_mro(cls._full_mro,
+                                               "__init__")
+            for entry in cls._full_mro:
+                if isinstance(entry, PyClass):
+                    namespace = entry.namespace
+                elif isinstance(entry, type):
+                    namespace = entry.__dict__
+                else:
+                    continue
+                if "__new__" in namespace and \
+                        user_defined_method(new_raw):
+                    return sig_of(new_raw, follow, skip_bound,
+                                  eval_str, globals_dict,
+                                  locals_dict, force_skip_first=skip_bound)
+                if "__init__" in namespace and \
+                        user_defined_method(init_raw):
+                    return sig_of(init_raw, follow, skip_bound,
+                                  eval_str, globals_dict,
+                                  locals_dict, force_skip_first=skip_bound)
+            # No user __new__/__init__: a host base may still
+            # carry a signature (list), or none at all (int,
+            # Exception), which CPython reports as a ValueError
+            # naming the subclass.
+            for entry in cls._full_mro[1:]:
+                if isinstance(entry, type) and entry is not object:
+                    try:
+                        return host.signature(entry)
+                    except (TypeError, ValueError):
+                        raise _Raise(ValueError(
+                            "no signature found for builtin type "
+                            "<class '%s.%s'>"
+                            % (cls.namespace.get(
+                                "__module__", "__main__"),
+                               cls.namespace.get(
+                                   "__qualname__", cls.name))))
+            return Signature([])
+
+        def sig_of(obj, follow=True, skip_bound=True,
+                   eval_str=False, globals_dict=None,
+                   locals_dict=None, force_skip_first=False):
+            if isinstance(obj, (_ClassMethod, _Property)):
+                raise _Raise(TypeError(
+                    "%r is not a callable object"
+                    % interp.to_repr(obj)))
+            if follow:
+                obj = unwrap(obj, stop=lambda f:
+                             signature_override(f) is not _MISSING
+                             or (isinstance(f, PyFunction)
+                                 and f.bound_self is not None)
+                             or isinstance(f, _BoundClassMethod))
+            override = signature_override(obj)
+            if override is not _MISSING and override is not None:
+                if callable(override) and not isinstance(
+                        override, Signature):
+                    override = call_any(override, [])
+                if isinstance(override, str):
+                    override = host._signature_fromstr(
+                        Signature, obj, override)
+                if not isinstance(override, Signature):
+                    raise _Raise(TypeError(
+                        "unexpected object %r in __signature__ "
+                        "attribute" % (override,)))
+                return override
+            if isinstance(obj, host_functools.partial):
+                wrapped = sig_of(obj.func, follow, skip_bound,
+                                 eval_str, globals_dict, locals_dict)
+                return host._signature_get_partial(wrapped, obj)
+            if isinstance(obj, PyFunction):
+                parameters = function_parameters(obj)
+                if force_skip_first or (skip_bound and
+                                        obj.bound_self is not None):
+                    parameters = bound_adjust(parameters)
+                return finish_signature(
+                    parameters,
+                    obj.annotations.get("return", _MISSING),
+                    eval_str, globals_dict, locals_dict,
+                    obj.closure.root().vars)
+            if isinstance(obj, _GeneratedMethod):
+                parameters, return_annotation = \
+                    generated_parameters(obj)
+                if force_skip_first:
+                    parameters = bound_adjust(parameters)
+                return finish_signature(
+                    parameters, return_annotation, eval_str,
+                    globals_dict, locals_dict, {})
+            if isinstance(obj, _BoundGeneratedMethod):
+                parameters, return_annotation = \
+                    generated_parameters(obj.method)
+                if skip_bound or force_skip_first:
+                    parameters = bound_adjust(parameters)
+                return finish_signature(
+                    parameters, return_annotation, eval_str,
+                    globals_dict, locals_dict, {})
+            if isinstance(obj, _BoundClassMethod):
+                if isinstance(obj.func, PyFunction):
+                    parameters = function_parameters(obj.func)
+                    if skip_bound or force_skip_first:
+                        parameters = bound_adjust(parameters)
+                    return finish_signature(
+                        parameters,
+                        obj.func.annotations.get("return",
+                                                 _MISSING),
+                        eval_str, globals_dict, locals_dict,
+                        obj.func.closure.root().vars)
+                host_sig = host.signature(obj.func)
+                if skip_bound or force_skip_first:
+                    return host._signature_bound_method(host_sig)
+                return host_sig
+            if isinstance(obj, _StaticMethod):
+                return sig_of(obj.func, follow, skip_bound,
+                              eval_str, globals_dict, locals_dict)
+            if isinstance(obj, PyClass):
+                return class_signature(obj, follow, skip_bound,
+                                       eval_str, globals_dict,
+                                       locals_dict)
+            if isinstance(obj, PyInstance):
+                raw, _owner = raw_in_mro(obj.cls._full_mro,
+                                         "__call__")
+                if raw is _MISSING or not user_defined_method(raw):
+                    raise _Raise(TypeError(
+                        "%r is not a callable object"
+                        % interp.to_repr(obj)))
+                bound = interp.bind_maybe(raw, obj)
+                return sig_of(bound, follow, skip_bound, eval_str,
+                              globals_dict, locals_dict,
+                              force_skip_first=force_skip_first
+                              and not skip_bound)
+            builtin = host_builtin(obj)
+            if builtin is not None:
+                obj = builtin
+            if not callable(obj):
+                raise _Raise(TypeError(
+                    "%r is not a callable object" % (obj,)))
+            try:
+                return host.signature(
+                    obj, follow_wrapped=follow,
+                    globals=globals_dict, locals=locals_dict,
+                    eval_str=eval_str)
+            except (TypeError, ValueError) as exc:
+                raise _Raise(exc)
+
+        def signature(obj, *, follow_wrapped=True, globals=None,
+                      locals=None, eval_str=False):
+            return sig_of(obj, follow_wrapped, True, eval_str,
+                          globals, locals)
+
+        class _Signature(Signature):
+            @classmethod
+            def from_callable(cls, obj, *, follow_wrapped=True,
+                              globals=None, locals=None,
+                              eval_str=False):
+                sig = sig_of(obj, follow_wrapped, True, eval_str,
+                             globals, locals)
+                return cls(list(sig.parameters.values()),
+                           return_annotation=sig.return_annotation)
+
+        def getfullargspec(obj):
+            # Unlike signature(), this does not follow
+            # __wrapped__, and bound methods/classes keep their
+            # first parameter, like CPython.
+            if isinstance(obj, (_ClassMethod, _Property)) or \
+                    not callable(obj):
+                raise _Raise(TypeError("unsupported callable"))
+            builtin = host_builtin(obj)
+            if builtin is not None and not isinstance(
+                    obj, (PyFunction, PyClass, PyInstance)):
+                try:
+                    return host.getfullargspec(builtin)
+                except TypeError as exc:
+                    raise _Raise(exc)
+            if not is_interpreted(obj) and not isinstance(
+                    obj, host_functools.partial):
+                try:
+                    return host.getfullargspec(obj)
+                except TypeError as exc:
+                    raise _Raise(exc)
+            try:
+                sig = sig_of(obj, follow=False, skip_bound=False)
+            except _Raise as exc:
+                if isinstance(exc.value, TypeError):
+                    raise _Raise(TypeError("unsupported callable"))
+                raise
+            args = []
+            defaults = []
+            varargs = None
+            varkw = None
+            kwonlyargs = []
+            kwonlydefaults = {}
+            annotations = {}
+            if sig.return_annotation is not empty:
+                annotations["return"] = sig.return_annotation
+            for param in sig.parameters.values():
+                if param.annotation is not empty:
+                    annotations[param.name] = param.annotation
+                if param.kind in (Parameter.POSITIONAL_ONLY,
+                                  Parameter.POSITIONAL_OR_KEYWORD):
+                    args.append(param.name)
+                    if param.default is not empty:
+                        defaults.append(param.default)
+                elif param.kind is Parameter.VAR_POSITIONAL:
+                    varargs = param.name
+                elif param.kind is Parameter.KEYWORD_ONLY:
+                    kwonlyargs.append(param.name)
+                    if param.default is not empty:
+                        kwonlydefaults[param.name] = param.default
+                elif param.kind is Parameter.VAR_KEYWORD:
+                    varkw = param.name
+            return host.FullArgSpec(
+                args, varargs, varkw,
+                tuple(defaults) if defaults else None,
+                kwonlyargs,
+                kwonlydefaults if kwonlydefaults else None,
+                annotations)
+
+        def getcallargs(func, *positional, **named):
+            # CPython's deprecated algorithm, including the
+            # order arguments land in the result dict.
+            spec = getfullargspec(func)
+            args = spec.args
+            arg2value = {}
+            assigned = []
+            for index, arg in enumerate(args):
+                if index < len(positional):
+                    arg2value[arg] = positional[index]
+                    assigned.append(arg)
+            if spec.varargs:
+                arg2value[spec.varargs] = \
+                    positional[len(args):]
+            elif len(positional) > len(args):
+                raise _Raise(TypeError(
+                    "too many positional arguments"))
+            if spec.varkw:
+                arg2value[spec.varkw] = {}
+            for arg in assigned:
+                if arg in named:
+                    raise _Raise(TypeError(
+                        "got multiple values for argument %r"
+                        % arg))
+            for arg in args[len(assigned):]:
+                if arg in named:
+                    arg2value[arg] = named.pop(arg)
+            for arg in spec.kwonlyargs:
+                if arg in named:
+                    arg2value[arg] = named.pop(arg)
+            if spec.varkw:
+                arg2value[spec.varkw].update(named)
+            elif named:
+                raise _Raise(TypeError(
+                    "got an unexpected keyword argument %r"
+                    % next(iter(named))))
+            if spec.defaults:
+                for arg, value in zip(reversed(args),
+                                      reversed(spec.defaults)):
+                    if arg not in arg2value:
+                        arg2value[arg] = value
+            if spec.kwonlydefaults:
+                for arg, value in spec.kwonlydefaults.items():
+                    if arg not in arg2value:
+                        arg2value[arg] = value
+            missing = [arg for arg in args + spec.kwonlyargs
+                       if arg not in arg2value]
+            if missing:
+                raise _Raise(TypeError(
+                    "missing a required argument: %r"
+                    % missing[0]))
+            return arg2value
+
+        # -- predicates -------------------------------------------------
+        def isfunction(obj):
+            if _host_builtins.isinstance(obj, _host_builtins.type):
+                return False
+            if builtin_name(obj) is not None or getattr(
+                    obj, "_pyro_object_attr", False):
+                return False
+            return (isinstance(obj, PyFunction)
+                    and obj.bound_self is None) or \
+                isinstance(obj, _GeneratedMethod) or \
+                isinstance(obj, types.FunctionType)
+
+        def ismethod(obj):
+            return (isinstance(obj, PyFunction)
+                    and obj.bound_self is not None) or \
+                isinstance(obj, (_BoundClassMethod,
+                                 _BoundGeneratedMethod,
+                                 types.MethodType))
+
+        def isclass(obj):
+            if isinstance(obj, PyClass) or \
+                    _host_builtins.isinstance(
+                        obj, _host_builtins.type):
+                return True
+            builtin = host_builtin(obj)
+            return builtin is not None and isinstance(builtin, type)
+
+        def ismodule(obj):
+            return isinstance(obj, (PyModule, types.ModuleType))
+
+        def isbuiltin(obj):
+            if getattr(obj, "_pyro_object_attr", False):
+                return True
+            builtin = host_builtin(obj)
+            if builtin is not None:
+                return host.isbuiltin(builtin)
+            if is_interpreted(obj):
+                return False
+            return host.isbuiltin(obj)
+
+        def isroutine(obj):
+            return isfunction(obj) or ismethod(obj) or \
+                isbuiltin(obj) or \
+                (not is_interpreted(obj) and host.isroutine(obj))
+
+        def _function_kind(obj):
+            # (is_async, is_generator) for a function-like
+            # object, following partial, else None.
+            if isinstance(obj, host_functools.partial):
+                return _function_kind(obj.func)
+            if isinstance(obj, PyFunction):
+                return obj.is_async, obj.is_generator
+            if isinstance(obj, _BoundClassMethod):
+                return _function_kind(obj.func)
+            return None
+
+        def iscoroutinefunction(obj):
+            kind = _function_kind(obj)
+            if kind is not None:
+                return kind[0] and not kind[1]
+            return host.iscoroutinefunction(obj)
+
+        def isgeneratorfunction(obj):
+            kind = _function_kind(obj)
+            if kind is not None:
+                return kind[1] and not kind[0]
+            return host.isgeneratorfunction(obj)
+
+        def isasyncgenfunction(obj):
+            kind = _function_kind(obj)
+            if kind is not None:
+                return kind[0] and kind[1]
+            return host.isasyncgenfunction(obj)
+
+        def iscoroutine(obj):
+            return isinstance(obj, PyroCoroutine) or \
+                host.iscoroutine(obj)
+
+        def isgenerator(obj):
+            return (isinstance(obj, _ThreadGenerator)
+                    and obj._kind == "generator") or \
+                host.isgenerator(obj)
+
+        def isasyncgen(obj):
+            return isinstance(obj, PyroAsyncGenerator) or \
+                host.isasyncgen(obj)
+
+        def isawaitable(obj):
+            if isinstance(obj, PyInstance):
+                return obj.cls.find("__await__") is not _MISSING
+            return host.isawaitable(obj)
+
+        def isabstract(obj):
+            if isinstance(obj, PyClass):
+                return bool(obj.abstract_methods()) or bool(
+                    obj.namespace.get("__abstractmethods__"))
+            return host.isabstract(obj)
+
+        def isdatadescriptor(obj):
+            if isinstance(obj, (_Property, member_descriptor)):
+                return True
+            if isinstance(obj, PyInstance):
+                return obj.cls.find("__get__") is not _MISSING and \
+                    (obj.cls.find("__set__") is not _MISSING or
+                     obj.cls.find("__delete__") is not _MISSING)
+            return host.isdatadescriptor(obj)
+
+        def ismemberdescriptor(obj):
+            return isinstance(obj, member_descriptor) or \
+                host.ismemberdescriptor(obj)
+
+        def isgetsetdescriptor(obj):
+            if is_interpreted(obj):
+                return False
+            return host.isgetsetdescriptor(obj)
+
+        def ismethoddescriptor(obj):
+            if isinstance(obj, _HostUnboundMethod):
+                return True
+            if is_interpreted(obj):
+                return False
+            return host.ismethoddescriptor(obj)
+
+        def ismethodwrapper(obj):
+            if is_interpreted(obj):
+                return False
+            return host.ismethodwrapper(obj)
+
+        def iscode(obj):
+            return isinstance(obj, _FunctionCode) or \
+                host.iscode(obj)
+
+        # -- members ------------------------------------------------------
+        def getmembers(obj, predicate=None):
+            results = []
+            for name in interp._dir_names(obj):
+                try:
+                    value = interp.get_attr(obj, name, None)
+                except _Raise as exc:
+                    if interp._is_attribute_error(exc):
+                        continue
+                    raise
+                if predicate is None or interp.truthy(
+                        call_any(predicate, [value])):
+                    results.append((name, value))
+            return results
+
+        def getmembers_static(obj, predicate=None):
+            results = []
+            for name in interp._dir_names(obj):
+                try:
+                    value = getattr_static(obj, name)
+                except _Raise as exc:
+                    if interp._is_attribute_error(exc):
+                        continue
+                    raise
+                if predicate is None or interp.truthy(
+                        call_any(predicate, [value])):
+                    results.append((name, value))
+            return results
+
+        def getattr_static(obj, name, default=_MISSING):
+            result = _getattr_static(obj, name)
+            if result is _MISSING:
+                if default is not _MISSING:
+                    return default
+                raise _Raise(AttributeError(name))
+            return result
+
+        def _getattr_static(obj, name):
+            if isinstance(obj, PyInstance):
+                raw, _owner = raw_in_mro(obj.cls._full_mro, name)
+                if raw is not _MISSING and isdatadescriptor(raw):
+                    return raw
+                if name in obj.dict:
+                    return obj.dict[name]
+                if raw is not _MISSING:
+                    return raw
+                for cls in obj.cls.mro():
+                    if name in cls.own_slots:
+                        return member_descriptor(name, cls.name)
+                if name == "__dict__" and obj.cls.has_dict:
+                    return obj.dict
+                if name == "__class__":
+                    return obj.cls
+                return _MISSING
+            if isinstance(obj, PyClass):
+                raw, _owner = raw_in_mro(obj._full_mro, name)
+                if raw is not _MISSING:
+                    return raw
+                for cls in obj.mro():
+                    if name in cls.own_slots:
+                        return member_descriptor(name, cls.name)
+                if obj.metaclass is not None:
+                    raw, _owner = raw_in_mro(
+                        obj.metaclass._full_mro, name)
+                    if raw is not _MISSING:
+                        return raw
+                if name == "__name__":
+                    return obj.name
+                if name == "__qualname__":
+                    return obj.namespace.get("__qualname__",
+                                             obj.name)
+                if name == "__dict__":
+                    return types.MappingProxyType(obj.namespace)
+                if name == "__weakref__" and \
+                        interp._weakref_supported(obj):
+                    return member_descriptor("__weakref__", obj.name)
+                if name == "__annotations__":
+                    return obj.namespace.get("__annotations__", {})
+                if name == "__bases__":
+                    return tuple(
+                        object if base is OBJECT_CLASS
+                        else _resolve_type(base)
+                        for base in obj.bases)
+                if name == "__mro__":
+                    return tuple(obj._full_mro)
+                return _MISSING
+            if isinstance(obj, PyModule):
+                return obj.env.vars.get(name, _MISSING)
+            if isinstance(obj, PyFunction):
+                if name in obj.__dict__:
+                    return obj.__dict__[name]
+                try:
+                    return interp.get_attr(obj, name, None)
+                except _Raise:
+                    return _MISSING
+            try:
+                return host.getattr_static(obj, name)
+            except AttributeError:
+                return _MISSING
+
+        def classify_class_attrs(cls):
+            if not isinstance(cls, PyClass):
+                return host.classify_class_attrs(cls)
+            results = []
+            for name in interp._dir_names(cls):
+                raw = _getattr_static(cls, name)
+                if raw is _MISSING:
+                    continue
+                _found, owner = raw_in_mro(cls._full_mro, name)
+                if owner is None:
+                    owner = cls if name in ("__dict__",
+                                            "__weakref__") \
+                        else object
+                if owner is OBJECT_CLASS:
+                    owner = object
+                if isinstance(raw, _ClassMethod) or isinstance(
+                        raw, _host_builtins.classmethod):
+                    kind = "class method"
+                elif isinstance(raw, _StaticMethod) or isinstance(
+                        raw, _host_builtins.staticmethod):
+                    kind = "static method"
+                elif isinstance(raw, _Property) or isinstance(
+                        raw, _host_builtins.property):
+                    kind = "property"
+                elif isinstance(raw, (PyFunction, _GeneratedMethod,
+                                      types.FunctionType)):
+                    kind = "method"
+                else:
+                    kind = "data"
+                results.append(host.Attribute(name, kind, owner,
+                                              raw))
+            return results
+
+        # -- doc / annotations -------------------------------------------
+        def getdoc(obj):
+            if isinstance(obj, PyFunction):
+                doc = obj.doc
+            elif isinstance(obj, _BoundClassMethod):
+                doc = obj.func.doc if isinstance(
+                    obj.func, PyFunction) else getattr(
+                        obj.func, "__doc__", None)
+            elif isinstance(obj, _Property):
+                doc = obj.doc
+            elif isinstance(obj, PyClass):
+                doc = None
+                for entry in obj._full_mro:
+                    if isinstance(entry, PyClass):
+                        candidate = entry.namespace.get("__doc__")
+                    elif isinstance(entry, type):
+                        candidate = entry.__dict__.get("__doc__")
+                    else:
+                        candidate = None
+                    if candidate is not None:
+                        doc = candidate
+                        break
+            elif isinstance(obj, PyInstance):
+                raw, _owner = raw_in_mro(obj.cls._full_mro,
+                                         "__doc__")
+                doc = None if raw is _MISSING else raw
+            elif isinstance(obj, PyModule):
+                doc = obj.env.vars.get("__doc__")
+            elif isinstance(obj, _GeneratedMethod):
+                doc = None
+            else:
+                return host.getdoc(obj)
+            if isinstance(doc, str):
+                return host.cleandoc(doc)
+            return None
+
+        def get_annotations(obj, *, globals=None, locals=None,
+                            eval_str=False):
+            if isinstance(obj, PyFunction):
+                annotations = dict(obj.annotations)
+                fallback = obj.closure.root().vars
+            elif isinstance(obj, PyClass):
+                annotations = dict(
+                    obj.namespace.get("__annotations__", {}))
+                module = interp.modules.get(
+                    obj.namespace.get("__module__"))
+                fallback = module.env.vars if isinstance(
+                    module, PyModule) else {}
+            elif isinstance(obj, PyModule):
+                annotations = dict(
+                    obj.env.vars.get("__annotations__", {}))
+                fallback = obj.env.vars
+            else:
+                return host.get_annotations(
+                    obj, globals=globals, locals=locals,
+                    eval_str=eval_str)
+            if eval_str:
+                annotations = {
+                    name: eval_annotation(value, globals, locals,
+                                          fallback)
+                    for name, value in annotations.items()}
+            return annotations
+
+        # -- mro / file / module ------------------------------------------
+        def getmro(cls):
+            if isinstance(cls, PyClass):
+                return tuple(
+                    object if entry is OBJECT_CLASS else entry
+                    for entry in cls._full_mro)
+            return host.getmro(cls)
+
+        def getclasstree(classes, unique=False):
+            classes = list(classes)
+            if not any(isinstance(cls, PyClass) for cls in classes):
+                return host.getclasstree(classes, unique=unique)
+            # CPython's algorithm: order by MRO, then nest each
+            # class under its bases.
+            def bases_of(cls):
+                if isinstance(cls, PyClass):
+                    return tuple(
+                        object if base is OBJECT_CLASS
+                        else _resolve_type(base)
+                        for base in cls.bases)
+                return cls.__bases__
+
+            def mro_of(cls):
+                return list(getmro(cls)) if isinstance(
+                    cls, PyClass) else list(cls.__mro__)
+
+            ordered = []
+            for cls in classes:
+                for entry in mro_of(cls):
+                    if not any(entry is seen for seen in ordered):
+                        ordered.append(entry)
+            children = {}
+            for cls in ordered:
+                for base in bases_of(cls) if cls is not object \
+                        else ():
+                    children.setdefault(base, [])
+                    if not any(cls is seen
+                               for seen in children[base]):
+                        children[base].append(cls)
+
+            def build(cls, seen):
+                result = [(cls, bases_of(cls)
+                           if cls is not object else ())]
+                kids = []
+                for child in children.get(cls, []):
+                    if unique and any(child is item
+                                      for item in seen):
+                        continue
+                    kids.extend(build(child, seen + [child]))
+                if kids:
+                    result.append(kids)
+                return result
+
+            roots = [cls for cls in ordered
+                     if cls is object or not any(
+                         base in ordered
+                         for base in bases_of(cls))]
+            result = []
+            for root in roots:
+                result.extend(build(root, [root]))
+            return result
+
+        def getfile(obj):
+            if isinstance(obj, PyFunction):
+                return obj.filename
+            if isinstance(obj, _BoundClassMethod) and isinstance(
+                    obj.func, PyFunction):
+                return obj.func.filename
+            if isinstance(obj, PyClass):
+                if obj.filename is not None:
+                    return obj.filename
+                raise _Raise(TypeError(
+                    "%r is a built-in class"
+                    % interp.to_repr(obj)))
+            if isinstance(obj, PyModule):
+                filename = obj.env.vars.get("__file__")
+                if filename is not None:
+                    return filename
+                raise _Raise(TypeError(
+                    "%r is a built-in module" % (obj.name,)))
+            try:
+                return host.getfile(obj)
+            except TypeError as exc:
+                raise _Raise(exc)
+
+        def getsourcefile(obj):
+            filename = getfile(obj)
+            if filename.endswith((".py", ".pyw")):
+                return filename
+            raise _Raise(TypeError(
+                "source code not available for %r" % (filename,)))
+
+        def getmodule(obj):
+            name = None
+            if isinstance(obj, PyFunction):
+                name = obj.module_name
+            elif isinstance(obj, PyClass):
+                name = obj.namespace.get("__module__")
+            elif isinstance(obj, PyInstance):
+                name = obj.cls.namespace.get("__module__")
+            elif isinstance(obj, PyModule):
+                return obj
+            if name is not None:
+                module = interp.modules.get(name)
+                if module is not None:
+                    return module
+                return sys.modules.get(name)
+            return host.getmodule(obj)
+
+        def getsourcelines(obj):
+            filename = None
+            line = None
+            if isinstance(obj, PyFunction):
+                filename, line = obj.filename, obj.line
+            elif isinstance(obj, PyClass):
+                filename, line = obj.filename, obj.line
+            elif isinstance(obj, _BoundClassMethod) and isinstance(
+                    obj.func, PyFunction):
+                filename, line = obj.func.filename, obj.func.line
+            if filename is None or not line:
+                try:
+                    return host.getsourcelines(obj)
+                except (TypeError, OSError) as exc:
+                    raise _Raise(exc)
+            try:
+                with open(filename, "r",
+                          encoding="utf-8") as handle:
+                    lines = handle.readlines()
+            except OSError:
+                raise _Raise(OSError("could not get source code"))
+            start = line - 1
+            if start >= len(lines):
+                raise _Raise(OSError("could not get source code"))
+            indent = len(lines[start]) - len(
+                lines[start].lstrip())
+            # Include decorators directly above.
+            while start > 0:
+                previous = lines[start - 1]
+                stripped = previous.strip()
+                prev_indent = len(previous) - len(
+                    previous.lstrip())
+                if stripped.startswith("@") and \
+                        prev_indent == indent:
+                    start -= 1
+                else:
+                    break
+            end = start + 1
+            while end < len(lines):
+                text = lines[end]
+                if text.strip():
+                    text_indent = len(text) - len(text.lstrip())
+                    if text_indent <= indent:
+                        break
+                end += 1
+            while end > start + 1 and not lines[end - 1].strip():
+                end -= 1
+            return lines[start:end], start + 1
+
+        def getsource(obj):
+            lines, _start = getsourcelines(obj)
+            return "".join(lines)
+
+        def getgeneratorstate(gen):
+            if isinstance(gen, _ThreadGenerator):
+                if gen._finished:
+                    return host.GEN_CLOSED
+                if gen._started:
+                    return host.GEN_SUSPENDED
+                return host.GEN_CREATED
+            return host.getgeneratorstate(gen)
+
+        env = Env()
+        env.vars["__name__"] = "inspect"
+        env.vars["__package__"] = ""
+        env.vars["__doc__"] = host.__doc__
+        env.vars["__all__"] = list(host.__all__)
+        # Everything else from the host module first (the
+        # constants, Parameter, BoundArguments, cleandoc,
+        # iskeyword, ...), then the interpreted-aware overrides.
+        for name, value in vars(host).items():
+            if not name.startswith("__"):
+                env.vars[name] = value
+        overrides = {
+            "Signature": _Signature,
+            "signature": signature,
+            "getfullargspec": getfullargspec,
+            "getcallargs": getcallargs,
+            "unwrap": unwrap,
+            "isfunction": isfunction,
+            "ismethod": ismethod,
+            "isclass": isclass,
+            "ismodule": ismodule,
+            "isbuiltin": isbuiltin,
+            "isroutine": isroutine,
+            "iscoroutinefunction": iscoroutinefunction,
+            "isgeneratorfunction": isgeneratorfunction,
+            "isasyncgenfunction": isasyncgenfunction,
+            "iscoroutine": iscoroutine,
+            "isgenerator": isgenerator,
+            "isasyncgen": isasyncgen,
+            "isawaitable": isawaitable,
+            "isabstract": isabstract,
+            "isdatadescriptor": isdatadescriptor,
+            "ismemberdescriptor": ismemberdescriptor,
+            "isgetsetdescriptor": isgetsetdescriptor,
+            "ismethoddescriptor": ismethoddescriptor,
+            "ismethodwrapper": ismethodwrapper,
+            "iscode": iscode,
+            "getmembers": getmembers,
+            "getmembers_static": getmembers_static,
+            "getattr_static": getattr_static,
+            "classify_class_attrs": classify_class_attrs,
+            "getdoc": getdoc,
+            "get_annotations": get_annotations,
+            "getmro": getmro,
+            "getclasstree": getclasstree,
+            "getfile": getfile,
+            "getsourcefile": getsourcefile,
+            "getmodule": getmodule,
+            "getsourcelines": getsourcelines,
+            "getsource": getsource,
+            "getgeneratorstate": getgeneratorstate,
+            # No interpreted frames to show: currentframe()
+            # answers None, as CPython allows when frame support
+            # is missing, instead of leaking host frames.
+            "currentframe": lambda: None,
+            "stack": lambda context=1: [],
+            "trace": lambda context=1: [],
+        }
+        for name, value in overrides.items():
+            if hasattr(value, "__name__"):
+                value.__module__ = "inspect"
+                value.__qualname__ = name
+            env.vars[name] = value
+        return PyModule("inspect", env)
+
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -17699,6 +19411,13 @@ class Interpreter:
             # a shallow copy aliased the instance __dict__).  A
             # local copy.py (checked just above) still wins.
             module = self._copy_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "inspect":
+            # Same reason: the host module cannot see interpreted
+            # functions/classes.  A local inspect.py (checked
+            # just above) still wins.
+            module = self._inspect_module()
             self.modules[dotted] = module
             return module
         if dotted == "pickle":
@@ -17938,14 +19657,40 @@ def make_builtins(interp):
     def _type(value, bases=None, namespace=None, **kwargs):
         if bases is not None or namespace is not None:
             # type(name, bases, namespace) builds a class.
+            namespace = dict(namespace or {})
+            namespace.setdefault(
+                "__module__",
+                interp.current_globals().get("__name__", "__main__"))
+            namespace.setdefault("__qualname__", value)
             return interp.make_class(value, list(bases or []),
-                                     dict(namespace or {}), None,
-                                     kwargs, None)
+                                     namespace, None, kwargs, None)
         if isinstance(value, PyInstance):
             return value.cls
         if isinstance(value, PyClass):
             return value.metaclass if value.metaclass is not None \
                 else type
+        if isinstance(value, PyFunction):
+            return types.MethodType if value.bound_self is not None \
+                else types.FunctionType
+        if isinstance(value, (_BoundClassMethod,
+                              _BoundGeneratedMethod)):
+            return types.MethodType
+        if isinstance(value, _GeneratedMethod):
+            return types.FunctionType
+        if isinstance(value, PyModule):
+            return types.ModuleType
+        if isinstance(value, _Property):
+            return _host_builtins.property
+        if isinstance(value, _StaticMethod):
+            return _host_builtins.staticmethod
+        if isinstance(value, _ClassMethod):
+            return _host_builtins.classmethod
+        if isinstance(value, member_descriptor):
+            return types.MemberDescriptorType
+        if isinstance(value, _FunctionCode):
+            return types.CodeType
+        if isinstance(value, _Cell):
+            return types.CellType
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None:
             return pyro_class
@@ -17998,6 +19743,25 @@ def make_builtins(interp):
             if cls is collections.abc.Callable:
                 return True
             return cls is object or cls is type
+        if cls is types.FunctionType:
+            return (isinstance(value, PyFunction)
+                    and value.bound_self is None) or \
+                isinstance(value, _GeneratedMethod) or \
+                isinstance(value, types.FunctionType)
+        if cls is types.MethodType:
+            return (isinstance(value, PyFunction)
+                    and value.bound_self is not None) or \
+                isinstance(value, (_BoundClassMethod,
+                                   _BoundGeneratedMethod,
+                                   types.MethodType))
+        if cls is types.ModuleType:
+            return isinstance(value, (PyModule, types.ModuleType))
+        if cls is _host_builtins.property:
+            return isinstance(value, (_Property,
+                                       _host_builtins.property))
+        if cls is types.MemberDescriptorType:
+            return isinstance(value, member_descriptor) or \
+                isinstance(value, types.MemberDescriptorType)
         if isinstance(cls, type):
             return isinstance(value, cls)
         return False
@@ -18173,31 +19937,7 @@ def make_builtins(interp):
         if not args:
             # dir() without arguments lists the local names.
             return sorted(interp.current_locals())
-        obj = args[0]
-        if isinstance(obj, PyInstance):
-            names = set(obj.dict.keys())
-            for cls in obj.cls.mro():
-                names.update(cls.namespace.keys())
-                names.update(cls.own_slots)
-            if obj.cls._host_base is not None:
-                for owner in obj.cls._host_base.__mro__:
-                    names.update(owner.__dict__.keys())
-            return sorted(names)
-        if isinstance(obj, PyClass):
-            names = set()
-            for cls in obj.mro():
-                names.update(cls.namespace.keys())
-                names.update(cls.own_slots)
-            if obj._host_base is not None:
-                for owner in obj._host_base.__mro__:
-                    names.update(owner.__dict__.keys())
-            if obj.metaclass is not None:
-                for cls in obj.metaclass.mro():
-                    names.update(cls.namespace.keys())
-            return sorted(names)
-        if isinstance(obj, PyModule):
-            return sorted(obj.env.vars.keys())
-        return dir(obj)
+        return interp._dir_names(args[0])
 
     def _callable(value):
         if isinstance(value, (PyFunction, PyClass)):
@@ -18531,6 +20271,27 @@ def make_builtins(interp):
         _wrapper.__name__ = _wrapper_name
         _wrapper.__qualname__ = _wrapper_name
 
+    def _staticmethod(func):
+        return _StaticMethod(func)
+
+    def _classmethod(func):
+        return _ClassMethod(func)
+
+    def _property(fget=None, fset=None, fdel=None, doc=None):
+        return _Property(fget, fset, fdel, doc)
+
+    _TYPE_WRAPPERS.update({
+        _staticmethod: _host_builtins.staticmethod,
+        _classmethod: _host_builtins.classmethod,
+        _property: _host_builtins.property,
+    })
+    for _wrapper, _wrapper_name in (
+            (_staticmethod, "staticmethod"),
+            (_classmethod, "classmethod"),
+            (_property, "property")):
+        _wrapper.__name__ = _wrapper_name
+        _wrapper.__qualname__ = _wrapper_name
+
     builtins = {
         "print": _print, "len": _len, "str": _str, "repr": _repr,
         "type": _type, "isinstance": _isinstance, "issubclass": _issubclass,
@@ -18538,10 +20299,9 @@ def make_builtins(interp):
         "aiter": _aiter, "anext": _anext,
         "getattr": _getattr, "hasattr": _hasattr, "callable": _callable,
         "super": _super, "object": OBJECT_CLASS,
-        "staticmethod": lambda f: _StaticMethod(f),
-        "classmethod": lambda f: _ClassMethod(f),
-        "property": lambda fget=None, fset=None, fdel=None:
-            _Property(fget, fset, fdel),
+        "staticmethod": _staticmethod,
+        "classmethod": _classmethod,
+        "property": _property,
         "all": _all, "any": _any, "slice": slice,
         "memoryview": memoryview,
         "eval": _evaluate_builtin, "exec": _execute_builtin,
