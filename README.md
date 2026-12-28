@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.38.0
+## What works in v0.39.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -222,6 +222,27 @@ python3 pyroboros.py examples/demo.py
   classes, alias subscripts and unions, and
   `isinstance(T, typing.TypeVar)` /
   `isinstance(Alias, typing.TypeAliasType)` answer like CPython.
+  Typing constructs holding an interpreted class behave like
+  CPython too: `typing.Annotated[C, 5]` (flattening nested
+  `Annotated`, `__metadata__`), `typing.Callable[[C], int]`
+  (and `collections.abc.Callable`), `typing.List[C]` /
+  `Dict`/`Set`/`Tuple`/`Type`/`Sequence`/`Mapping` and the
+  other generic aliases, `ClassVar`/`Final`/`Required`/
+  `NotRequired`/`TypeGuard`/`Unpack`/`Concatenate`/`Literal`
+  -- with CPython's repr (`typing.List[__main__.C]`, not
+  `<class '__main__.C'>`), `__origin__`/`__args__`/
+  `__parameters__`, equality and hash (`typing.List[C]` is not
+  `list[C]`), validation errors, `|` unions in the typing
+  flavour, `type()`/`dir()`, and subscripting one is
+  CPython's "is not a generic class" `TypeError`.
+  `typing.get_type_hints` strips `Annotated` (recursively,
+  unless `include_extras=True`), `inspect.signature` formats
+  the annotations like CPython, the constructs copy and pickle
+  (through `operator.getitem`, like CPython), and using one as
+  a base class works (`class MyList(typing.List[C])` inherits
+  `list` and `typing.Generic`). Host-only arguments keep
+  returning the exact host objects (`typing.List[int]` is the
+  host's own)
   A metaclass `__or__`/`__ror__` still wins over the union, and
   `except (ValueError | TypeError)` is CPython's
   catching-classes `TypeError`. Unions copy and pickle
@@ -667,13 +688,12 @@ python3 pyroboros.py examples/demo.py
   PEP 695 type parameters/aliases are implemented in Pyroboros
   itself (the host `typing` objects evaluate eagerly);
   `isinstance` and `typing.get_origin`/`get_args` recognise
-  them, but a host typing construct holding an interpreted
-  class still reprs it the host way
-  (`typing.Annotated[<class '__main__.C'>, 5]`).
+  them, and typing constructs holding them (or an interpreted
+  class) stand in with CPython's repr and semantics.
 
 ## Tests
 
-391 differential tests: every snippet must print exactly what CPython
+404 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

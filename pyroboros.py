@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.38.0"
+VERSION = "0.39.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -7189,6 +7189,10 @@ def _alias_origin_display(origin):
 
 
 def _generic_arg_display(arg):
+    if arg is Ellipsis:
+        return "..."
+    if _is_typing_alias(arg):
+        return repr(arg)
     if isinstance(arg, PyClass):
         return _alias_origin_display(arg)
     if isinstance(arg, PyInstance) and (
@@ -7220,6 +7224,10 @@ class _PyGenericAlias:
     def __init__(self, origin, key):
         self.__origin__ = origin
         self.__args__ = key if isinstance(key, tuple) else (key,)
+
+    @property
+    def __parameters__(self):
+        return _collect_type_parameters(self.__args__)
 
     def __repr__(self):
         return "%s[%s]" % (_alias_origin_display(self.__origin__),
@@ -7327,7 +7335,7 @@ def _union_member_display(arg, typing_style=False):
     if isinstance(arg, PyClass):
         return _alias_origin_display(arg)
     if _is_union_type(arg) or _is_generic_alias(arg) or \
-            _is_type_alias(arg):
+            _is_type_alias(arg) or _is_typing_alias(arg):
         return repr(arg)
     if _is_type_param(arg):
         return repr(arg)
@@ -7356,30 +7364,20 @@ class _PyUnionType:
         raise AttributeError("readonly attribute")
 
     @property
+    def __origin__(self):
+        # typing.Union[C, int].__origin__ is typing.Union; a
+        # plain PEP 604 union has no __origin__.
+        if self._typing_style:
+            return _host_typing.Union
+        raise AttributeError("__origin__")
+
+    @property
     def __parameters__(self):
-        found = []
+        return _collect_type_parameters(self._args)
 
-        def collect(value):
-            if _is_type_param(value):
-                if not any(value is item for item in found):
-                    found.append(value)
-                return
-            if _is_union_type(value) or _is_typing_union(value):
-                for item in _union_args(value):
-                    collect(item)
-                return
-            if _is_generic_alias(value):
-                for item in value.__args__:
-                    collect(item)
-                return
-            params = getattr(value, "__parameters__", None)
-            if params:
-                for item in params:
-                    collect(item)
-
-        for arg in self._args:
-            collect(arg)
-        return tuple(found)
+    @property
+    def __module__(self):
+        return "typing" if self._typing_style else "types"
 
     def __repr__(self):
         if self._typing_style:
@@ -7418,6 +7416,17 @@ class _PyUnionType:
 
     def __getitem__(self, key):
         raise TypeError("%s is not a generic class" % repr(self))
+
+    def __reduce_ex__(self, protocol):
+        import functools as _functools
+        import operator as _operator
+        if self._typing_style:
+            return (_operator.getitem,
+                    (_host_typing.Union, self._args))
+        return (_functools.reduce, (_operator.or_, self._args))
+
+    def __reduce__(self):
+        return self.__reduce_ex__(4)
 
 
 def _union_operand(value):
@@ -7460,12 +7469,15 @@ def _union_operand(value):
         return (value,), True, is_pyro
     if value is _host_typing.Any:
         return (value,), False, False
+    if _is_typing_alias(value):
+        # typing.Annotated[C, 5], typing.List[C], ...: the
+        # typing flavour of union.
+        return (value,), True, True
     if isinstance(value, _host_typing._GenericAlias):
         # typing.Annotated[...], Literal[...], Callable[...],
         # ClassVar[...]: the typing flavour of union.
         return (value,), True, \
-            any(_union_operand(arg) is not None and
-                _union_operand(arg)[2]
+            any(_contains_pyro_type(arg)
                 for arg in getattr(value, "__args__", ()))
     if isinstance(value, _host_typing._SpecialForm):
         # typing.Never / NoReturn / Self.
@@ -7501,9 +7513,7 @@ def _make_union(left, right):
     if left_operand is None or right_operand is None:
         return _MISSING
     for operand in (left, right):
-        if isinstance(operand, _host_typing._GenericAlias) and \
-                getattr(operand, "__origin__", None) in (
-                    _host_typing.ClassVar, _host_typing.Final):
+        if _is_classvar_final(operand):
             raise TypeError("%r is not valid as type argument"
                             % (operand,))
     typing_style = left_operand[1] or right_operand[1]
@@ -7536,8 +7546,13 @@ def _make_typing_union(members):
     and deduplicated like CPython's."""
     flat = []
     for member in members:
+        if _is_classvar_final(member):
+            raise TypeError("%r is not valid as type argument"
+                            % (member,))
         if member is None:
             member = type(None)
+        elif isinstance(member, str):
+            member = _host_typing.ForwardRef(member)
         member = _resolve_type(member)
         operand = _union_operand(member)
         parts = operand[0] if operand is not None else (member,)
@@ -7548,6 +7563,668 @@ def _make_typing_union(members):
     if len(flat) == 1:
         return flat[0]
     return _PyUnionType(flat, typing_style=True)
+
+
+# -- typing constructs with interpreted members -----------------------------
+# typing.Annotated[C, 5], typing.List[C], typing.Callable[[C], int]
+# and friends: the host typing module accepts an interpreted class
+# as an argument (it is just an object to it) but reprs it the host
+# way (<class '__main__.C'> instead of __main__.C), because its
+# _type_repr only recognises real host types.  As soon as an
+# argument recursively holds a Pyroboros object (an interpreted
+# class, a union/generic-alias/typing stand-in, a PEP 695 type
+# parameter or alias), _PyTypingAlias stands in with CPython's
+# repr/__origin__/__args__/__parameters__/eq/hash.  Host-only
+# arguments keep returning the exact host objects.  The marker lets
+# the interpreter recognise the object when Pyroboros runs
+# Pyroboros (where it is an interpreted instance and its fields
+# live in its dict).
+
+
+def _is_typing_alias(value):
+    return isinstance(value, _PyTypingAlias) or \
+        (isinstance(value, PyInstance) and
+         value.cls.lookup("_pyroboros_typing_alias") is True)
+
+
+def _typing_alias_field(value, name):
+    if isinstance(value, PyInstance):
+        return value.dict.get(name)
+    return getattr(value, name, None)
+
+
+def _is_pyro_type(value):
+    """A value the host typing module cannot repr the CPython
+    way: an interpreted class, one of our stand-ins, a PEP 695
+    type parameter/alias, or a host typing/generic alias that
+    (recursively) holds one of those."""
+    if isinstance(value, PyClass):
+        return True
+    if isinstance(value, (_PyUnionType, _PyGenericAlias,
+                          _PyTypingAlias, TypeAliasType,
+                          TypeVar, TypeVarTuple, ParamSpec)):
+        return True
+    if isinstance(value, PyInstance):
+        return value.cls.lookup("_pyroboros_union_type") is True or \
+            value.cls.lookup("_pyroboros_generic_alias") is True or \
+            value.cls.lookup("_pyroboros_typing_alias") is True or \
+            value.cls.lookup("_pyroboros_type_alias") is True or \
+            value.cls.lookup("_pyroboros_type_param") is True
+    if isinstance(value, (_host_typing._GenericAlias,
+                          types.GenericAlias)):
+        return any(_contains_pyro_type(arg)
+                   for arg in getattr(value, "__args__", ()))
+    if isinstance(value, types.UnionType):
+        return any(_contains_pyro_type(arg)
+                   for arg in value.__args__)
+    return False
+
+
+def _contains_pyro_type(value):
+    if _is_pyro_type(value):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_contains_pyro_type(item) for item in value)
+    return False
+
+
+def _type_display(value):
+    """typing._type_repr for our values: an interpreted class is
+    module.qualname, Ellipsis is ..., a stand-in reprs itself,
+    everything else is its plain repr (a class inside a list
+    argument or Annotated metadata keeps <class '...'>, exactly
+    as CPython prints it)."""
+    if value is Ellipsis:
+        return "..."
+    if isinstance(value, PyClass):
+        return _alias_origin_display(value)
+    if _is_typing_alias(value) or _is_union_type(value) or \
+            _is_generic_alias(value) or _is_type_alias(value) or \
+            _is_type_param(value):
+        return repr(value)
+    resolved = _resolve_type(value)
+    if isinstance(resolved, type):
+        return _alias_origin_display(resolved)
+    return repr(value)
+
+
+def _collect_type_parameters(values):
+    found = []
+
+    def collect(value):
+        if _is_type_param(value):
+            if not any(value is item for item in found):
+                found.append(value)
+            return
+        if _is_typing_alias(value):
+            for item in _typing_alias_field(value, "_args") or ():
+                collect(item)
+            return
+        if _is_union_type(value) or _is_typing_union(value):
+            for item in _union_args(value):
+                collect(item)
+            return
+        if _is_generic_alias(value):
+            args = value.dict.get("__args__") \
+                if isinstance(value, PyInstance) else value.__args__
+            for item in args or ():
+                collect(item)
+            return
+        if isinstance(value, (tuple, list)):
+            for item in value:
+                collect(item)
+            return
+        params = getattr(value, "__parameters__", None)
+        if params:
+            for item in params:
+                collect(item)
+
+    for value in values:
+        collect(value)
+    return tuple(found)
+
+
+def _is_classvar_final(value):
+    origin = None
+    if _is_typing_alias(value):
+        origin = _typing_alias_field(value, "_origin")
+    elif isinstance(value, _host_typing._GenericAlias):
+        origin = getattr(value, "__origin__", None)
+    return origin is _host_typing.ClassVar or \
+        origin is _host_typing.Final
+
+
+def _check_not_classvar_final(values):
+    for value in values:
+        if _is_classvar_final(value):
+            raise TypeError("%r is not valid as type argument"
+                            % (value,))
+
+
+def _convert_type_arg(value):
+    # typing._type_check: None becomes NoneType and a string
+    # becomes a ForwardRef.
+    if value is None:
+        return type(None)
+    if isinstance(value, str):
+        return _host_typing.ForwardRef(value)
+    return _resolve_type(value)
+
+
+def _typing_form_name(form):
+    if form is _host_typing.Annotated:
+        return "typing.Annotated"
+    if form is collections.abc.Callable:
+        return "collections.abc.Callable"
+    name = getattr(form, "_name", None)
+    if name:
+        return "typing." + name
+    qualname = getattr(form, "__qualname__", None)
+    module = getattr(form, "__module__", None)
+    if module and qualname:
+        return "%s.%s" % (module, qualname)
+    return repr(form)
+
+
+def _is_typing_form(value):
+    return isinstance(value, (_host_typing._SpecialForm,
+                              _host_typing._BaseGenericAlias)) or \
+        value is _host_typing.Annotated or \
+        value is _host_typing.IO or \
+        value is _host_typing.Generic or \
+        value is _host_typing.Protocol or \
+        value is collections.abc.Callable
+
+
+def _typing_alias_kind(form):
+    if form is _host_typing.Annotated:
+        return "annotated"
+    if form is _host_typing.Callable or \
+            form is collections.abc.Callable:
+        return "callable"
+    if form is _host_typing.Literal:
+        return "literal"
+    if form is _host_typing.Unpack:
+        return "unpack"
+    if form is _host_typing.Concatenate:
+        return "concatenate"
+    return "generic"
+
+
+class _PyTypingAlias:
+    _pyroboros_typing_alias = True
+
+    def __init__(self, form, origin, args, metadata=None,
+                 sample=None):
+        self._form = form
+        self._origin = origin
+        self._args = tuple(args)
+        self._metadata = metadata
+        self._sample = sample
+
+    @property
+    def __origin__(self):
+        return self._origin
+
+    @__origin__.setter
+    def __origin__(self, value):
+        self._origin = value
+
+    @property
+    def __args__(self):
+        return self._args
+
+    @__args__.setter
+    def __args__(self, value):
+        self._args = tuple(value)
+
+    @property
+    def __parameters__(self):
+        return _collect_type_parameters(self._args)
+
+    @property
+    def __metadata__(self):
+        if self._metadata is None:
+            raise AttributeError("__metadata__")
+        return self._metadata
+
+    @property
+    def __module__(self):
+        # inspect.formatannotation strips the typing. prefix
+        # for annotations whose __module__ is typing.
+        if self._form is collections.abc.Callable:
+            return "collections.abc"
+        return "typing"
+
+    def __repr__(self):
+        name = _typing_form_name(self._form)
+        kind = _typing_alias_kind(self._form)
+        if kind == "annotated":
+            parts = [_type_display(self._args[0])]
+            parts.extend(repr(item) for item in self._metadata)
+            return "%s[%s]" % (name, ", ".join(parts))
+        if kind == "callable":
+            args = self._args
+            if len(args) >= 2 and args[0] is not Ellipsis and \
+                    not _is_concatenate(args[0]) and \
+                    not _is_param_spec(args[0]):
+                params = "[%s]" % ", ".join(
+                    _type_display(arg) for arg in args[:-1])
+                return "%s[%s, %s]" % (
+                    name, params, _type_display(args[-1]))
+            return "%s[%s]" % (name, ", ".join(
+                _type_display(arg) for arg in args))
+        if kind == "literal" and not self._args:
+            return "%s[()]" % name
+        if self._form is _host_typing.Tuple and not self._args:
+            return "%s[()]" % name
+        return "%s[%s]" % (name, ", ".join(
+            _type_display(arg) for arg in self._args))
+
+    def __eq__(self, other):
+        if _is_typing_alias(other):
+            return self._form is _typing_alias_field(
+                other, "_form") and \
+                self._args == _typing_alias_field(other, "_args") and \
+                self._metadata == _typing_alias_field(
+                    other, "_metadata")
+        if isinstance(other, _host_typing._GenericAlias):
+            # The same construct built by the host (its args may
+            # hold the very same interpreted class objects).
+            if _typing_alias_kind(self._form) == "annotated":
+                return isinstance(
+                    other, _host_typing._AnnotatedAlias) and \
+                    self._args == tuple(other.__args__) and \
+                    self._metadata == tuple(other.__metadata__)
+            return self._origin == getattr(
+                other, "__origin__", None) and \
+                self._args == tuple(
+                    getattr(other, "__args__", ())) and \
+                _typing_form_name(self._form) == \
+                _host_alias_form_name(other)
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((_typing_form_name(self._form), self._args,
+                     self._metadata))
+
+    def __or__(self, other):
+        result = _make_union(self, other)
+        return NotImplemented if result is _MISSING else result
+
+    def __ror__(self, other):
+        result = _make_union(other, self)
+        return NotImplemented if result is _MISSING else result
+
+    def __getitem__(self, key):
+        raise TypeError("%r is not a generic class" % (self,))
+
+    def __getattr__(self, name):
+        # typing._GenericAlias delegates unknown attributes to
+        # the origin (typing.List[C].append is list.append),
+        # but not dunders or the excluded protocol attributes.
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if name in _host_typing.EXCLUDED_ATTRIBUTES:
+            raise AttributeError(name)
+        origin = self.__dict__.get("_origin")
+        if origin is None:
+            raise AttributeError(name)
+        return getattr(origin, name)
+
+    def copy_with(self, params):
+        return _typing_alias_copy_with(self, tuple(params))
+
+    def __mro_entries__(self, bases):
+        if not any(base is self for base in bases):
+            raise ValueError("tuple.index(x): x not in tuple")
+        return _typing_alias_mro_entries(self)
+
+    def __reduce_ex__(self, protocol):
+        import operator as _operator
+        return (_operator.getitem,
+                (self._form, _typing_alias_key(self)))
+
+    def __reduce__(self):
+        return self.__reduce_ex__(4)
+
+
+def _host_alias_form_name(value):
+    # The form name a host typing alias reprs with, so a stand-in
+    # only equals the host object for the same form (typing.List[C]
+    # is not list[C], typing.Callable is not abc.Callable).
+    name = getattr(value, "_name", None)
+    if name:
+        return "typing." + name
+    origin = getattr(value, "__origin__", None)
+    if isinstance(value, _host_typing._CallableGenericAlias):
+        return "typing.Callable"
+    if origin is _host_typing.ClassVar:
+        return "typing.ClassVar"
+    if origin is _host_typing.Final:
+        return "typing.Final"
+    if origin is _host_typing.Literal:
+        return "typing.Literal"
+    if origin is _host_typing.Unpack:
+        return "typing.Unpack"
+    if origin is _host_typing.Concatenate:
+        return "typing.Concatenate"
+    if origin is _host_typing.Required:
+        return "typing.Required"
+    if origin is _host_typing.NotRequired:
+        return "typing.NotRequired"
+    if origin is _host_typing.TypeGuard:
+        return "typing.TypeGuard"
+    if isinstance(origin, type):
+        return _alias_origin_display(origin)
+    return None
+
+
+def _is_param_spec(value):
+    return isinstance(value, ParamSpec) or \
+        isinstance(value, _host_typing.ParamSpec) or \
+        (isinstance(value, PyInstance) and
+         value.cls.lookup("_pyroboros_type_param") is True and
+         value.cls.name == "ParamSpec")
+
+
+def _is_concatenate(value):
+    if _is_typing_alias(value):
+        return _typing_alias_field(value, "_form") is \
+            _host_typing.Concatenate
+    return isinstance(value, _host_typing._ConcatenateGenericAlias)
+
+
+def _typing_alias_key(alias):
+    """The subscript key that rebuilds this alias, as in
+    CPython's __reduce_ex__: (operator.getitem, (form, key))."""
+    form = _typing_alias_field(alias, "_form")
+    args = tuple(_typing_alias_field(alias, "_args") or ())
+    kind = _typing_alias_kind(form)
+    if kind == "annotated":
+        return (args[0],) + tuple(
+            _typing_alias_field(alias, "_metadata") or ())
+    if kind == "callable":
+        if len(args) >= 2 and args[0] is not Ellipsis and \
+                not _is_concatenate(args[0]) and \
+                not _is_param_spec(args[0]):
+            return (list(args[:-1]), args[-1])
+        return args
+    if kind == "concatenate":
+        return args
+    if len(args) == 1:
+        return args[0]
+    return args
+
+
+def _typing_alias_copy_with(alias, params):
+    form = _typing_alias_field(alias, "_form")
+    kind = _typing_alias_kind(form)
+    if kind == "annotated":
+        key = (params[0],) + tuple(
+            _typing_alias_field(alias, "_metadata") or ())
+        return _make_typing_alias(form, key)
+    if kind == "callable":
+        if len(params) >= 2 and params[0] is not Ellipsis and \
+                not _is_concatenate(params[0]) and \
+                not _is_param_spec(params[0]):
+            return _make_typing_alias(
+                form, (list(params[:-1]), params[-1]))
+        return _make_typing_alias(form, params)
+    if len(params) == 1 and kind != "concatenate":
+        return _make_typing_alias(form, params[0])
+    return _make_typing_alias(form, params)
+
+
+def _typing_alias_mro_entries(alias):
+    form = _typing_alias_field(alias, "_form")
+    origin = _typing_alias_field(alias, "_origin")
+    kind = _typing_alias_kind(form)
+    if kind == "annotated":
+        return (origin,)
+    if kind in ("literal", "unpack", "concatenate") or \
+            origin in (_host_typing.ClassVar, _host_typing.Final,
+                       _host_typing.Required,
+                       _host_typing.NotRequired,
+                       _host_typing.TypeGuard):
+        raise TypeError("Cannot subclass %r" % (alias,))
+    if origin is _host_typing.Generic or \
+            origin is _host_typing.Protocol or \
+            origin is _host_typing.IO:
+        return (origin,)
+    return (origin, _host_typing.Generic)
+
+
+def _make_typing_alias(form, key):
+    """form[key] for a typing form (typing.List, Annotated,
+    Callable, ClassVar, ... collections.abc.Callable, typing.IO /
+    Generic / Protocol).  Host-only arguments return the exact
+    host object; an argument holding a Pyroboros object gets a
+    _PyTypingAlias.  Validation messages are CPython's: most
+    forms delegate to the host construction first (it accepts an
+    interpreted class as an opaque argument and raises the right
+    errors), the forms whose validation must recognise our own
+    type parameters / stand-ins are checked here."""
+    kind = _typing_alias_kind(form)
+    if kind == "annotated":
+        if not isinstance(key, tuple) or len(key) < 2:
+            raise TypeError(
+                "Annotated[...] should be used with at least two "
+                "arguments (a type and an annotation).")
+        type_arg = key[0]
+        metadata = tuple(key[1:])
+        # Annotated[Annotated[C, 1], 2] flattens, whether the
+        # inner one is our stand-in or the host's.
+        while True:
+            if _is_typing_alias(type_arg) and \
+                    _typing_alias_kind(_typing_alias_field(
+                        type_arg, "_form")) == "annotated":
+                metadata = tuple(_typing_alias_field(
+                    type_arg, "_metadata") or ()) + metadata
+                type_arg = _typing_alias_field(type_arg, "_args")[0]
+            elif isinstance(type_arg,
+                            _host_typing._AnnotatedAlias):
+                metadata = tuple(type_arg.__metadata__) + metadata
+                type_arg = type_arg.__args__[0]
+            else:
+                break
+        type_arg = _convert_type_arg(type_arg)
+        if not _contains_pyro_type(type_arg):
+            return form[(type_arg,) + metadata]
+        return _PyTypingAlias(
+            form, type_arg, (type_arg,), metadata,
+            _host_typing.Annotated[object, 5])
+    if kind == "literal":
+        members = list(key) if isinstance(key, tuple) else [key]
+        flat = []
+        for member in members:
+            if _is_typing_alias(member) and \
+                    _typing_alias_kind(_typing_alias_field(
+                        member, "_form")) == "literal":
+                flat.extend(_typing_alias_field(member, "_args"))
+            elif isinstance(member,
+                            _host_typing._LiteralGenericAlias):
+                flat.extend(member.__args__)
+            else:
+                flat.append(member)
+        deduped = []
+        for member in flat:
+            if not any(member is kept or member == kept
+                       for kept in deduped):
+                deduped.append(member)
+        if not any(_contains_pyro_type(member)
+                   for member in deduped):
+            return form[tuple(deduped)] if deduped else form[()]
+        return _PyTypingAlias(
+            form, _host_typing.Literal, tuple(deduped), None,
+            _host_typing.Literal[1])
+    if kind == "callable":
+        if not isinstance(key, tuple) or len(key) != 2:
+            raise TypeError(
+                "Callable must be used as "
+                "Callable[[arg, ...], result].")
+        params, result = key
+        result = _convert_type_arg(result)
+        _check_not_classvar_final((result,))
+        if isinstance(params, (list, tuple)):
+            arg_types = [_convert_type_arg(item)
+                         for item in params]
+            args = tuple(arg_types) + (result,)
+            relevant = arg_types + [result]
+        elif params is Ellipsis or _is_concatenate(params) or \
+                _is_param_spec(params):
+            args = (params, result)
+            relevant = [params, result]
+        else:
+            raise TypeError(
+                "Callable must be used as "
+                "Callable[[arg, ...], result].")
+        if not any(_contains_pyro_type(item) for item in relevant):
+            return form[key]
+        sample = _host_typing.Callable[[int], int] \
+            if form is _host_typing.Callable else \
+            collections.abc.Callable[[int], int]
+        return _PyTypingAlias(
+            form, collections.abc.Callable, args, None, sample)
+    if kind == "concatenate":
+        if not isinstance(key, tuple) or not key or \
+                not (key[-1] is Ellipsis or
+                     _is_param_spec(key[-1])):
+            raise TypeError(
+                "The last parameter to Concatenate should be a "
+                "ParamSpec variable or ellipsis.")
+        args = tuple(_convert_type_arg(item) if item is not Ellipsis
+                     else item for item in key)
+        _check_not_classvar_final(args)
+        if not any(_contains_pyro_type(item) for item in args):
+            return form[key]
+        return _PyTypingAlias(
+            form, _host_typing.Concatenate, args, None,
+            _host_typing.Concatenate[int, ...])
+    if kind == "unpack":
+        if isinstance(key, tuple):
+            raise TypeError(
+                "typing.Unpack accepts only single type. Got %r."
+                % (key,))
+        arg = _convert_type_arg(key)
+        _check_not_classvar_final((arg,))
+        if not _contains_pyro_type(arg):
+            return form[key]
+        return _PyTypingAlias(
+            form, _host_typing.Unpack, (arg,), None,
+            _host_typing.Unpack[tuple[int, ...]])
+    if form is _host_typing.Generic or \
+            form is _host_typing.Protocol:
+        params = key if isinstance(key, tuple) else (key,)
+        for param in params:
+            if _is_type_param(param) and \
+                    not isinstance(param, TypeVarTuple) and \
+                    not (isinstance(param, PyInstance) and
+                         param.cls.name == "TypeVarTuple"):
+                continue
+            if _is_typing_alias(param) and \
+                    _typing_alias_kind(_typing_alias_field(
+                        param, "_form")) == "unpack":
+                continue
+            if isinstance(param,
+                          _host_typing._UnpackGenericAlias):
+                continue
+            raise TypeError(
+                "Parameters to %s[...] must all be type variables "
+                "or parameter specification variables."
+                % form.__name__)
+        if not any(_contains_pyro_type(param) for param in params):
+            return form[key]
+        sample = form[_host_typing.TypeVar("T")]
+        return _PyTypingAlias(form, form, params, None, sample)
+    if form is _host_typing.IO:
+        if isinstance(key, tuple):
+            raise TypeError(
+                "Too many arguments for <class 'typing.IO'>; "
+                "actual %d, expected 1" % len(key))
+        arg = _convert_type_arg(key)
+        _check_not_classvar_final((arg,))
+        if not _contains_pyro_type(arg):
+            return form[key]
+        return _PyTypingAlias(form, form, (arg,), None,
+                              _host_typing.IO[int])
+    # The remaining generic forms (List/Dict/.../Sequence/...,
+    # ClassVar/Final/Required/NotRequired/TypeGuard, Tuple):
+    # the host validates (argument counts, single-type rules,
+    # non-generic forms) and converts None/str arguments; its
+    # __origin__/__args__ are exactly CPython's, with our objects
+    # carried through by identity.
+    host_result = form[key]
+    args = tuple(host_result.__args__)
+    _check_not_classvar_final(args)
+    if not any(_contains_pyro_type(arg) for arg in args):
+        return host_result
+    return _PyTypingAlias(
+        form, host_result.__origin__, args, None, host_result)
+
+
+def _typing_alias_from_host(value):
+    """A host typing alias that holds an interpreted member
+    (built by host library code, or before this stand-in
+    existed) as a _PyTypingAlias, for its CPython repr; the
+    value itself when it holds nothing interpreted."""
+    if _is_typing_alias(value) or \
+            not isinstance(value, _host_typing._GenericAlias) or \
+            not any(_contains_pyro_type(arg)
+                    for arg in getattr(value, "__args__", ())):
+        return value
+    if isinstance(value, _host_typing._AnnotatedAlias):
+        return _PyTypingAlias(
+            _host_typing.Annotated, value.__origin__,
+            tuple(value.__args__), tuple(value.__metadata__),
+            _host_typing.Annotated[object, 5])
+    name = getattr(value, "_name", None)
+    form = getattr(_host_typing, name, None) if name else None
+    if form is None:
+        origin = getattr(value, "__origin__", None)
+        for candidate in (_host_typing.Callable,
+                          _host_typing.Literal,
+                          _host_typing.ClassVar,
+                          _host_typing.Final,
+                          _host_typing.Required,
+                          _host_typing.NotRequired,
+                          _host_typing.TypeGuard,
+                          _host_typing.Unpack,
+                          _host_typing.Concatenate,
+                          _host_typing.IO, _host_typing.Generic,
+                          _host_typing.Protocol):
+            if origin is candidate or \
+                    _typing_alias_kind(candidate) == "callable" and \
+                    isinstance(value,
+                               _host_typing._CallableGenericAlias):
+                form = candidate
+                break
+    if form is None:
+        return value
+    return _PyTypingAlias(
+        form, value.__origin__, tuple(value.__args__), None, value)
+
+
+def _typing_alias_type(value):
+    """The CPython class type() reports for a stand-in:
+    typing._AnnotatedAlias, _CallableGenericAlias,
+    _LiteralGenericAlias, _UnpackGenericAlias,
+    _ConcatenateGenericAlias or _GenericAlias."""
+    sample = _typing_alias_field(value, "_sample")
+    if sample is not None:
+        return type(sample)
+    kind = _typing_alias_kind(_typing_alias_field(value, "_form"))
+    if kind == "annotated":
+        return _host_typing._AnnotatedAlias
+    if kind == "callable":
+        return _host_typing._CallableGenericAlias
+    if kind == "literal":
+        return _host_typing._LiteralGenericAlias
+    if kind == "unpack":
+        return _host_typing._UnpackGenericAlias
+    if kind == "concatenate":
+        return _host_typing._ConcatenateGenericAlias
+    return _host_typing._GenericAlias
 
 
 _MISSING = object()
@@ -10779,13 +11456,29 @@ class Interpreter:
         generic = _host_typing.Generic
         orig_bases = None
         actual = []
-        for base in bases:
+
+        def add_base(base):
+            # A subscripted typing base contributes its
+            # __mro_entries__: typing.List[C] is (list, Generic),
+            # typing.Annotated[C, 5] is (C,), a ClassVar/Final/
+            # Literal base is CPython's Cannot subclass error.
+            nonlocal orig_bases
             if _is_type_alias(base):
                 self.error(
                     "TypeError: typealias() takes exactly 2 "
                     "positional arguments (3 given)", node)
-            if _is_generic_alias(base):
-                origin = base.__origin__
+            if _is_typing_alias(base):
+                orig_bases = list(bases)
+                try:
+                    entries = _typing_alias_mro_entries(base)
+                except TypeError as exc:
+                    raise _Raise(exc)
+                for entry in entries:
+                    add_base(entry)
+            elif _is_generic_alias(base):
+                origin = base.__origin__ \
+                    if not isinstance(base, PyInstance) else \
+                    base.dict.get("__origin__")
                 if _is_type_alias(origin):
                     self.error(
                         "TypeError: typealias() takes exactly 2 "
@@ -10794,22 +11487,44 @@ class Interpreter:
                 actual.append(origin)
             elif isinstance(base, _host_typing._GenericAlias):
                 orig_bases = list(bases)
-                actual.append(base.__origin__)
+                try:
+                    entries = base.__mro_entries__((base,))
+                except TypeError as exc:
+                    raise _Raise(exc)
+                for entry in entries:
+                    add_base(entry)
             else:
                 actual.append(base)
+
+        for base in bases:
+            add_base(base)
+        # Several typing bases each contribute Generic; CPython
+        # keeps it once, last.
+        if actual.count(generic) > 1:
+            actual = [base for base in actual
+                      if base is not generic] + [generic]
         if type_params:
-            for base in actual:
-                if base is generic:
-                    if any(_is_generic_alias(orig) or
-                           isinstance(orig,
-                                      _host_typing._GenericAlias)
-                           for orig in bases):
-                        self.error(
-                            "TypeError: Cannot inherit from "
-                            "Generic[...] multiple times.", node)
-                    self.error(
-                        "TypeError: duplicate base class Generic",
-                        node)
+            def explicit_generic(orig):
+                if _is_typing_alias(orig):
+                    return _typing_alias_field(orig, "_form") is \
+                        generic
+                if _is_generic_alias(orig):
+                    origin = orig.__origin__ \
+                        if not isinstance(orig, PyInstance) else \
+                        orig.dict.get("__origin__")
+                    return origin is generic
+                return isinstance(
+                    orig, _host_typing._GenericAlias) and \
+                    orig.__origin__ is generic
+
+            if any(explicit_generic(orig) for orig in bases):
+                self.error(
+                    "TypeError: Cannot inherit from "
+                    "Generic[...] multiple times.", node)
+            if any(base is generic for base in bases):
+                self.error(
+                    "TypeError: duplicate base class Generic",
+                    node)
             generic_args = tuple(
                 _host_typing.Unpack[param]
                 if isinstance(param, TypeVarTuple) else param
@@ -10818,7 +11533,8 @@ class Interpreter:
                 else generic_args
             orig_bases = list(bases) + [
                 _PyGenericAlias(generic, key)]
-            actual.append(generic)
+            if generic not in actual:
+                actual.append(generic)
         elif any(base is generic for base in bases):
             self.error("TypeError: Cannot inherit from plain "
                        "Generic", node)
@@ -10913,24 +11629,9 @@ class Interpreter:
         if orig_bases is not None:
             class_env.vars["__orig_bases__"] = orig_bases
             if not type_params:
-                parameters = []
-                for orig in orig_bases:
-                    if _is_generic_alias(orig) or isinstance(
-                            orig, _host_typing._GenericAlias):
-                        for arg in orig.__args__:
-                            if getattr(arg,
-                                       "_pyroboros_type_param",
-                                       False) or isinstance(
-                                           arg, (_host_typing.TypeVar,
-                                                 _host_typing
-                                                 .TypeVarTuple,
-                                                 _host_typing
-                                                 .ParamSpec)):
-                                if not any(arg is seen for seen in parameters):
-                                    parameters.append(arg)
+                parameters = _collect_type_parameters(orig_bases)
                 if parameters:
-                    class_env.vars["__parameters__"] = \
-                        tuple(parameters)
+                    class_env.vars["__parameters__"] = parameters
         cls = self.make_class(node.name, bases, class_env.vars,
                               metaclass, keywords, node)
         if isinstance(cls, PyClass):
@@ -15754,6 +16455,23 @@ class Interpreter:
             sample = _host_typing.Union[int, str] \
                 if _union_is_typing_style(obj) else int | str
             return _host_builtins.dir(sample)
+        if _is_typing_alias(obj):
+            sample = _typing_alias_field(obj, "_sample")
+            if sample is not None:
+                names = set(_host_builtins.dir(sample))
+                origin = _typing_alias_field(obj, "_origin")
+                if isinstance(origin, PyClass):
+                    # Annotated[C, 5] delegates to C, whose
+                    # public attributes are in dir() too.
+                    for cls in origin._full_mro:
+                        if isinstance(cls, PyClass):
+                            names.update(cls.namespace.keys())
+                        elif isinstance(cls, type):
+                            names.update(cls.__dict__.keys())
+                    names = {name for name in names
+                             if not name.startswith(
+                                 "_pyroboros_")}
+                return sorted(names)
         if isinstance(obj, _PyGenericAlias):
             sample = _host_typing._GenericAlias(object, int) \
                 if isinstance(obj.__origin__, PyClass) else list[int]
@@ -15998,6 +16716,8 @@ class Interpreter:
                 return _host_typing._UnionGenericAlias \
                     if _union_is_typing_style(obj) \
                     else types.UnionType
+            if _is_typing_alias(obj):
+                return _typing_alias_type(obj)
             if _is_type_alias(obj):
                 return _host_typing.TypeAliasType
         if name == "with_traceback" and _is_exception_value(obj):
@@ -16100,6 +16820,25 @@ class Interpreter:
                 isinstance(obj, str):
             return self._str_format_method(
                 obj, node, map_only=name == "format_map")
+        if _is_typing_alias(obj) and \
+                not isinstance(obj, PyInstance):
+            try:
+                return getattr(obj, name)
+            except AttributeError:
+                origin = _typing_alias_field(obj, "_origin")
+                if name.startswith("__") and \
+                        name.endswith("__"):
+                    self.error("AttributeError: %s" % name, node)
+                if isinstance(origin, PyClass):
+                    self.error(
+                        "AttributeError: type object %r has no "
+                        "attribute %r" % (origin.name, name), node)
+                if isinstance(origin, type):
+                    self.error(
+                        "AttributeError: type object %r has no "
+                        "attribute %r"
+                        % (origin.__name__, name), node)
+                self.error("AttributeError: %s" % name, node)
         try:
             return getattr(obj, name)
         except _Raise:
@@ -16823,6 +17562,36 @@ class Interpreter:
                 "AttributeError: %r object has no attribute %r"
                 % ("_SpecialForm" if _union_is_typing_style(obj)
                    else "types.UnionType", name), node)
+        if _is_typing_alias(obj) and not (
+                isinstance(obj, PyInstance) and name in (
+                    "_form", "_origin", "_args", "_metadata",
+                    "_sample")):
+            # CPython's typing aliases allow __args__/__origin__
+            # assignment; a plain generic alias rejects other
+            # attributes as an immutable type, Annotated allows
+            # them.
+            if name in ("__args__", "__origin__",
+                        "__parameters__", "__metadata__"):
+                if isinstance(obj, PyInstance):
+                    obj.dict["_" + name.strip("_")] = value
+                else:
+                    setattr(obj, name, value)
+                return
+            if _typing_alias_kind(
+                    _typing_alias_field(obj, "_form")) == \
+                    "annotated":
+                if isinstance(obj, PyInstance):
+                    obj.dict[name] = value
+                else:
+                    object.__setattr__(obj, name, value)
+                return
+            origin = _typing_alias_field(obj, "_origin")
+            origin_name = getattr(origin, "__name__", None) or \
+                _typing_form_name(
+                    _typing_alias_field(obj, "_form"))
+            self.error(
+                "TypeError: cannot set %r attribute of "
+                "immutable type %r" % (name, origin_name), node)
         if name == "__traceback__" and _is_exception_value(obj) \
                 and not (isinstance(obj, PyInstance)
                          and obj.cls.find("__traceback__")
@@ -17213,9 +17982,8 @@ class Interpreter:
                 normalized = self._normalize_generic_key(key)
                 flat = normalized if isinstance(normalized, tuple) \
                     else (normalized,)
-                if any(isinstance(item, (PyClass, PyInstance)) or
-                       getattr(item, "_pyroboros_type_param",
-                               False) is True
+                if any(_contains_pyro_type(item) or
+                       isinstance(item, PyInstance)
                        for item in flat):
                     # An interpreted class/type parameter in the
                     # arguments: our alias reprs it the CPython
@@ -17225,17 +17993,27 @@ class Interpreter:
             self.error("TypeError: type %r is not subscriptable"
                        % resolved.__name__, node)
         if isinstance(obj, (_host_typing._SpecialForm,
-                            _host_typing._GenericAlias)) or \
-                obj is _host_typing.Annotated:
+                            _host_typing._BaseGenericAlias)) or \
+                obj is _host_typing.Annotated or \
+                obj is _host_typing.IO or \
+                obj is _host_typing.Generic or \
+                obj is _host_typing.Protocol or \
+                obj is collections.abc.Callable:
             # typing.Union[int, str], typing.Optional[C],
-            # typing.List[int], Annotated[int, 5], ...: the
-            # builtin wrappers in the key stand for the host
-            # types, so the host object compares and hashes
-            # like CPython's.  A Union/Optional with an
-            # interpreted member is built here instead, so its
-            # repr names the class the CPython way
-            # (typing.Union[__main__.C, int]).
+            # typing.List[C], Annotated[C, 5], ...: the builtin
+            # wrappers in the key stand for the host types, so
+            # the host object compares and hashes like CPython's.
+            # A construct with an interpreted member is built
+            # here instead, so its repr names the class the
+            # CPython way (typing.List[__main__.C]).
             normalized = self._normalize_generic_key(key)
+            if isinstance(obj, _host_typing._GenericAlias):
+                # Already subscripted: typing.List[C][int] is
+                # CPython's "is not a generic class" TypeError,
+                # naming the alias the CPython way.
+                self.error(
+                    "TypeError: %r is not a generic class"
+                    % (_typing_alias_from_host(obj),), node)
             if obj is _host_typing.Union or \
                     obj is _host_typing.Optional:
                 members = normalized if isinstance(
@@ -17255,8 +18033,15 @@ class Interpreter:
                             "TypeError: Cannot take a Union of "
                             "no types.", node)
                     return _make_typing_union(members)
+                try:
+                    return obj[normalized]
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    self._note_raised(exc)
+                    raise _Raise(exc)
             try:
-                return obj[normalized]
+                return _make_typing_alias(obj, normalized)
             except _Raise:
                 raise
             except Exception as exc:
@@ -17964,30 +18749,183 @@ class Interpreter:
         # local typing.py still wins (checked in import_module).
         host = importlib.import_module("typing")
 
+        interp = self
+
         def get_origin(tp):
+            if _is_typing_alias(tp):
+                form = _typing_alias_field(tp, "_form")
+                if form is host.Annotated:
+                    return host.Annotated
+                return _typing_alias_field(tp, "_origin")
             if _is_union_type(tp):
                 return host.Union if _union_is_typing_style(tp) \
                     else types.UnionType
-            if _is_generic_alias(tp):
-                return tp.__origin__
+            if isinstance(tp, _PyGenericAlias) or \
+                    (isinstance(tp, PyInstance) and
+                     tp.cls.lookup(
+                         "_pyroboros_generic_alias") is True):
+                return tp.__origin__ \
+                    if not isinstance(tp, PyInstance) else \
+                    tp.dict.get("__origin__")
             if _is_type_alias(tp) or _is_type_param(tp):
                 return None
             return host.get_origin(tp)
 
         def get_args(tp):
+            if _is_typing_alias(tp):
+                form = _typing_alias_field(tp, "_form")
+                args = tuple(_typing_alias_field(tp, "_args")
+                             or ())
+                if form is host.Annotated:
+                    return args + tuple(
+                        _typing_alias_field(tp, "_metadata")
+                        or ())
+                if _typing_alias_kind(form) == "callable":
+                    if len(args) >= 2 and \
+                            args[0] is not Ellipsis and \
+                            not _is_concatenate(args[0]) and \
+                            not _is_param_spec(args[0]):
+                        return (list(args[:-1]), args[-1])
+                    return args
+                return args
             if _is_union_type(tp):
                 return _union_args(tp)
-            if _is_generic_alias(tp):
-                return tuple(tp.__args__)
+            if isinstance(tp, _PyGenericAlias) or \
+                    (isinstance(tp, PyInstance) and
+                     tp.cls.lookup(
+                         "_pyroboros_generic_alias") is True):
+                return tuple(tp.__args__) \
+                    if not isinstance(tp, PyInstance) else \
+                    tuple(tp.dict.get("__args__") or ())
             if _is_type_alias(tp) or _is_type_param(tp):
                 return ()
             return host.get_args(tp)
+
+        def strip_annotations(tp):
+            # typing._strip_annotations: Annotated loses its
+            # metadata, recursively inside unions and generic
+            # arguments, unless include_extras.
+            if _is_typing_alias(tp):
+                form = _typing_alias_field(tp, "_form")
+                if form is host.Annotated:
+                    return strip_annotations(
+                        _typing_alias_field(tp, "_args")[0])
+                args = tuple(_typing_alias_field(tp, "_args")
+                             or ())
+                stripped = tuple(strip_annotations(arg)
+                                 for arg in args)
+                if stripped == args:
+                    return tp
+                return _typing_alias_copy_with(tp, stripped)
+            if isinstance(tp, host._AnnotatedAlias):
+                return strip_annotations(tp.__args__[0])
+            if _is_union_type(tp) or _is_typing_union(tp):
+                args = _union_args(tp)
+                stripped = tuple(strip_annotations(arg)
+                                 for arg in args)
+                if stripped == args:
+                    return tp
+                if _is_typing_union(tp) or \
+                        _union_is_typing_style(tp):
+                    return _make_typing_union(stripped)
+                result = stripped[0]
+                for member in stripped[1:]:
+                    result = _make_union(result, member)
+                return result
+            if isinstance(tp, _PyGenericAlias):
+                stripped = tuple(strip_annotations(arg)
+                                 for arg in tp.__args__)
+                if stripped == tp.__args__:
+                    return tp
+                key = stripped[0] if len(stripped) == 1 \
+                    else stripped
+                return _PyGenericAlias(tp.__origin__, key)
+            if isinstance(tp, host._GenericAlias):
+                stripped = tuple(strip_annotations(arg)
+                                 for arg in tp.__args__)
+                if stripped == tuple(tp.__args__):
+                    return tp
+                return tp.copy_with(stripped)
+            if isinstance(tp, types.GenericAlias):
+                stripped = tuple(strip_annotations(arg)
+                                 for arg in tp.__args__)
+                if stripped == tuple(tp.__args__):
+                    return tp
+                key = stripped[0] if len(stripped) == 1 \
+                    else stripped
+                if any(_contains_pyro_type(arg)
+                       for arg in stripped):
+                    return _PyGenericAlias(tp.__origin__, key)
+                return types.GenericAlias(tp.__origin__, key)
+            return tp
+
+        def get_type_hints(obj, globalns=None, localns=None,
+                           include_extras=False):
+            # The host version cannot strip Annotated stand-ins
+            # (its get_origin does not recognise them), so read
+            # the annotations here and strip them ourselves.
+            # String annotations (from __future__ import
+            # annotations) are evaluated by Pyroboros itself in
+            # the defining module's globals.
+            if isinstance(obj, PyFunction):
+                annotations = dict(obj.annotations)
+                base_globals = obj.closure.root().vars
+            elif isinstance(obj, PyClass):
+                annotations = {}
+                for cls in reversed(obj.mro()):
+                    annotations.update(
+                        cls.namespace.get("__annotations__")
+                        or {})
+                module = interp.modules.get(
+                    obj.namespace.get("__module__"))
+                base_globals = module.env.vars \
+                    if module is not None else \
+                    interp.current_globals()
+            elif isinstance(obj, PyModule):
+                annotations = dict(
+                    obj.env.vars.get("__annotations__") or {})
+                base_globals = obj.env.vars
+            else:
+                try:
+                    hints = host.get_type_hints(
+                        obj, globalns, localns,
+                        include_extras=True)
+                except Exception as exc:
+                    raise _Raise(exc)
+                if include_extras:
+                    return hints
+                return {name: strip_annotations(value)
+                        for name, value in hints.items()}
+            hints = {}
+            for name, value in annotations.items():
+                if isinstance(value, str):
+                    env = Env()
+                    env.vars.update(base_globals)
+                    if globalns:
+                        env.vars.update(globalns)
+                    if localns:
+                        env.vars.update(localns)
+                    tree = parse(value, "<string>")
+                    value = interp.evaluate(
+                        tree.body[0].value, env)
+                hints[name] = value if include_extras else \
+                    strip_annotations(value)
+            return hints
 
         env = Env()
         env.vars.update(host.__dict__)
         env.vars["__name__"] = "typing"
         env.vars["get_origin"] = get_origin
         env.vars["get_args"] = get_args
+        env.vars["get_type_hints"] = get_type_hints
+
+        def type_repr(obj):
+            if isinstance(obj, tuple):
+                return "[%s]" % ", ".join(
+                    _type_display(item) for item in obj)
+            return _type_display(obj)
+
+        env.vars["_type_repr"] = type_repr
         return PyModule("typing", env)
 
     def _dataclasses_module(self):
@@ -18892,6 +19830,7 @@ class Interpreter:
         interp = self
         host_copy = importlib.import_module("copy")
         host_copyreg = importlib.import_module("copyreg")
+        host_operator = importlib.import_module("_operator")
         dispatch_table = host_copyreg.dispatch_table
         copy_error = host_copy.Error
 
@@ -19015,6 +19954,18 @@ class Interpreter:
             __setstate__ or __dict__/slot state, then the list
             and dict items."""
             deep = memo is not None
+            if func is host_operator.getitem and args and \
+                    _is_typing_form(args[0]):
+                # A typing alias reduces to getitem(form, key);
+                # the form itself is atomic (deepcopying it
+                # would lose its identity), the key is copied,
+                # and rebuilding goes through the interpreter
+                # so an interpreted member gets its stand-in.
+                key = deepcopy(args[1], memo) if deep else args[1]
+                y = interp.get_item(args[0], key, None)
+                if deep:
+                    memo[id(x)] = y
+                return y
             if deep and args:
                 args = tuple(deepcopy(arg, memo) for arg in args)
             if func is host_copyreg.__newobj__:
@@ -19418,8 +20369,13 @@ class Interpreter:
             if func is host.getattr or \
                     func is interp.builtins.get("getattr"):
                 return interp.get_attr(args[0], args[1], None)
-            if func is host_operator.getitem and isinstance(
-                    args[0], (PyClass, PyInstance, TypeAliasType)):
+            if func is host_operator.getitem and (
+                    isinstance(args[0],
+                               (PyClass, PyInstance,
+                                TypeAliasType)) or
+                    _is_typing_form(args[0]) or
+                    _resolve_type(args[0]) is not args[0] or
+                    isinstance(args[0], type)):
                 return interp.get_item(args[0], args[1], None)
             if func is host_operator.or_:
                 # A union's reduce: the members may be
@@ -20077,9 +21033,23 @@ class Interpreter:
                 return (host_operator.getitem,
                         (obj.__origin__, key_arg))
             if _is_union_type(obj):
-                # CPython's own reduce for a union.
+                # CPython's own reduce for a union.  The typing
+                # flavour reduces through typing.Union[...] so
+                # its repr survives; NoneType travels as None,
+                # which both forms convert back.
+                members = tuple(
+                    None if arg is type(None) else arg
+                    for arg in _union_args(obj))
+                if _union_is_typing_style(obj):
+                    return (host_operator.getitem,
+                            (_host_typing.Union, members))
                 return (host_functools.reduce,
-                        (host_operator.or_, _union_args(obj)))
+                        (host_operator.or_, members))
+            if _is_typing_alias(obj):
+                # CPython's own reduce for a typing alias.
+                return (host_operator.getitem,
+                        (_typing_alias_field(obj, "_form"),
+                         _typing_alias_key(obj)))
             if isinstance(obj, PyModule):
                 raise _Raise(TypeError(
                     "cannot pickle 'module' object"))
@@ -23754,6 +24724,8 @@ def make_builtins(interp):
         if _is_union_type(value):
             return _host_typing._UnionGenericAlias \
                 if _union_is_typing_style(value) else types.UnionType
+        if _is_typing_alias(value):
+            return _typing_alias_type(value)
         if _is_type_alias(value):
             return _host_typing.TypeAliasType
         if isinstance(value, (TypeVar, TypeVarTuple, ParamSpec)):
@@ -23838,14 +24810,15 @@ def make_builtins(interp):
                     raise TypeError(
                         "%r cannot be used with issubclass()"
                         % (arg,))
-                if isinstance(arg, _host_typing._GenericAlias):
+                if isinstance(arg, _host_typing._GenericAlias) or \
+                        _is_typing_alias(arg):
                     raise TypeError(
                         "Subscripted generics cannot be used "
                         "with class and instance checks")
                 if _isinstance(value, arg):
                     return True
             return False
-        if _is_generic_alias(cls) or \
+        if _is_generic_alias(cls) or _is_typing_alias(cls) or \
                 isinstance(cls, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")
@@ -23875,6 +24848,11 @@ def make_builtins(interp):
                 isinstance(value, TypeVarTuple)
         if cls is _host_typing.TypeAliasType:
             return _is_type_alias(value)
+        if isinstance(cls, type) and issubclass(
+                cls, _host_typing._BaseGenericAlias):
+            return isinstance(value, cls) or \
+                (_is_typing_alias(value) and
+                 issubclass(_typing_alias_type(value), cls))
         if cls is _type:
             return isinstance(value, (PyClass, type))
         if cls is OBJECT_CLASS:
@@ -23945,7 +24923,7 @@ def make_builtins(interp):
                         "tuple of types, or a union")
 
     def _issubclass(cls, base):
-        if _is_generic_alias(cls) or \
+        if _is_generic_alias(cls) or _is_typing_alias(cls) or \
                 isinstance(cls, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")
@@ -23973,7 +24951,8 @@ def make_builtins(interp):
                     raise TypeError(
                         "%r cannot be used with issubclass()"
                         % (arg,))
-                if isinstance(arg, _host_typing._GenericAlias):
+                if isinstance(arg, _host_typing._GenericAlias) or \
+                        _is_typing_alias(arg):
                     raise TypeError(
                         "Subscripted generics cannot be used "
                         "with class and instance checks")
@@ -23982,7 +24961,7 @@ def make_builtins(interp):
                 if _issubclass(cls, arg):
                     return True
             return False
-        if _is_generic_alias(base) or \
+        if _is_generic_alias(base) or _is_typing_alias(base) or \
                 isinstance(base, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")

@@ -7494,6 +7494,203 @@ class G[T]: pass
 print([a for a in dir(G[int]) if not a.startswith('_')])
 print(type(G[int]), type(C | int), type(typing.Union[C, int]))
 """,
+    # typing constructs with interpreted members
+    """
+import typing
+class C: pass
+print(typing.Annotated[C, 5], typing.Annotated[typing.Annotated[C, 1], 2])
+print(typing.Annotated[C, 1, 2].__metadata__, typing.Annotated[C, 5].__origin__)
+print(typing.get_origin(typing.Annotated[C, 5]),
+      typing.get_args(typing.Annotated[C, 5]))
+print(typing.Annotated[typing.List[C], 5])
+print(typing.Optional[typing.Annotated[C, 5]])
+print(typing.Union[typing.Annotated[C, 5], int])
+print(type(typing.Annotated[C, 5]))
+""",
+    """
+import typing
+class C: pass
+print(typing.Callable[[C], int], typing.Callable[..., C])
+print(typing.Callable[[C], int].__args__,
+      typing.get_args(typing.Callable[[C], int]))
+print(typing.get_origin(typing.Callable[[C], int]),
+      typing.get_args(typing.Callable[..., C]))
+print(typing.Concatenate[C, ...],
+      typing.Callable[typing.Concatenate[C, ...], int])
+import collections.abc as abc
+print(abc.Callable[[C], int], typing.get_args(abc.Callable[[C], int]))
+print(type(typing.Callable[[C], int]), type(abc.Callable[[C], int]))
+""",
+    """
+import typing
+class C: pass
+print(typing.List[C], typing.Dict[str, C], typing.Set[C],
+      typing.FrozenSet[C], typing.Tuple[C, ...], typing.Type[C])
+print(typing.Sequence[C], typing.Mapping[str, C], typing.Iterable[C])
+print(typing.DefaultDict[str, C], typing.Counter[C], typing.Deque[C])
+print(typing.ChainMap[str, C], typing.OrderedDict[str, C])
+print(typing.Pattern[C], typing.Match[C], typing.IO[C])
+print(typing.AsyncIterator[C], typing.Awaitable[C],
+      typing.Coroutine[C, int, str], typing.Generator[C, int, str])
+print(typing.AsyncGenerator[C, int], typing.ContextManager[C])
+print(typing.get_origin(typing.List[C]), typing.get_args(typing.Dict[str, C]))
+print(typing.List[C].__origin__, typing.List[C].__args__)
+""",
+    """
+import typing
+class C: pass
+print(typing.ClassVar[C], typing.Final[C], typing.Required[C],
+      typing.NotRequired[C], typing.TypeGuard[C])
+print(typing.Unpack[tuple[C, ...]], typing.Literal[C],
+      typing.Literal[1, 'a', None])
+print(typing.get_origin(typing.ClassVar[C]),
+      typing.get_args(typing.Unpack[tuple[C, ...]]))
+print(type(typing.ClassVar[C]), type(typing.Literal[C]),
+      type(typing.Unpack[tuple[C, ...]]),
+      type(typing.Concatenate[C, ...]))
+T = typing.TypeVar('T')
+print(typing.List[T].__parameters__,
+      typing.Dict[str, typing.List[T]].__parameters__,
+      typing.Annotated[T, 5].__parameters__)
+""",
+    """
+from typing import Annotated, List, Callable, Optional, ClassVar
+class C: pass
+def f():
+    return Annotated[C, 5], List[C], Callable[[C], int], \\
+        Optional[Annotated[C, 5]]
+print(f())
+class K:
+    a: Annotated[C, 5]
+    b: ClassVar[List[C]]
+print(K.__annotations__)
+import typing
+print(typing.get_type_hints(K), typing.get_type_hints(K, include_extras=True))
+def g(x: Annotated[C, 5], y: List[C]) -> Optional[Annotated[C, 5]]:
+    pass
+print(typing.get_type_hints(g))
+print(typing.get_type_hints(g, include_extras=True))
+""",
+    """
+import typing
+class C: pass
+print(typing.List[C] == typing.List[C], typing.List[C] == list[C])
+print(hash(typing.List[C]) == hash(typing.List[C]))
+print(typing.Annotated[C, 5] == typing.Annotated[C, 5],
+      typing.Annotated[C, 5] == typing.Annotated[C, 6])
+print(typing.Callable[[C], int] == typing.Callable[[C], int])
+print(typing.Annotated[C, 5] | int, int | typing.List[C])
+print(typing.List[int], typing.Annotated[int, 5],
+      type(typing.List[int]))
+T = typing.TypeVar('T')
+class G(typing.Generic[T]): pass
+print(G.__orig_bases__, G[int], typing.Any)
+""",
+    """
+import typing
+class C: pass
+for make in (lambda: typing.Annotated[C], lambda: typing.Callable[C],
+             lambda: typing.Callable[[C]], lambda: typing.List[C, int],
+             lambda: typing.Dict[C], lambda: typing.ClassVar[C, int],
+             lambda: typing.Final[()], lambda: typing.Required[C, int],
+             lambda: typing.Unpack[C, int],
+             lambda: typing.Concatenate[C],
+             lambda: typing.TypeGuard[C, int],
+             lambda: typing.Sequence[C, int],
+             lambda: typing.IO[C, int], lambda: typing.List[C][int],
+             lambda: isinstance(1, typing.List[C]),
+             lambda: issubclass(C, typing.List[C]),
+             lambda: typing.ClassVar[C] | int,
+             lambda: int | typing.Final[C],
+             lambda: typing.Union[typing.ClassVar[C], int],
+             lambda: typing.List[typing.ClassVar[C]],
+             lambda: typing.Generic[C]):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+""",
+    """
+import copy, pickle, typing
+class C: pass
+for v in (typing.Annotated[C, 5], typing.Callable[[C], int],
+          typing.List[C], typing.ClassVar[C],
+          typing.Optional[typing.Annotated[C, 5]]):
+    print(copy.copy(v), copy.deepcopy(v),
+          pickle.loads(pickle.dumps(v)),
+          pickle.loads(pickle.dumps(v)) == v)
+""",
+    """
+import typing
+class C: pass
+class MyList(typing.List[C]): pass
+print(MyList.__mro__, MyList.__bases__, MyList.__orig_bases__, MyList([1]))
+class MySeq(typing.Sequence[C]): pass
+print(MySeq.__mro__, MySeq.__orig_bases__)
+class MyAnn(typing.Annotated[C, 5]): pass
+print(MyAnn.__mro__, MyAnn.__orig_bases__)
+print(MyList[int])
+""",
+    """
+import typing
+def f[T](x: typing.Annotated[T, 5]) -> typing.List[T]: pass
+T = f.__type_params__[0]
+print(typing.Generic[T], typing.List[T], typing.Annotated[T, 5],
+      typing.Callable[[T], T])
+print(typing.Generic[T].__parameters__)
+class G[T](typing.List[T]): pass
+print(G.__bases__, G.__orig_bases__, G.__parameters__, G[int])
+def h[**P](x: typing.Callable[P, int]): pass
+P = h.__type_params__[0]
+print(typing.Callable[P, int], typing.Concatenate[int, P])
+def i[*Ts](x: typing.Unpack[Ts]): pass
+Ts = i.__type_params__[0]
+print(typing.Unpack[Ts], typing.Generic[typing.Unpack[Ts]])
+""",
+    """
+from __future__ import annotations
+import typing
+class C: pass
+def f(x: typing.Annotated[C, 5],
+      y: typing.List[C]) -> typing.Optional[typing.Annotated[C, 5]]:
+    pass
+print(f.__annotations__)
+print(typing.get_type_hints(f))
+print(typing.get_type_hints(f, include_extras=True))
+""",
+    """
+import inspect, typing
+class C: pass
+def f(x: typing.Annotated[C, 5],
+      y: typing.List[C] = None) -> typing.Optional[C]: pass
+print(inspect.signature(f))
+print(isinstance(typing.List[C], typing._GenericAlias),
+      isinstance(typing.Annotated[C, 5], typing._AnnotatedAlias))
+print([a for a in dir(typing.List[C]) if not a.startswith('_')])
+print([a for a in dir(typing.Annotated[C, 5])
+       if not a.startswith('_')])
+print(typing.List[C].copy_with((int,)),
+      typing.Annotated[C, 5].copy_with((int,)),
+      typing.Callable[[C], int].copy_with((str, int)))
+print(typing.Union[C, int].__origin__)
+""",
+    """
+import enum, typing
+class C: pass
+class Color(enum.Enum):
+    RED = 1
+print(typing.Literal[Color.RED], typing.Annotated[C, Color.RED])
+print(typing.Annotated[int, C], typing.List[None],
+      typing.Callable[[None], C], typing.Tuple[()])
+print(list[typing.Annotated[C, 5]], tuple[C, ...], dict[str, C])
+print(typing.get_type_hints(
+    lambda x: x) if False else typing.List[typing.Annotated[C, 5]])
+def f(x: typing.List[typing.Annotated[C, 5]],
+      y: typing.Callable[[typing.Annotated[C, 5]],
+                         typing.Annotated[C, 6]]): pass
+print(typing.get_type_hints(f))
+print(typing.get_type_hints(f, include_extras=True))
+""",
 ]
 
 
