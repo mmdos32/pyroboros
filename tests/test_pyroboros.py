@@ -7047,6 +7047,259 @@ with CM():
     inner()
 print('after cm')
 """,
+    """
+import sys
+events = []
+def local(fr, ev, arg):
+    events.append(('L', fr.f_code.co_name, ev, fr.f_lineno,
+                   arg[0].__name__ if ev == 'exception' else arg))
+    return local
+def glob(fr, ev, arg):
+    events.append(('G', fr.f_code.co_name, ev, fr.f_lineno, arg))
+    return local
+def f(x):
+    y = x + 1
+    if y > 1:
+        y += 10
+    for i in range(2):
+        y += i
+    while y < 20:
+        y += 5
+    return y
+sys.settrace(glob)
+print(f(1))
+sys.settrace(None)
+for e in events:
+    print(e)
+""",
+    """
+import sys
+events = []
+def glob(fr, ev, arg):
+    events.append((fr.f_code.co_name, ev, fr.f_lineno,
+                   arg[0].__name__ if ev == 'exception' else arg))
+    return glob
+def inner():
+    raise ValueError('boom')
+def outer():
+    try:
+        inner()
+    except ValueError:
+        x = 2
+    return x
+def uncaught():
+    y = 1
+    raise KeyError('k')
+sys.settrace(glob)
+print(outer())
+try:
+    uncaught()
+except KeyError:
+    print('caught outside')
+sys.settrace(None)
+for e in events:
+    print(e)
+""",
+    """
+import sys
+events = []
+def local(fr, ev, arg):
+    events.append(('L', fr.f_code.co_name, ev, fr.f_lineno))
+    return None
+def glob(fr, ev, arg):
+    events.append(('G', fr.f_code.co_name, ev, fr.f_lineno))
+    return local
+def inner():
+    return 5
+def outer():
+    a = inner()
+    b = 2
+    return a + b
+sys.settrace(glob)
+print(outer())
+sys.settrace(None)
+print(events)
+""",
+    """
+import sys
+events = []
+def glob(fr, ev, arg):
+    if fr.f_code.co_name == 'gen':
+        events.append((ev, fr.f_lineno,
+                       arg[0].__name__ if ev == 'exception'
+                       else arg))
+    return glob
+def gen():
+    try:
+        yield 1
+    except ValueError:
+        yield 2
+    finally:
+        x = 3
+    return 9
+sys.settrace(glob)
+g = gen()
+print(next(g))
+print(g.throw(ValueError))
+try:
+    next(g)
+except StopIteration as e:
+    print('stop', e.value)
+g = gen()
+print(next(g))
+g.close()
+sys.settrace(None)
+print(events)
+""",
+    """
+import sys
+events = []
+def glob(fr, ev, arg):
+    events.append((fr.f_code.co_name, ev, fr.f_lineno))
+    if ev == 'call':
+        fr.f_trace_lines = False
+    return glob
+def inner():
+    return 5
+def outer():
+    a = inner()
+    return a + 1
+sys.settrace(glob)
+print(outer())
+sys.settrace(None)
+print(events)
+events.clear()
+def glob2(fr, ev, arg):
+    events.append((fr.f_code.co_name, ev, fr.f_lineno))
+    return glob2
+def stopper():
+    a = 1
+    sys.settrace(None)
+    b = inner()
+    return a + b
+sys.settrace(glob2)
+print(stopper(), sys.gettrace())
+print(events)
+""",
+    """
+import sys
+events = []
+def myloc(fr, ev, arg):
+    events.append(('M', fr.f_code.co_name, ev, fr.f_lineno, arg))
+    return myloc
+def glob(fr, ev, arg):
+    events.append(('G', fr.f_code.co_name, ev, fr.f_lineno))
+    return None
+def inner():
+    return 5
+def selftrace():
+    sys._getframe().f_trace = myloc
+    x = 1
+    y = inner()
+    return x + y
+sys.settrace(glob)
+print(selftrace())
+sys.settrace(None)
+print(events)
+""",
+    """
+import sys
+events = []
+def prof(fr, ev, arg):
+    events.append((fr.f_code.co_name, ev,
+                   getattr(arg, '__name__', arg)))
+def pf(x):
+    y = len([1, 2])
+    try:
+        len(1)
+    except TypeError:
+        pass
+    s = 'a,b'.split(',')
+    return y
+def pgen():
+    yield len([1])
+    return 2
+sys.setprofile(prof)
+print(pf(1))
+g = pgen()
+print(next(g))
+try:
+    next(g)
+except StopIteration as e:
+    print('stop', e.value)
+sys.setprofile(None)
+for e in events:
+    if e[0] in ('pf', 'pgen'):
+        print(e)
+""",
+    """
+import sys
+events = []
+def glob(fr, ev, arg):
+    events.append((fr.f_code.co_name, ev, fr.f_lineno, arg))
+    return glob
+def make():
+    class C:
+        a = 1
+        b = a + 1
+    fn = lambda q: q + 1
+    return C.b + fn(3) + eval('10 + 2')
+sys.settrace(glob)
+print(make())
+sys.settrace(None)
+for e in events:
+    print(e)
+""",
+    """
+import sys
+events = []
+def glob(fr, ev, arg):
+    events.append((fr.f_code.co_name, ev, fr.f_lineno, arg))
+    return glob
+def comp():
+    return [i * i for i in range(2)]
+def genexp():
+    g = (i * i for i in range(2))
+    return list(g)
+sys.settrace(glob)
+print(comp())
+print(genexp())
+sys.settrace(None)
+for e in events:
+    print(e)
+""",
+    """
+import sys, threading
+events = []
+def glob(fr, ev, arg):
+    if fr.f_code.co_name in ('worker', 'inner'):
+        events.append((fr.f_code.co_name, ev, fr.f_lineno, arg))
+    return glob
+def inner():
+    return 5
+def worker():
+    return inner()
+threading.settrace(glob)
+t = threading.Thread(target=worker)
+t.start()
+t.join()
+threading.settrace(None)
+print(events)
+print(threading.gettrace())
+""",
+    """
+import sys
+def bad(fr, ev, arg):
+    raise RuntimeError('tracer boom')
+def gg():
+    return 1
+sys.settrace(bad)
+try:
+    print(gg())
+except RuntimeError as e:
+    print('raised', e, sys.gettrace())
+print(sys.getprofile())
+""",
 ]
 
 

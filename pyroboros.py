@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.36.0"
+VERSION = "0.37.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -881,10 +881,14 @@ class Parser:
         self.expect_op(":")
         body = self.parse_suite()
         orelse = []
-        if self.accept_name("else"):
+        orelse_line = None
+        else_tok = self.accept_name("else")
+        if else_tok:
+            orelse_line = else_tok.line
             self.expect_op(":")
             orelse = self.parse_suite()
-        return Node("while", tok.line, test=test, body=body, orelse=orelse)
+        return Node("while", tok.line, test=test, body=body, orelse=orelse,
+                    orelse_line=orelse_line)
 
     def _validate_target(self, target):
         """Starred targets only inside a tuple/list, at most one
@@ -933,12 +937,15 @@ class Parser:
         self.expect_op(":")
         body = self.parse_suite()
         orelse = []
-        if self.accept_name("else"):
+        orelse_line = None
+        else_tok = self.accept_name("else")
+        if else_tok:
+            orelse_line = else_tok.line
             self.expect_op(":")
             orelse = self.parse_suite()
         kind = "asyncfor" if is_async else "for"
         return Node(kind, tok.line, target=target, iter=iterable, body=body,
-                    orelse=orelse)
+                    orelse=orelse, orelse_line=orelse_line)
 
     def parse_try(self):
         tok = self.advance()
@@ -3031,6 +3038,17 @@ _OP_EXC_STAR_SPLIT = 84
 _OP_EXC_STAR_ARM = 85
 _OP_EXC_STAR_DONE = 86
 _OP_EXC_STAR_FINISH = 87
+_OP_LOOP_HEAD = 88
+
+# Instructions that never produce a trace 'line' event of their
+# own (synthetic setup/cleanup); the statement lines around them
+# still do.  See Interpreter._trace_line.
+_NO_LINE_OPS = frozenset((
+    _OP_JUMP, _OP_RETURN, _OP_SETUP_EXCEPT, _OP_SETUP_FINALLY,
+    _OP_SETUP_WITH, _OP_POP_HANDLER, _OP_PUSH_EXC, _OP_POP_EXC,
+    _OP_POP_EXC_STACK, _OP_END_FINALLY, _OP_RERAISE_SLOT,
+    _OP_EXC_STAR_BEGIN, _OP_EXC_STAR_PUSH, _OP_EXC_STAR_ARM,
+    _OP_EXC_STAR_DONE, _OP_EXC_STAR_FINISH, _OP_LOOP_HEAD))
 
 _UNBOUND = object()
 _ITER_DONE = object()
@@ -3046,12 +3064,14 @@ class _Code:
     __slots__ = ("instrs", "slot_of", "slot_names", "nlocals",
                  "param_slots", "simple_params", "cell_names",
                  "makes_functions", "scope_slots", "scope_free",
-                 "comp_ranges")
+                 "comp_ranges", "line_marks", "loop_heads",
+                 "no_line")
 
     def __init__(self, instrs, slot_of, param_slots, simple_params,
                  nlocals=None, hidden_names=None, cell_names=(),
                  makes_functions=False, scope_slots=None,
-                 scope_free=(), comp_ranges=()):
+                 scope_free=(), comp_ranges=(), line_marks=None,
+                 loop_heads=(), no_line=()):
         self.instrs = instrs
         self.slot_of = slot_of
         # Hidden slots past the named locals hold comprehension
@@ -3077,6 +3097,13 @@ class _Code:
         # part of the frame's locals, like CPython's inlined
         # comprehension scope.
         self.comp_ranges = comp_ranges
+        # Trace 'line' events: extra statement lines to report
+        # before the instruction at a pc (the try line, a loop
+        # else clause), loop-head pcs whose line repeats every
+        # iteration, and synthetic pcs that report no line.
+        self.line_marks = line_marks or {}
+        self.loop_heads = frozenset(loop_heads)
+        self.no_line = frozenset(no_line)
 
 
 class _BytecodeCompiler:
@@ -3128,6 +3155,11 @@ class _BytecodeCompiler:
         self.return_slot = None
         self.comp_ranges = []
         self.comp_range_starts = []
+        # Trace line-event bookkeeping (see _Code).
+        self.line_marks = {}
+        self.pending_marks = []
+        self.loop_heads = set()
+        self.no_line = set()
 
     def alloc_slot(self, name):
         slot = self.next_slot
@@ -3141,8 +3173,26 @@ class _BytecodeCompiler:
         # tree-walker is the better deal.
         if len(self.instrs) > 20000:
             raise _VMUnsupported()
+        if self.pending_marks:
+            self.line_marks[len(self.instrs)] = \
+                tuple(self.pending_marks)
+            self.pending_marks = []
         self.instrs.append((op, arg, line))
         return len(self.instrs) - 1
+
+    def mark_line(self, line):
+        """Report a trace 'line' event for line before the next
+        instruction emitted (a try line, a loop else clause)."""
+        if line:
+            self.pending_marks.append(line)
+
+    def emit_no_line(self, op, arg, line):
+        """A synthetic instruction (parking a return value while
+        cleanups run, dropping iterators on break) that reports
+        no trace 'line' event of its own."""
+        pc = self.emit(op, arg, line)
+        self.no_line.add(pc)
+        return pc
 
     def patch(self, index, target):
         op, _arg, line = self.instrs[index]
@@ -3187,7 +3237,10 @@ class _BytecodeCompiler:
                      self.hidden_names,
                      tuple(sorted(self.cell_names)),
                      self.makes_functions,
-                     comp_ranges=tuple(self.comp_ranges))
+                     comp_ranges=tuple(self.comp_ranges),
+                     line_marks=self.line_marks,
+                     loop_heads=self.loop_heads,
+                     no_line=self.no_line)
 
     # -- statements ---------------------------------------------------------
     def stmt(self, node):
@@ -3198,6 +3251,10 @@ class _BytecodeCompiler:
             self.emit(_OP_POP, None, line)
             return
         if kind == "pass":
+            # A real (if useless) instruction, so the pass line
+            # gets its trace 'line' event like CPython's.
+            self.emit(_OP_LOAD_CONST, None, line)
+            self.emit(_OP_POP, None, line)
             return
         if kind == "assign":
             self.expr(node.value)
@@ -3227,9 +3284,11 @@ class _BytecodeCompiler:
                 # like CPython.
                 if self.return_slot is None:
                     self.return_slot = self.alloc_slot(".return")
-                self.emit(_OP_STORE_FAST, self.return_slot, line)
+                self.emit_no_line(_OP_STORE_FAST,
+                                  self.return_slot, line)
                 self.emit_cleanups(0)
-                self.emit(_OP_LOAD_FAST, self.return_slot, line)
+                self.emit_no_line(_OP_LOAD_FAST,
+                                  self.return_slot, line)
             self.emit(_OP_RETURN, None, line)
             return
         if kind == "break":
@@ -3240,7 +3299,7 @@ class _BytecodeCompiler:
             # Drop this loop's iterator (and any dead iterators a
             # duplicated finally body left above it).
             for _ in range(self.for_depth - loop["for_depth"]):
-                self.emit(_OP_POP, None, line)
+                self.emit_no_line(_OP_POP, None, line)
             loop["breaks"].append(self.emit(_OP_JUMP, 0, line))
             return
         if kind == "continue":
@@ -3251,7 +3310,7 @@ class _BytecodeCompiler:
             pops = self.for_depth - loop["for_depth"] - \
                 (1 if loop["is_for"] else 0)
             for _ in range(pops):
-                self.emit(_OP_POP, None, line)
+                self.emit_no_line(_OP_POP, None, line)
             if loop["continue_target"] is not None:
                 self.emit(_OP_JUMP, loop["continue_target"], line)
             else:
@@ -3273,6 +3332,10 @@ class _BytecodeCompiler:
             return
         if kind == "while":
             start = self.here()
+            # The loop head repeats the header line event every
+            # test, even when test and body share one line.
+            self.loop_heads.add(
+                self.emit(_OP_LOOP_HEAD, None, line))
             self.expr(node.test)
             jump_else = self.emit(_OP_POP_JUMP_IF_FALSE, 0, line)
             loop = {"breaks": [], "continues": [], "is_for": False,
@@ -3302,6 +3365,7 @@ class _BytecodeCompiler:
             for_iter = self.emit(
                 _OP_ASYNC_FOR_ITER if kind == "asyncfor"
                 else _OP_FOR_ITER, 0, line)
+            self.loop_heads.add(for_iter)
             self.store(node.target)
             loop = {"breaks": [], "continues": [], "is_for": True,
                     "continue_target": start,
@@ -3596,6 +3660,8 @@ class _BytecodeCompiler:
         is_star = bool(node.handlers) and \
             getattr(node.handlers[0], "star", False)
         line = node.line
+        # CPython reports the try line itself before the body.
+        self.mark_line(line)
         has_finally = bool(node.finalbody)
         pending_slot = self.alloc_slot(".pending") \
             if has_finally else None
@@ -3642,8 +3708,8 @@ class _BytecodeCompiler:
             exc_slot = self.alloc_slot(".exc")
             orig_slot = self.alloc_slot(".orig")
             # Unwind pushed the original exception, then its value.
-            self.emit(_OP_STORE_FAST, exc_slot, line)
-            self.emit(_OP_STORE_FAST, orig_slot, line)
+            self.emit_no_line(_OP_STORE_FAST, exc_slot, line)
+            self.emit_no_line(_OP_STORE_FAST, orig_slot, line)
             # The exception being matched is the handled one
             # while handler types are evaluated, like CPython;
             # SET_HANDLER_BINDING records the real name binding
@@ -3691,7 +3757,7 @@ class _BytecodeCompiler:
                     end_jumps.append(self.emit(_OP_JUMP, 0, line))
                 if next_jump is not None:
                     self.patch(next_jump, self.here())
-            self.emit(_OP_POP_EXC, (-1, None, None), line)
+            self.emit(_OP_POP_EXC, (-1, None, None, True), line)
             self.emit(_OP_RERAISE_SLOT, orig_slot, line)
         if has_finally:
             # Exception path: the VM stored the pending exception
@@ -3776,7 +3842,8 @@ class _BytecodeCompiler:
             self.emit(_OP_POP_EXC, binding, handler.line)
             next_handler = self.emit(_OP_JUMP, 0, handler.line)
             self.patch(no_match, self.here())
-            self.emit(_OP_POP_EXC, (-1, None, None), handler.line)
+            self.emit(_OP_POP_EXC, (-1, None, None, True),
+                      handler.line)
             self.patch(arm, self.here())
             self.patch(next_handler, self.here())
         self.emit(_OP_EXC_STAR_FINISH, state_slot, line)
@@ -4255,7 +4322,10 @@ class _BytecodeCompiler:
                      sub.hidden_names,
                      scope_slots=dict({".0": 0}, **scope),
                      scope_free=tuple(sorted(refs - targets)),
-                     comp_ranges=tuple(sub.comp_ranges))
+                     comp_ranges=tuple(sub.comp_ranges),
+                     line_marks=sub.line_marks,
+                     loop_heads=sub.loop_heads,
+                     no_line=sub.no_line)
         return code, tuple(scope), \
             tuple(sorted(global_names)), is_async
 
@@ -4371,6 +4441,10 @@ class _BytecodeCompiler:
             _OP_ASYNC_FOR_ITER
             if getattr(gen, "is_async", False) else _OP_FOR_ITER,
             0, line)
+        if node.kind != "genexp":
+            # An inlined comprehension repeats its line every
+            # iteration; a genexp reports per resume instead.
+            self.loop_heads.add(for_iter)
         self.store_comp(gen.target, scope, env_slot)
         if index == 0:
             self.comp_scopes.append((scope, env_slot))
@@ -4841,6 +4915,13 @@ class _ThreadGenerator:
         self._exc_base = []
         self._pending_exc_base = []
         self._frame_record = None
+        # The resumer's trace/profile functions lent to the
+        # body thread on each resume (CPython's are per-thread
+        # and a generator runs on its resumer's thread), and
+        # the body's state handed back after each segment, so
+        # a settrace/setprofile inside the body sticks.
+        self._lent_hook = (None, None)
+        self._body_hook = None
 
     @property
     def gi_frame(self):
@@ -4889,6 +4970,41 @@ class _ThreadGenerator:
             self._pending_exc_base = list(
                 self.interp.exception_stack)
         return self._pending_exc_base
+
+    def _capture_hook(self):
+        if self.interp is not None:
+            self.interp._hook_init(from_thread=True)
+            self._lent_hook = (self.interp._trace_func_now(),
+                               self.interp._profile_func_now())
+        return self._lent_hook
+
+    def _apply_hook(self, hook):
+        """Body thread: adopt the resumer's trace/profile
+        functions for this segment."""
+        if self.interp is None:
+            return
+        tls = self.interp._tls
+        tls.hook_init = True
+        tls.trace_func, tls.profile_func = hook
+        tls.hook_depth = 0
+        tls.event_buffer = None
+
+    def _hand_back_hook(self):
+        """Body thread, parking or finishing: remember the
+        hook state for the resumer to adopt."""
+        if self.interp is not None:
+            self._body_hook = (self.interp._trace_func_now(),
+                               self.interp._profile_func_now())
+
+    def _adopt_body_hook(self):
+        """Resumer thread, after a segment: a settrace/
+        setprofile (or a hook disabling itself) inside the
+        body applies to this thread too, like CPython."""
+        if self.interp is not None and self._body_hook is not None:
+            tls = self.interp._tls
+            tls.hook_init = True
+            tls.trace_func, tls.profile_func = self._body_hook
+            self._body_hook = None
 
     def _apply_exc_base(self, base):
         """Body thread: swap the lent base under the body's own
@@ -4956,15 +5072,28 @@ class _ThreadGenerator:
     def _yield(self, value):
         # Parked at the yield/await point: frame.clear() is
         # allowed now, and gi_running/cr_running say False.
+        # Parking is a trace/profile 'return' of the yielded
+        # value (None for an await), resuming a fresh 'call'.
         record = self._frame_record
+        if record is not None and self.interp is not None:
+            if getattr(self.interp._tls, "event_buffer",
+                       None) is not None:
+                # Yielding again after a GeneratorExit close:
+                # the buffered events were real after all.
+                self.interp._flush_event_buffer()
+            self.interp._frame_park(
+                record, None if isinstance(value, _AwaitRequest)
+                else value)
         if record is not None:
             record.state = "parked"
+        self._hand_back_hook()
         self._to_caller.put(("yield", value))
-        kind, payload, base = self._to_generator.get()
+        kind, payload, base, hook = self._to_generator.get()
         if record is not None:
             record.state = "executing"
         self._lend_loop()
         self._apply_exc_base(base)
+        self._apply_hook(hook)
         if kind == "throw":
             exc, throw_args = payload
             if self.interp is not None:
@@ -4972,22 +5101,39 @@ class _ThreadGenerator:
                 # context is whatever this body was handling
                 # (its own except, else the resumer's).
                 self.interp._note_context(exc, force=True)
+                if isinstance(exc, GeneratorExit) and (
+                        self.interp._trace_func_now() is not None
+                        or self.interp._profile_func_now()
+                        is not None):
+                    # Buffer this segment's events: if the
+                    # close unwinds without running a line
+                    # (no finally/except), CPython reports
+                    # nothing at all.
+                    self.interp._tls.event_buffer = []
+            if record is not None and self.interp is not None:
+                self.interp._frame_resume(record)
             raised = _Raise(exc)
             raised.throw_args = throw_args
             raise raised
+        if record is not None and self.interp is not None:
+            self.interp._frame_resume(record)
         return payload
 
     def _run(self):
         self._lend_loop()
         self._apply_exc_base(self._pending_exc_base)
+        self._apply_hook(self._lent_hook)
         try:
             result = self._executor(self._yield)
         except _Raise as exc:
             # Pass the wrapper itself so its traceback frames survive.
+            self._hand_back_hook()
             self._to_caller.put(("raise", exc))
         except BaseException as exc:  # host errors travel back too
+            self._hand_back_hook()
             self._to_caller.put(("raise", exc))
         else:
+            self._hand_back_hook()
             self._to_caller.put(("return", result))
 
     def _link_back(self):
@@ -5008,6 +5154,7 @@ class _ThreadGenerator:
     def send(self, value):
         self._capture_loop()
         base = self._capture_exc_base()
+        hook = self._capture_hook()
         self._link_back()
         if self._finished:
             self._unlink_back()
@@ -5027,9 +5174,10 @@ class _ThreadGenerator:
             thread = threading.Thread(target=self._run, daemon=True)
             thread.start()
         else:
-            self._to_generator.put(("send", value, base))
+            self._to_generator.put(("send", value, base, hook))
         kind, payload = self._to_caller.get()
         self._unlink_back()
+        self._adopt_body_hook()
         if kind == "yield":
             return payload
         self._finished = True
@@ -5057,6 +5205,7 @@ class _ThreadGenerator:
             exc = args[0]
         self._capture_loop()
         base = self._capture_exc_base()
+        hook = self._capture_hook()
         if self._finished or not self._started:
             # Throwing into a just-started (or finished)
             # generator raises at once and closes it; the body
@@ -5066,9 +5215,10 @@ class _ThreadGenerator:
                 self.interp._note_context(exc, force=True)
             raise _Raise(exc)
         self._link_back()
-        self._to_generator.put(("throw", (exc, args), base))
+        self._to_generator.put(("throw", (exc, args), base, hook))
         kind, payload = self._to_caller.get()
         self._unlink_back()
+        self._adopt_body_hook()
         if kind == "yield":
             return payload
         self._finished = True
@@ -6261,6 +6411,8 @@ class _FrameRecord:
         "trace", "trace_lines", "trace_opcodes", "state",
         "locals_dict", "synced_keys", "overlays", "pc",
         "clear_callback", "cleared", "finish_callback",
+        "trace_last_line", "trace_exc_ids", "loop_seen",
+        "is_genexp", "profile_active",
         "__weakref__")
 
     def __init__(self, interp, filename, line, name, code,
@@ -6277,10 +6429,22 @@ class _FrameRecord:
         self._back_strong = None
         self._back_weak = None
         self.frame_obj = None
-        self.trace = interp._trace_func if interp is not None \
-            else None
+        # The local trace function (frame.f_trace): set by the
+        # global trace function's 'call' return value, or by
+        # assignment while tracing is enabled.
+        self.trace = None
         self.trace_lines = True
         self.trace_opcodes = False
+        self.trace_last_line = None
+        # id()s of exceptions already given an 'exception'
+        # event in this frame (cleared when a handler for one
+        # completes, so raising it again reports afresh).
+        self.trace_exc_ids = set()
+        # VM loop-head pcs already visited (their line event
+        # repeats from the second visit on).
+        self.loop_seen = set()
+        self.is_genexp = False
+        self.profile_active = False
         # created (generator/coroutine not started), executing,
         # parked (suspended at a yield/await), finished.
         self.state = "created"
@@ -6406,8 +6570,11 @@ _FRAME_DIR = [
 
 class frame:
     """An interpreted frame object, like CPython's frame type.
-    f_trace/f_trace_lines/f_trace_opcodes are stored but never
-    invoked: Pyroboros does not run trace functions."""
+    f_trace is the local trace function sys.settrace installed
+    for this frame (assigning it while tracing is enabled
+    starts/stops local tracing, like CPython);
+    f_trace_lines gates 'line' events; f_trace_opcodes is
+    stored but opcode events are not generated."""
 
     __slots__ = ("_record",)
 
@@ -6540,6 +6707,7 @@ class frame:
     @f_trace.setter
     def f_trace(self, value):
         self._record.trace = value
+        self._record.trace_last_line = None
 
     @f_trace.deleter
     def f_trace(self):
@@ -6819,6 +6987,9 @@ class PyFunction:
         # functions.  This is a host boundary: an exception the
         # body raises comes out as the real exception, so an
         # ``except`` in library code catches it like CPython.
+        # A thread first seen here inherits the
+        # threading.settrace/setprofile defaults.
+        self.interp._hook_init(from_thread=True)
         return _host_call(self.interp.call_value, self, list(args),
                           kwargs, None)
 
@@ -9277,11 +9448,20 @@ class Interpreter:
         self.base_dir = base_dir or os.getcwd()
         self.modules = {}
         self._tls = threading.local()
-        # sys.settrace/setprofile state for interpreted code:
-        # stored and reported back, never invoked (and never
-        # handed to the host, which would trace Pyroboros itself).
-        self._trace_func = None
-        self._profile_func = None
+        # sys.settrace/setprofile for interpreted code, per
+        # thread like CPython (never handed to the host, which
+        # would trace Pyroboros itself).  The creating thread
+        # starts untraced; a thread first seen running an
+        # interpreted callback inherits the threading.settrace/
+        # setprofile defaults, and a generator/coroutine body
+        # thread is lent its resumer's functions on each resume.
+        self._thread_trace_func = None
+        self._thread_profile_func = None
+        self._tls.hook_init = True
+        self._tls.trace_func = None
+        self._tls.profile_func = None
+        self._tls.hook_depth = 0
+        self._tls.event_buffer = None
         # Thread ident -> that thread's frame-record list, for
         # sys._current_frames().
         self._thread_frames = {}
@@ -9302,6 +9482,347 @@ class Interpreter:
             stack = []
             self._tls.exception_stack = stack
         return stack
+
+    # -- sys.settrace / sys.setprofile --------------------------------------
+    # Trace and profile functions are invoked for interpreted
+    # frames only, on both the tree-walker and the bytecode VM.
+    # The global trace function gets 'call' on entry to (and on
+    # each resume of) a frame; its return value becomes the
+    # frame's local trace function, which then gets 'line',
+    # 'exception' and 'return' events.  A generator/coroutine
+    # park looks like a 'return' of the yielded value and the
+    # resume like a fresh 'call', exactly as in CPython.  The
+    # profile function gets 'call'/'return' for interpreted
+    # frames and 'c_call'/'c_return'/'c_exception' for host
+    # callables called from interpreted code.  Neither hook is
+    # ever traced or profiled itself, and an exception in a
+    # hook disables that hook and propagates, like CPython.
+    # With no hook set the only cost is a None check at frame
+    # entry/exit and on line changes.
+    def _hook_init(self, from_thread=False):
+        """Initialise this thread's trace/profile state once.
+        A thread first seen running an interpreted callback
+        (a threading.Thread target, a library worker) inherits
+        the threading.settrace/setprofile defaults."""
+        tls = self._tls
+        if not getattr(tls, "hook_init", False):
+            tls.hook_init = True
+            inherit = from_thread and \
+                threading.current_thread() is not \
+                threading.main_thread()
+            tls.trace_func = self._thread_trace_func \
+                if inherit else None
+            tls.profile_func = self._thread_profile_func \
+                if inherit else None
+            tls.hook_depth = 0
+            tls.event_buffer = None
+        return tls
+
+    def _trace_func_now(self):
+        return getattr(self._tls, "trace_func", None)
+
+    def _profile_func_now(self):
+        return getattr(self._tls, "profile_func", None)
+
+    def _set_trace_func(self, func):
+        self._hook_init()
+        self._tls.trace_func = func
+
+    def _set_profile_func(self, func):
+        if func is not None and not self._is_callable_value(func):
+            raise _Raise(TypeError(
+                "'%s' object is not callable"
+                % self._type_name(func)))
+        self._hook_init()
+        self._tls.profile_func = func
+
+    def _is_callable_value(self, value):
+        if isinstance(value, (PyFunction, PyClass)):
+            return True
+        if isinstance(value, PyInstance):
+            return value.cls.lookup("__call__") is not None
+        return callable(value)
+
+    def _invoke_hook(self, kind, record, func, event, arg):
+        """Call a trace/profile function.  While a GeneratorExit
+        close is being buffered (see _ThreadGenerator._yield)
+        events queue instead: CPython reports nothing at all
+        when a close unwinds a body with no finally/except to
+        run, so the queue is dropped unless a line event (or a
+        different outcome) proves the body really ran."""
+        tls = self._tls
+        buffer = getattr(tls, "event_buffer", None)
+        if buffer is not None:
+            buffer.append((kind, record, func, event, arg,
+                           record.line))
+            return None
+        return self._invoke_hook_now(kind, record, func, event, arg)
+
+    def _invoke_hook_now(self, kind, record, func, event, arg):
+        tls = self._tls
+        tls.hook_depth = getattr(tls, "hook_depth", 0) + 1
+        try:
+            return self.call_value(
+                func, [record.materialize(), event, arg], {}, None)
+        except BaseException as exc:
+            # An exception in a hook disables it and propagates
+            # at the event point, like CPython.
+            if kind == "trace":
+                tls.trace_func = None
+                record.trace = None
+            else:
+                tls.profile_func = None
+                record.profile_active = False
+            if isinstance(exc, (_Raise, PyroborosError)):
+                raise
+            self._note_raised(exc)
+            raise _Raise(exc)
+        finally:
+            tls.hook_depth -= 1
+
+    def _flush_event_buffer(self):
+        tls = self._tls
+        buffer = getattr(tls, "event_buffer", None)
+        if not buffer:
+            tls.event_buffer = None
+            return
+        tls.event_buffer = None
+        for kind, record, func, event, arg, line in buffer:
+            # Replay at the line the event happened, not the
+            # line execution has since reached.
+            current_line = record.line
+            record.line = line
+            try:
+                self._replay_buffered(kind, record, func, event,
+                                      arg)
+            finally:
+                record.line = current_line
+
+    def _replay_buffered(self, kind, record, func, event, arg):
+        if True:
+            if kind == "trace" and event != "call":
+                # Local events go to whatever local trace
+                # function the (replayed) 'call' installed.
+                func = record.trace
+                if func is None:
+                    return
+                before = func
+                result = self._invoke_hook_now(
+                    kind, record, func, event, arg)
+                self._apply_trace_return(record, before, result)
+            elif kind == "trace":
+                before = record.trace
+                record.trace = None
+                result = self._invoke_hook_now(
+                    kind, record, func, event, arg)
+                self._apply_trace_return(
+                    record, before, result, global_call=True)
+            else:
+                self._invoke_hook_now(kind, record, func, event, arg)
+
+    def _drop_event_buffer(self):
+        self._tls.event_buffer = None
+
+    def _apply_trace_return(self, record, before, result,
+                            global_call=False):
+        """A trace function's return value becomes the local
+        trace function.  Returning None from the global 'call'
+        leaves the frame untraced (unless the handler set
+        f_trace itself); returning None from a local event
+        keeps the current local function, as CPython 3.12
+        does."""
+        if result is not None:
+            record.trace = result
+        elif record.trace is not before:
+            pass  # the handler assigned f_trace itself
+        elif global_call:
+            record.trace = None
+
+    def _trace_call(self, record):
+        """The global trace function's 'call' event, on frame
+        entry and on each generator/coroutine resume."""
+        func = self._trace_func_now()
+        if func is None or getattr(self._tls, "hook_depth", 0):
+            record.trace = None
+            return
+        before = record.trace
+        record.trace = None
+        if getattr(self._tls, "event_buffer", None) is not None:
+            # Provisional local function, so line events during
+            # a buffered close know to flush the queue; the
+            # replayed 'call' replaces it with the real one.
+            record.trace = func
+            self._invoke_hook("trace", record, func, "call", None)
+            return
+        result = self._invoke_hook_now(
+            "trace", record, func, "call", None)
+        self._apply_trace_return(record, before, result,
+                                 global_call=True)
+
+    def _trace_line(self, record, line, force=False):
+        if line is None or getattr(self._tls, "hook_depth", 0):
+            return
+        if getattr(self._tls, "event_buffer", None) is not None:
+            if not force and line == record.trace_last_line:
+                return
+            record.trace_last_line = line
+            record.line = line
+            # The body really ran a line: the buffered close
+            # events (call/exception) are real after all.
+            self._flush_event_buffer()
+            if record.trace is None or not record.trace_lines:
+                return
+            func = record.trace
+            result = self._invoke_hook_now(
+                "trace", record, func, "line", None)
+            self._apply_trace_return(record, func, result)
+            return
+        if record.trace is None or self._trace_func_now() is None:
+            return
+        if not force and line == record.trace_last_line:
+            return
+        record.trace_last_line = line
+        record.line = line
+        if not record.trace_lines:
+            return
+        func = record.trace
+        result = self._invoke_hook(
+            "trace", record, func, "line", None)
+        self._apply_trace_return(record, func, result)
+
+    def _trace_line_current(self, line, force=False):
+        record = self._current_record()
+        if record is not None and (record.trace is not None or
+                                   getattr(self._tls,
+                                           "event_buffer",
+                                           None) is not None):
+            self._trace_line(record, line, force)
+
+    def _trace_exception(self, record, value):
+        """An 'exception' event in this frame, once per
+        propagation: handler dispatch, a finally/with exit the
+        exception crosses, and frame exit all report through
+        here, and the seen-set keeps it to one event until a
+        handler for it completes (or it is raised explicitly
+        again, which clears the mark at the raise point)."""
+        if value is None or record.trace is None or \
+                self._trace_func_now() is None or \
+                getattr(self._tls, "hook_depth", 0):
+            return
+        if id(value) in record.trace_exc_ids:
+            return
+        record.trace_exc_ids.add(id(value))
+        exc_type = value.cls if isinstance(value, PyInstance) \
+            else type(value)
+        func = record.trace
+        result = self._invoke_hook(
+            "trace", record, func, "exception",
+            (exc_type, value, _get_traceback(value)))
+        self._apply_trace_return(record, func, result)
+
+    def _trace_return(self, record, value):
+        if record.trace is None or \
+                self._trace_func_now() is None or \
+                getattr(self._tls, "hook_depth", 0):
+            record.trace = None if \
+                self._trace_func_now() is None else record.trace
+            return
+        func = record.trace
+        result = self._invoke_hook(
+            "trace", record, func, "return", value)
+        self._apply_trace_return(record, func, result)
+
+    def _profile_event(self, record, event, arg):
+        func = self._profile_func_now()
+        if func is None or getattr(self._tls, "hook_depth", 0):
+            return
+        self._invoke_hook("profile", record, func, event, arg)
+
+    def _frame_enter(self, record):
+        """Entry to a fresh interpreted frame (or first resume
+        of a lazy body): trace 'call', then profile 'call',
+        CPython's order."""
+        record.trace_last_line = None
+        record.trace_exc_ids = set()
+        record.loop_seen = set()
+        if getattr(self._tls, "hook_depth", 0):
+            # Called from inside a trace/profile function:
+            # hooks are never traced or profiled themselves.
+            record.trace = None
+            record.profile_active = False
+            return
+        if self._trace_func_now() is not None:
+            self._trace_call(record)
+        else:
+            record.trace = None
+        record.profile_active = \
+            self._profile_func_now() is not None
+        if record.profile_active:
+            self._profile_event(record, "call", None)
+
+    def _frame_resume(self, record):
+        """A parked generator/coroutine body resumes: a fresh
+        'call' event through the global trace function (and
+        the profile function), like CPython."""
+        if record.is_genexp:
+            # A genexp reports its line again for every item,
+            # including the exhausting resume.
+            record.trace_last_line = None
+        if getattr(self._tls, "hook_depth", 0):
+            record.trace = None
+            record.profile_active = False
+            return
+        if self._trace_func_now() is not None:
+            self._trace_call(record)
+        else:
+            record.trace = None
+        record.profile_active = \
+            self._profile_func_now() is not None
+        if record.profile_active:
+            self._profile_event(record, "call", None)
+
+    def _frame_park(self, record, value):
+        """A generator/coroutine body parks at a yield/await:
+        a 'return' of the yielded value."""
+        self._trace_return(record, value)
+        if record.profile_active:
+            self._profile_event(record, "return", value)
+
+    def _frame_exit(self, record, value, exc=None):
+        """A frame finishes: 'exception' (when it leaves with
+        one) and 'return' trace events, then profile
+        'return'.  A buffered GeneratorExit close that never
+        ran a line is dropped whole, like CPython."""
+        exc_value = self._exc_value(exc) if exc is not None \
+            else None
+        buffer = getattr(self._tls, "event_buffer", None)
+        if buffer is not None:
+            if isinstance(exc_value, GeneratorExit):
+                self._drop_event_buffer()
+                record.trace = None
+                record.profile_active = False
+                return
+            self._flush_event_buffer()
+        if exc_value is not None:
+            self._trace_exception(record, exc_value)
+        self._trace_return(record, value)
+        if record.profile_active:
+            self._profile_event(record, "return", value)
+
+    def _exc_value(self, exc):
+        """The exception instance a travelling wrapper/host
+        error means, or None for control flow and internal
+        errors (which get no 'exception' event)."""
+        if isinstance(exc, (_Raise, _PyroRaised)):
+            return exc.value
+        if isinstance(exc, BaseException) and not isinstance(
+                exc, (_Return, _Break, _Continue, PyroborosError)):
+            return exc
+        return None
+
+    def _trace_clear_exc(self, record, value):
+        if record is not None and value is not None:
+            record.trace_exc_ids.discard(id(value))
 
     def _note_context(self, value, handled=_UNBOUND, force=False):
         """Record __context__ for an exception that has just
@@ -9540,8 +10061,18 @@ class Interpreter:
         # Module scope: globals() and locals() are the very
         # same live dict, like CPython.
         self._push_scope(env.vars, env.vars)
+        self._hook_init()
+        entered = False
         try:
+            self._frame_enter(record)
+            entered = True
             self.exec_body(tree.body, env)
+        except BaseException as exc:
+            if entered:
+                self._frame_exit(record, None, exc)
+            raise
+        else:
+            self._frame_exit(record, None)
         finally:
             self._pop_scope()
             self._pop_record(record)
@@ -10030,8 +10561,20 @@ class Interpreter:
         self._push_record(record)
         # Class body: locals() is the namespace being built.
         self._push_scope(env.root().vars, class_env.vars)
+        entered = False
         try:
+            self._frame_enter(record)
+            entered = True
+            # CPython reports the class line itself first.
+            if record.trace is not None:
+                self._trace_line(record, node.line)
             self.exec_body(node.body, class_env)
+        except BaseException as exc:
+            if entered:
+                self._frame_exit(record, None, exc)
+            raise
+        else:
+            self._frame_exit(record, None)
         finally:
             self._pop_scope()
             self._pop_record(record)
@@ -10086,6 +10629,14 @@ class Interpreter:
         frames = self._frames()
         if frames:
             frames[-1].line = node.line
+            # A trace 'line' event per statement line (global/
+            # nonlocal report none, like CPython; loop headers
+            # repeat theirs from the loop itself).
+            if node.kind not in ("global", "nonlocal") and (
+                    frames[-1].trace is not None or
+                    getattr(self._tls, "event_buffer",
+                            None) is not None):
+                self._trace_line(frames[-1], node.line)
         try:
             return self._exec_stmt(node, env)
         except (_Raise, PyroborosError) as exc:
@@ -10157,12 +10708,17 @@ class Interpreter:
             return self.exec_body(node.orelse, env)
         if kind == "while":
             broke = False
+            first = True
             while True:
                 # Reset the frame line so an error in the test (or in a
                 # call it makes) points at the while line, not the body.
                 frames = self._frames()
                 if frames:
                     frames[-1].line = node.line
+                if not first:
+                    # The header line repeats every test.
+                    self._trace_line_current(node.line, force=True)
+                first = False
                 if not self.truthy(self.evaluate(node.test, env)):
                     break
                 try:
@@ -10178,10 +10734,14 @@ class Interpreter:
         if kind == "for":
             broke = False
             iterator = self.iterate(self.evaluate(node.iter, env), node)
+            first = True
             while True:
                 frames = self._frames()
                 if frames:
                     frames[-1].line = node.line
+                if not first:
+                    self._trace_line_current(node.line, force=True)
+                first = False
                 try:
                     item = next(iterator)
                 except StopIteration:
@@ -10254,6 +10814,7 @@ class Interpreter:
         if kind == "match":
             subject = self.evaluate(node.subject, env)
             for case in node.cases:
+                self._trace_line_current(case.line)
                 bindings = self.match_pattern(case.pattern, subject, env)
                 if bindings is None:
                     continue
@@ -10284,6 +10845,9 @@ class Interpreter:
                 raise wrapper
             value = self._instantiate_exception(
                 self.evaluate(node.value, env), node)
+            # An explicit raise reports its 'exception' event
+            # afresh, even for an instance just caught here.
+            self._trace_clear_exc(self._current_record(), value)
             cause = getattr(node, "cause", None)
             if cause is not None:
                 _set_cause(value, self._prepare_cause(
@@ -10574,6 +11138,8 @@ class Interpreter:
                 self._note_raised(exc)
                 self._tb_arrive(exc.value, exc.pyro_frames,
                                 bare=exc.bare)
+                self._trace_exception(self._current_record(),
+                                      exc.value)
                 try:
                     self._handle_exception(node, env, exc.value)
                 except _Raise as reraised:
@@ -10598,6 +11164,7 @@ class Interpreter:
                 self._note_raised(exc)
                 self._tb_arrive(
                     exc, getattr(exc, "pyro_frames", None))
+                self._trace_exception(self._current_record(), exc)
                 try:
                     self._handle_exception(node, env, exc)
                 except _Raise as reraised:
@@ -10630,6 +11197,8 @@ class Interpreter:
         finally:
             if node.finalbody:
                 if propagating is not _UNBOUND:
+                    self._trace_exception(
+                        self._current_record(), propagating)
                     self.exception_stack.append(propagating)
                     try:
                         self.exec_body(node.finalbody, env)
@@ -10656,6 +11225,8 @@ class Interpreter:
 
     def handle_exception(self, node, env, value):
         for handler in node.handlers:
+            # Each except clause checked reports its line.
+            self._trace_line_current(handler.line)
             if handler.type is None:
                 matched = True
             else:
@@ -10698,6 +11269,9 @@ class Interpreter:
                                 outer.vars.pop(handler.name, None)
                         else:
                             env.vars.pop(handler.name, None)
+                # Handled: raising this instance again later
+                # reports a fresh 'exception' event.
+                self._trace_clear_exc(self._current_record(), value)
                 return
         raise _Raise(value)
 
@@ -11033,6 +11607,7 @@ class Interpreter:
         new_exceptions = []
         last_matched = None
         for handler in node.handlers:
+            self._trace_line_current(handler.line)
             # The handler type is evaluated (and validated) for
             # every handler, even once nothing remains; while
             # it runs, the handled exception is the previous
@@ -11071,6 +11646,8 @@ class Interpreter:
                     self._note_raised(exc)
                     self._tb_arrive(exc.value, exc.pyro_frames,
                                     bare=exc.bare)
+                    self._trace_exception(
+                        self._current_record(), exc.value)
                     new_exceptions.append(exc.value)
             except (_Return, _Break, _Continue, PyroborosError):
                 raise
@@ -11082,6 +11659,8 @@ class Interpreter:
                 self._note_raised(new_exc)
                 self._tb_arrive(
                     new_exc, getattr(new_exc, "pyro_frames", None))
+                self._trace_exception(
+                    self._current_record(), new_exc)
                 new_exceptions.append(new_exc)
             finally:
                 self.exception_stack.pop()
@@ -11165,6 +11744,8 @@ class Interpreter:
         exit_method = self.get_attr(manager, exit_name, node)
 
         def run_exit(exc_type, exc_value):
+            # The with line reports again before __exit__ runs.
+            self._trace_line_current(node.line)
             if exc_value is not None:
                 self.exception_stack.append(exc_value)
             try:
@@ -11193,6 +11774,8 @@ class Interpreter:
             self._note_raised(exc)
             self._tb_arrive(exc.value, exc.pyro_frames,
                             bare=exc.bare)
+            self._trace_exception(self._current_record(),
+                                  exc.value)
             exc_type = exc.value.cls \
                 if isinstance(exc.value, PyInstance) \
                 else type(exc.value)
@@ -11200,14 +11783,18 @@ class Interpreter:
                 raise
             _mark_context_noted(exc.value, False)
             _mark_tb_caught(exc.value)
+            self._trace_clear_exc(self._current_record(),
+                                  exc.value)
             return None
         except Exception as exc:
             self._note_raised(exc)
             self._tb_arrive(exc, getattr(exc, "pyro_frames", None))
+            self._trace_exception(self._current_record(), exc)
             if not self.truthy(run_exit(type(exc), exc)):
                 raise
             _mark_context_noted(exc, False)
             _mark_tb_caught(exc)
+            self._trace_clear_exc(self._current_record(), exc)
             return None
         run_exit(None, None)
         return result
@@ -11230,10 +11817,14 @@ class Interpreter:
         aiter = self.get_attr(iterable, "__aiter__", node)
         iterator = self.call_value(aiter, [], {}, node)
         broke = False
+        first = True
         while True:
             frames = self._frames()
             if frames:
                 frames[-1].line = node.line
+            if not first:
+                self._trace_line_current(node.line, force=True)
+            first = False
             anext_method = self.get_attr(iterator, "__anext__", node)
             awaitable = self.call_value(anext_method, [], {}, node)
             try:
@@ -11555,10 +12146,13 @@ class Interpreter:
 
             record.clear_callback = clear_locals
         record.globals_dict = env.root().vars
+        entered = False
         try:
-            return self._run_code(code, slots, env,
-                                  super_func, frame, yield_fn,
-                                  func=func, provider=provider)
+            self._frame_enter(record)
+            entered = True
+            result = self._run_code(code, slots, env,
+                                    super_func, frame, yield_fn,
+                                    func=func, provider=provider)
         except BaseException as exc:
             # Leaving the function: if nothing inside chained
             # it, the caller's handled exception is its context.
@@ -11566,7 +12160,12 @@ class Interpreter:
             if isinstance(exc, (_Raise, PyroborosError)) and \
                     getattr(exc, "pyro_frames", None) is None:
                 exc.pyro_frames = self._snapshot_frames()
+            if entered:
+                self._frame_exit(record, None, exc)
             raise
+        else:
+            self._frame_exit(record, result)
+            return result
         finally:
             self._pop_record(record)
             self._tls.in_async = outer_async
@@ -11676,6 +12275,7 @@ class Interpreter:
                     self._tb_arrive(
                         collected,
                         getattr(exc, "pyro_frames", None))
+                    self._trace_exception(frame, collected)
                     state["new"].append(collected)
                 state["matched"] = None
                 del stack[depth:]
@@ -11715,6 +12315,7 @@ class Interpreter:
                 self._tb_arrive(
                     value, getattr(exc, "pyro_frames", None),
                     bare=isinstance(exc, _Raise) and exc.bare)
+                self._trace_exception(frame, value)
                 del stack[entry[2]:]
                 stack.append(exc)
                 stack.append(value)
@@ -11724,6 +12325,7 @@ class Interpreter:
                 self._tb_arrive(
                     value, getattr(exc, "pyro_frames", None),
                     bare=isinstance(exc, _Raise) and exc.bare)
+                self._trace_exception(frame, self._exc_value(exc))
                 del stack[entry[2]:]
                 slots[entry[3]] = exc
                 # A bare raise in the finally body re-raises the
@@ -11737,6 +12339,10 @@ class Interpreter:
                 if not with_exit:
                     continue
                 del stack[entry[3]:]
+                self._trace_exception(frame, self._exc_value(exc))
+                # The with line reports again before __exit__.
+                if frame.trace is not None:
+                    self._trace_line(frame, entry[4])
                 frame.line = entry[4]
                 self._note_raised(exc)
                 self._tb_arrive(
@@ -11767,6 +12373,7 @@ class Interpreter:
                         if self.truthy(result):
                             _mark_context_noted(value, False)
                             _mark_tb_caught(value)
+                            self._trace_clear_exc(frame, value)
                             return entry[2]
                 except BaseException as new_exc:
                     self._note_raised(new_exc)
@@ -11810,12 +12417,37 @@ class Interpreter:
                 bound = snapshot = parent = comp_env = None
                 gen_env = closure = iterable = aiter = None
                 anext_method = None
+            instr_pc = pc
             pc += 1
             if track_pc:
                 frame.pc = pc
+            line_changed = False
             if line != last_line:
-                last_line = line
-                frame.line = line
+                if code.line_marks and (
+                        frame.trace is not None or getattr(
+                            self._tls, "event_buffer",
+                            None) is not None):
+                    marks = code.line_marks.get(instr_pc)
+                    if marks:
+                        for mark in marks:
+                            self._trace_line(frame, mark)
+                if op not in _NO_LINE_OPS and \
+                        instr_pc not in code.no_line:
+                    last_line = line
+                    frame.line = line
+                    line_changed = True
+                    if frame.trace is not None or getattr(
+                            self._tls, "event_buffer",
+                            None) is not None:
+                        self._trace_line(frame, line)
+            elif code.line_marks and (
+                    frame.trace is not None or getattr(
+                        self._tls, "event_buffer",
+                        None) is not None):
+                marks = code.line_marks.get(instr_pc)
+                if marks:
+                    for mark in marks:
+                        self._trace_line(frame, mark)
             if op == _OP_LOAD_FAST:
                 if slots[arg] is _UNBOUND:
                     self.error("UnboundLocalError: cannot access local "
@@ -11974,6 +12606,7 @@ class Interpreter:
                         freevars=gen_code.scope_free,
                         argcount=1),
                     gen_env.root().vars, None, parked=True)
+                record.is_genexp = True
                 provider = self._vm_locals_provider(
                     gen_code, gen_slots, {"env": gen_env}, None,
                     record)
@@ -11995,8 +12628,11 @@ class Interpreter:
                     self._tls.yield_fn = yield_fn
                     self._tls.in_async = _is_async
                     self._push_record(_record)
+                    entered = False
                     try:
-                        return self._run_code(
+                        self._frame_enter(_record)
+                        entered = True
+                        result = self._run_code(
                             _code, _slots, _env, None,
                             _record, yield_fn,
                             provider=_provider)
@@ -12008,7 +12644,12 @@ class Interpreter:
                                         None) is None:
                             exc.pyro_frames = \
                                 self._snapshot_frames()
+                        if entered:
+                            self._frame_exit(_record, None, exc)
                         raise
+                    else:
+                        self._frame_exit(_record, result)
+                        return result
                     finally:
                         self._pop_record(_record)
 
@@ -12030,6 +12671,10 @@ class Interpreter:
                     self.error("SyntaxError: 'yield' outside "
                                "function", None)
                 push(yield_fn(pop()))
+                if frame.is_genexp:
+                    # The next item reports the genexp line
+                    # again, even though it never changed.
+                    last_line = -1
             elif op == _OP_YIELD_FROM:
                 if yield_fn is None:
                     self.error("SyntaxError: 'yield' outside "
@@ -12045,6 +12690,8 @@ class Interpreter:
                     self.error("SyntaxError: 'await' outside "
                                "async function", None)
                 push(yield_fn(_AwaitRequest(pop())))
+                if frame.is_genexp:
+                    last_line = -1
             elif op == _OP_GET_AITER:
                 iterable = pop()
                 aiter = self.get_attr(iterable, "__aiter__", None)
@@ -12053,6 +12700,14 @@ class Interpreter:
                 # iterable alive past the loop (finalizers).
                 iterable = aiter = None
             elif op == _OP_ASYNC_FOR_ITER:
+                if instr_pc in code.loop_heads:
+                    if instr_pc in frame.loop_seen:
+                        if not line_changed and \
+                                frame.trace is not None:
+                            self._trace_line(frame, line,
+                                             force=True)
+                    else:
+                        frame.loop_seen.add(instr_pc)
                 # The async iterator stays on the stack, like a
                 # for loop's iterator; each step calls
                 # __anext__ and awaits it, and
@@ -12137,7 +12792,24 @@ class Interpreter:
                 else:
                     push(self.augmented(arg, left, right, None))
                 left = right = None
+            elif op == _OP_LOOP_HEAD:
+                # A while header: its line repeats every test,
+                # even when test and body share one line (the
+                # first visit reports through the test itself).
+                if instr_pc in frame.loop_seen:
+                    if frame.trace is not None:
+                        self._trace_line(frame, line, force=True)
+                else:
+                    frame.loop_seen.add(instr_pc)
             elif op == _OP_FOR_ITER:
+                if instr_pc in code.loop_heads:
+                    if instr_pc in frame.loop_seen:
+                        if not line_changed and \
+                                frame.trace is not None:
+                            self._trace_line(frame, line,
+                                             force=True)
+                    else:
+                        frame.loop_seen.add(instr_pc)
                 item = self._next_or_done(stack[-1])
                 if item is _ITER_DONE:
                     pop()
@@ -12293,6 +12965,7 @@ class Interpreter:
                     push(self.to_str(value))
             elif op == _OP_RAISE_VALUE:
                 value = self._instantiate_exception(pop(), None)
+                self._trace_clear_exc(frame, value)
                 self._note_context(value, force=True)
                 raise _Raise(value)
             elif op == _OP_RAISE_RERAISE:
@@ -12427,8 +13100,15 @@ class Interpreter:
                 self._finish_exc_star(state)
             elif op == _OP_POP_EXC:
                 handlers.pop()
-                self.exception_stack.pop()
-                self._delete_handler_binding(arg, slots, env)
+                handled = self.exception_stack.pop()
+                if len(arg) < 4:
+                    # Handled: raising it again reports afresh.
+                    # (The unmatched-dispatch POP_EXC carries a
+                    # fourth marker and keeps the mark, so the
+                    # propagating exception is not reported
+                    # twice in this frame.)
+                    self._trace_clear_exc(frame, handled)
+                self._delete_handler_binding(arg[:3], slots, env)
             elif op == _OP_POP_EXC_STACK:
                 if handlers.pop()[1]:
                     self.exception_stack.pop()
@@ -12457,6 +13137,7 @@ class Interpreter:
             elif op == _OP_RAISE_FROM:
                 cause = self._prepare_cause(pop())
                 value = pop()
+                self._trace_clear_exc(frame, value)
                 _set_cause(value, cause)
                 self._note_context(value, force=True)
                 raise _Raise(value)
@@ -12638,6 +13319,7 @@ class Interpreter:
                                 "attribute 'send'" % name, None)
                         item = send(send_value)
                 except StopIteration as stop:
+                    self._yield_from_done(iterator, stop)
                     return stop.value
             have_item = False
             try:
@@ -12669,8 +13351,18 @@ class Interpreter:
                 try:
                     item = throw(*throw_args)
                 except StopIteration as stop:
+                    self._yield_from_done(iterator, stop)
                     return stop.value
                 have_item = True
+
+    def _yield_from_done(self, iterator, stop):
+        """A sub-generator's return reaches the delegating
+        frame as a StopIteration 'exception' trace event in
+        CPython; plain iterator exhaustion reports none."""
+        if isinstance(iterator, _ThreadGenerator):
+            record = self._current_record()
+            if record is not None:
+                self._trace_exception(record, stop)
 
     def call_function(self, func, args, kwargs, node):
         params = func.params
@@ -12799,13 +13491,21 @@ class Interpreter:
                 self._tls.in_async = _func.is_async
                 self._push_record(_record)
                 self._push_function_scope(_func, _local, _provider)
+                entered = False
                 try:
+                    self._frame_enter(_record)
+                    entered = True
                     self.exec_body(_func.body, _local)
                 except _Return as ret:
+                    self._frame_exit(_record, ret.value)
                     return ret.value
                 except BaseException as exc:
                     self._note_raised(exc)
+                    if entered:
+                        self._frame_exit(_record, None, exc)
                     raise
+                else:
+                    self._frame_exit(_record, None)
                 finally:
                     self._pop_scope()
                     self._pop_record(_record)
@@ -12831,15 +13531,23 @@ class Interpreter:
         record.clear_callback = local.vars.clear
         self._push_record(record)
         self._push_function_scope(func, local, provider)
+        entered = False
         try:
+            self._frame_enter(record)
+            entered = True
             self.exec_body(func.body, local)
         except _Return as ret:
+            self._frame_exit(record, ret.value)
             return ret.value
         except BaseException as exc:
             # Leaving the function: if nothing inside chained
             # it, the caller's handled exception is its context.
             self._note_raised(exc)
+            if entered:
+                self._frame_exit(record, None, exc)
             raise
+        else:
+            self._frame_exit(record, None)
         finally:
             self._pop_scope()
             self._pop_record(record)
@@ -12910,30 +13618,57 @@ class Interpreter:
                         issubclass(func, dict)):
                     kwargs = {key: _unwrap(value)
                               for key, value in kwargs.items()}
+            # Profile 'c_call' for host callables (builtin
+            # functions and methods, library functions); type
+            # constructors report none, like CPython, and an
+            # interpreted callable behind a host wrapper
+            # reports its own frame instead.
+            profile_record = None
+            if self._profile_func_now() is not None and \
+                    not isinstance(func, type) and \
+                    not isinstance(func, _BoundClassMethod) and \
+                    getattr(func, "__name__", None) != "_super" and \
+                    not getattr(self._tls, "hook_depth", 0):
+                profile_record = self._current_record()
+                if profile_record is not None:
+                    self._profile_event(profile_record, "c_call",
+                                        func)
             try:
-                return func(*args, **kwargs)
-            except _Raise as exc:
-                self._note_raised(exc)
+                result = func(*args, **kwargs)
+            except BaseException as exc:
+                if profile_record is not None:
+                    self._profile_event(profile_record,
+                                        "c_exception", func)
+                if isinstance(exc, _Raise):
+                    self._note_raised(exc)
+                    raise
+                if isinstance(exc, _PyroRaised):
+                    self._note_raised(exc)
+                    # An interpreted exception that travelled
+                    # through host code (e.g. an asyncio Task)
+                    # comes back as a _Raise.
+                    wrapped = _Raise(exc.value)
+                    wrapped.pyro_frames = exc.pyro_frames
+                    raise wrapped
+                if isinstance(exc, PyroborosError):
+                    raise
+                if isinstance(exc, Exception):
+                    self._note_raised(exc)
+                    # A converted StopIteration/GeneratorExit
+                    # subclass comes back as the original
+                    # interpreted exception.
+                    original = getattr(exc, "_pyro_original", None)
+                    wrapped = _Raise(original
+                                     if original is not None
+                                     else exc)
+                    wrapped.pyro_frames = getattr(
+                        exc, "pyro_frames", None)
+                    raise wrapped
                 raise
-            except _PyroRaised as exc:
-                self._note_raised(exc)
-                # An interpreted exception that travelled through host
-                # code (e.g. an asyncio Task) comes back as a _Raise.
-                wrapped = _Raise(exc.value)
-                wrapped.pyro_frames = exc.pyro_frames
-                raise wrapped
-            except PyroborosError:
-                raise
-            except Exception as exc:
-                self._note_raised(exc)
-                # A converted StopIteration/GeneratorExit
-                # subclass comes back as the original
-                # interpreted exception.
-                original = getattr(exc, "_pyro_original", None)
-                wrapped = _Raise(original if original is not None
-                                 else exc)
-                wrapped.pyro_frames = getattr(exc, "pyro_frames", None)
-                raise wrapped
+            if profile_record is not None:
+                self._profile_event(profile_record, "c_return",
+                                    func)
+            return result
         self.error("TypeError: %r object is not callable"
                    % type(func).__name__, node)
 
@@ -13507,6 +14242,13 @@ class Interpreter:
 
         def walk(index, emit, first=_UNBOUND):
             if index >= len(node.generators):
+                if node.kind == "genexp":
+                    # A genexp reports its line for every item.
+                    record = self._current_record()
+                    if record is not None and \
+                            record.trace is not None:
+                        self._trace_line(record, node.line,
+                                         force=True)
                 if node.kind == "dictcomp":
                     emit((self.evaluate(node.elt.key, comp_env),
                           self.evaluate(node.elt.value, comp_env)))
@@ -13613,6 +14355,7 @@ class Interpreter:
                     freevars=tuple(sorted(refs - targets)),
                     argcount=1),
                 parent_scope[0], genexp_locals, parked=True)
+            record.is_genexp = True
             record.clear_callback = comp_env.vars.clear
 
             def executor(yield_fn, _is_async=is_async_gen,
@@ -13621,8 +14364,16 @@ class Interpreter:
                 self._tls.in_async = _is_async
                 self._push_record(_record)
                 self._push_scope(parent_scope[0], genexp_locals)
+                entered = False
                 try:
+                    self._frame_enter(_record)
+                    entered = True
                     walk(0, yield_fn, _first)
+                    # The exhausting resume reports the line
+                    # once more before returning, like CPython.
+                    if _record.trace is not None:
+                        self._trace_line(_record, node.line,
+                                         force=True)
                 except BaseException as exc:
                     self._note_raised(exc)
                     if isinstance(exc, (_Raise,
@@ -13630,7 +14381,11 @@ class Interpreter:
                             getattr(exc, "pyro_frames",
                                     None) is None:
                         exc.pyro_frames = self._snapshot_frames()
+                    if entered:
+                        self._frame_exit(_record, None, exc)
                     raise
+                else:
+                    self._frame_exit(_record, None)
                 finally:
                     self._pop_scope()
                     self._pop_record(_record)
@@ -14865,21 +15620,44 @@ class Interpreter:
             if name == "settrace":
                 def settrace(func):
                     # CPython: the current frame's f_trace is
-                    # unchanged; frames created afterwards
-                    # inherit the trace function (see
-                    # _FrameRecord).  It is stored and reported
-                    # but never invoked.
-                    self._trace_func = func
+                    # unchanged; frames entered afterwards get
+                    # a 'call' event through this function.
+                    self._set_trace_func(func)
                     return None
                 return settrace
             if name == "gettrace":
-                return lambda: self._trace_func
+                return lambda: self._trace_func_now()
             if name == "setprofile":
                 def setprofile(func):
-                    self._profile_func = func
+                    self._set_profile_func(func)
                     return None
                 return setprofile
-            return lambda: self._profile_func
+            return lambda: self._profile_func_now()
+        if obj is threading and name in (
+                "settrace", "gettrace", "setprofile",
+                "getprofile"):
+            # The defaults new threads inherit (see _hook_init);
+            # the host functions would trace Pyroboros itself.
+            if name == "settrace":
+                def threading_settrace(func):
+                    self._thread_trace_func = func
+                    return None
+                threading_settrace.__name__ = "settrace"
+                return threading_settrace
+            if name == "gettrace":
+                return lambda: self._thread_trace_func
+            if name == "setprofile":
+                def threading_setprofile(func):
+                    if func is not None and \
+                            not self._is_callable_value(func):
+                        raise _Raise(TypeError(
+                            "'%s' object is not callable"
+                            % self._type_name(func)))
+                    self._thread_profile_func = func
+                    return None
+                threading_setprofile.__name__ = "setprofile"
+                return threading_setprofile
+            return lambda: self._thread_profile_func
         if name in ("__cause__", "__context__") and \
                 _is_exception_value(obj):
             return _get_chain(obj, name)
@@ -22897,8 +23675,10 @@ def make_builtins(interp):
         # its locals are the live module dict.
         provider = scope_globals if live_locals is scope_globals \
             else scope_locals
+        # CPython's eval/exec frame reports f_lineno 0 at the
+        # 'call' event and line 1 from then on.
         record = interp._make_record(
-            "<string>", 1, "<module>",
+            "<string>", 0, "<module>",
             _FunctionCode(name="<module>", filename="<string>",
                           firstlineno=1),
             scope_globals, provider)
@@ -22913,10 +23693,24 @@ def make_builtins(interp):
             scope_globals, scope_locals, live_locals)
         interp._push_record(record)
         interp._push_scope(scope_globals, provider)
+        entered = False
         try:
+            interp._frame_enter(record)
+            entered = True
+            record.line = 1
+            if record.trace is not None:
+                interp._trace_line(record, 1)
             if len(tree.body) == 1 and tree.body[0].kind == "expr":
-                return interp.evaluate(tree.body[0].value, env)
-            return interp.exec_body(tree.body, env)
+                result = interp.evaluate(tree.body[0].value, env)
+            else:
+                result = interp.exec_body(tree.body, env)
+        except BaseException as exc:
+            if entered:
+                interp._frame_exit(record, None, exc)
+            raise
+        else:
+            interp._frame_exit(record, result)
+            return result
         finally:
             interp._pop_scope()
             interp._pop_record(record)
@@ -22928,8 +23722,18 @@ def make_builtins(interp):
             scope_globals, scope_locals, live_locals)
         interp._push_record(record)
         interp._push_scope(scope_globals, provider)
+        entered = False
         try:
+            interp._frame_enter(record)
+            entered = True
+            record.line = 1
             interp.exec_body(parse(source, "<exec>").body, env)
+        except BaseException as exc:
+            if entered:
+                interp._frame_exit(record, None, exc)
+            raise
+        else:
+            interp._frame_exit(record, None)
         finally:
             interp._pop_scope()
             interp._pop_record(record)
@@ -23289,8 +24093,17 @@ def repl():
                 env.vars, env.vars)
             interp._push_record(record)
             interp._push_scope(env.vars, env.vars)
+            entered = False
             try:
+                interp._frame_enter(record)
+                entered = True
                 result = interp.exec_body(tree.body, env)
+            except BaseException as exc:
+                if entered:
+                    interp._frame_exit(record, None, exc)
+                raise
+            else:
+                interp._frame_exit(record, None)
             finally:
                 interp._pop_scope()
                 interp._pop_record(record)

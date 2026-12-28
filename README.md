@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.36.0
+## What works in v0.37.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -473,6 +473,33 @@ python3 pyroboros.py examples/demo.py
   uncaught exception at the top level -- and in a thread --
   prints the same CPython-shaped traceback instead of
   interpreter internals
+- `sys.settrace`/`sys.setprofile` actually run, on both the
+  tree-walker and the bytecode VM: the global trace function
+  gets `call` for every new interpreted frame (module, class
+  body, function/lambda/method, genexp, `eval`/`exec`) and
+  again when a generator/coroutine resumes, its return value
+  becomes the frame's local trace function, and the local one
+  gets `line` (honouring `f_trace_lines`), `exception` (with
+  the `(type, value, traceback)` triple, once per propagation
+  per frame) and `return` (the return/yielded value, or
+  `None` when the frame exits by exception -- a yield parks
+  like a `return`, a resume re-enters like a `call`, and
+  `close()` into a body with no `try` reports nothing, like
+  CPython). Line sequences match CPython for typical
+  statements, branches, loops (including the final test),
+  `try`/`except`/`finally`, `with`, `match`, comprehensions
+  and genexps. Assigning `frame.f_trace` starts/stops local
+  tracing, `settrace(None)` stops (including the current
+  frame, after that line, like CPython), trace
+  functions are not traced themselves, and an exception in a
+  trace/profile function propagates and disables the hook.
+  `setprofile` reports `call`/`return` for interpreted
+  frames and `c_call`/`c_return`/`c_exception` for host and
+  builtin callables (type constructors report none, like
+  CPython). `threading.settrace`/`setprofile` set the
+  defaults new threads inherit; `sys.settrace` in one thread
+  does not leak into others. With no hook installed the
+  checks are a couple of attribute reads per frame/line
 - Imports: standard library modules, plus local `.py` files are
   interpreted by Pyroboros itself; `from module import *` honours
   the module's `__all__`
@@ -600,9 +627,15 @@ python3 pyroboros.py examples/demo.py
 - Some CPython corner cases are still simplified (e.g. other host
   decorators that rewrite classes may not work on interpreted
   classes yet, `asdict()` does not deep-copy plain values,
-  frame trace/profile functions are stored and reported
-  (`sys.settrace`/`setprofile`, `f_trace`) but never
-  invoked, `inspect.FrameInfo.positions` is `None` and
+  `f_trace_opcodes` is stored but no `opcode` trace events
+  are generated, an `await` parks/resumes like a generator
+  yield instead of CPython's `StopIteration` exception event
+  in the awaiting frame, host library functions profile as
+  `c_call` rather than appearing as their own traced frames
+  (and are not traced), a same-line `while` reports one
+  extra line event on its final test, dropping a generator
+  does not close it, `inspect.FrameInfo.positions` is
+  `None` and
   tracebacks carry no caret anchors under the failing
   expression (no column tracking), code objects are
   descriptive rather
@@ -618,7 +651,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-369 differential tests: every snippet must print exactly what CPython
+380 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
