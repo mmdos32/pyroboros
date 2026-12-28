@@ -7300,6 +7300,200 @@ except RuntimeError as e:
     print('raised', e, sys.gettrace())
 print(sys.getprofile())
 """,
+    # PEP 604 unions (X | Y) and typing recognition
+    """
+import types, typing
+u = int | str
+print(u, type(u), isinstance(u, types.UnionType), u.__args__)
+print(isinstance(1, u), isinstance('a', u), isinstance(1.5, u))
+print(issubclass(bool, u), issubclass(float, u))
+print((int | str) == (str | int), hash(int | str) == hash(str | int))
+print(int | int, (int | str) | float, int | (str | float))
+print(int | None, None | int, (int | None).__args__)
+print(typing.get_origin(u), typing.get_args(u))
+print(typing.Union[int, str] == u, hash(typing.Union[int, str]) == hash(u))
+print(isinstance(None, int | None), isinstance(1, (str, int | float)))
+u2 = int
+u2 |= str
+print(u2)
+""",
+    """
+import typing
+class C: pass
+class D(C): pass
+print(C | int, (C | int).__args__)
+print(isinstance(C(), C | int), isinstance(1, C | int),
+      isinstance(1.5, C | int))
+print(issubclass(D, C | int), issubclass(int, C | str))
+def f(x: int | str, y: C | None) -> bool:
+    return True
+print(f.__annotations__)
+print(typing.get_type_hints(f))
+print(typing.get_origin(C | int), typing.get_args(C | int))
+print((C | int) == (int | C), hash(C | int) == hash(int | C))
+""",
+    """
+import typing
+class C: pass
+class G[T]: pass
+type Alias = int
+type GA[T] = list[T]
+print(list[int] | str, (list[int] | str).__args__)
+print(Alias | str, str | Alias, GA[int] | str)
+print(G[int] | str)
+print(typing.get_origin(G[int]), typing.get_args(G[int]))
+print(typing.get_origin(GA[int]), typing.get_args(GA[int]))
+print(typing.get_origin(Alias), typing.get_args(Alias))
+print(typing.get_origin(list[C]), typing.get_args(list[C]))
+try:
+    print(isinstance(C(), C | list[int]))
+except TypeError as e:
+    print(type(e).__name__, e)
+print(isinstance(1, int | list[int]))
+""",
+    """
+import typing
+class C: pass
+print(typing.Union[C, int], typing.get_args(typing.Union[C, int]))
+print(typing.Optional[C], typing.get_origin(typing.Optional[C]))
+print(isinstance(C(), typing.Union[C, int]),
+      isinstance(None, typing.Optional[C]))
+print(typing.Union[C, int] == (C | int),
+      hash(typing.Union[C, int]) == hash(C | int))
+print(typing.Union[C], typing.Union[int, str] == (int | str))
+print(issubclass(bool, typing.Union[int, str]))
+try:
+    print(typing.Optional[C, int])
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
+    """
+import typing
+class C: pass
+T = typing.TypeVar('T')
+print(T | int, int | T, T | C)
+def f[T](x: T | int) -> T | str:
+    return x
+print(f.__annotations__)
+print(isinstance(f.__type_params__[0], typing.TypeVar))
+type Alias = int
+print(isinstance(Alias, typing.TypeAliasType), type(Alias))
+print(typing.get_origin(T), typing.get_args(T))
+try:
+    print(isinstance(1, T | int))
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
+    """
+import typing
+class C: pass
+print(typing.Any | int, typing.Any | C, C | typing.Any)
+print(typing.Optional[int] | C, C | typing.Optional[int])
+print(typing.Annotated[int, 5] | C)
+print(typing.Literal[1] | C, typing.Never | C)
+print(isinstance(1, typing.Optional[int] | str))
+try:
+    print(isinstance(1, typing.Any | int))
+except TypeError as e:
+    print(type(e).__name__, e)
+try:
+    print(C | typing.ClassVar[int])
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
+    """
+class C: pass
+for make in (lambda: C | 1, lambda: 1 | C, lambda: None | None,
+             lambda: (C | int)(), lambda: (C | int)[int],
+             lambda: isinstance(1, 5), lambda: issubclass(C | int, object),
+             lambda: issubclass(5, int), lambda: isinstance([], list[int] | str)):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+u = C | int
+try:
+    u.__args__ = (int,)
+except AttributeError as e:
+    print(type(e).__name__, e)
+try:
+    u.x = 1
+except AttributeError as e:
+    print(type(e).__name__, e)
+print([a for a in dir(u) if not a.startswith('_')])
+""",
+    """
+class M(type):
+    def __or__(cls, other):
+        return 'meta-or'
+    def __ror__(cls, other):
+        return 'meta-ror'
+class C(metaclass=M):
+    pass
+print(C | int, int | C)
+class D:
+    def __ror__(self, other):
+        return 'inst-ror'
+print(int | D())
+class E:
+    def __or__(self, other):
+        return 'inst-or'
+print(E() | int)
+u = C
+print(u)
+""",
+    """
+try:
+    try:
+        raise ValueError('x')
+    except (ValueError | TypeError):
+        print('no')
+except BaseException as e:
+    print(type(e).__name__, e)
+try:
+    try:
+        raise ValueError('x')
+    except (ValueError, TypeError | KeyError):
+        print('no')
+except BaseException as e:
+    print(type(e).__name__, e)
+def f():
+    try:
+        raise ValueError('x')
+    except int:
+        print('no')
+try:
+    f()
+except BaseException as e:
+    print(type(e).__name__, e)
+try:
+    raise ValueError('x')
+except (TypeError, ValueError):
+    print('caught')
+""",
+    """
+import copy, pickle
+class C: pass
+print(copy.copy(C | int), copy.deepcopy(C | int))
+print(pickle.loads(pickle.dumps(int | str)))
+print(pickle.loads(pickle.dumps(C | int)))
+print(pickle.loads(pickle.dumps(C | int)) == (C | int))
+print(pickle.loads(pickle.dumps(int)))
+""",
+    """
+import typing
+class C: pass
+T = typing.TypeVar('T')
+print((list[T] | C).__parameters__)
+print(typing.get_origin(C | int), typing.get_args(C | int))
+print(typing.get_origin(typing.Union[C, int]))
+import collections.abc as abc
+print(isinstance([], abc.Sequence | int),
+      issubclass(list, abc.Sequence | int))
+class G[T]: pass
+print([a for a in dir(G[int]) if not a.startswith('_')])
+print(type(G[int]), type(C | int), type(typing.Union[C, int]))
+""",
 ]
 
 

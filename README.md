@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.37.0
+## What works in v0.38.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -205,6 +205,27 @@ python3 pyroboros.py examples/demo.py
   Generic functions still run on the bytecode VM; a nested
   generic class or a `type` statement inside a function keeps
   that function on the tree-walker
+- PEP 604 union types: `int | str`, `C | None`, `list[int] | str`,
+  `Alias | str`, `T | int` -- flattened and deduplicated like
+  CPython, with `__args__`/`__parameters__`, equality and hash
+  matching `typing.Union[...]` in either order, and
+  `isinstance`/`issubclass` against a union (a parameterized
+  generic member is CPython's `TypeError`, in member order).
+  A union of plain host types is the real `types.UnionType`;
+  one with an interpreted class, generic alias, type alias or
+  type parameter stands in with the same repr
+  (`__main__.C | int`), `type()` and `dir()`. The typing flavour
+  works too: `typing.Union[C, int]`, `typing.Optional[C]`,
+  `typing.Any | C`, `typing.Annotated[int, 5] | C` and a TypeVar
+  union repr as `typing.Union[...]`/`typing.Optional[...]`.
+  `typing.get_origin`/`get_args` recognise interpreted generic
+  classes, alias subscripts and unions, and
+  `isinstance(T, typing.TypeVar)` /
+  `isinstance(Alias, typing.TypeAliasType)` answer like CPython.
+  A metaclass `__or__`/`__ror__` still wins over the union, and
+  `except (ValueError | TypeError)` is CPython's
+  catching-classes `TypeError`. Unions copy and pickle
+  (through `functools.reduce(operator.or_, ...)`, like CPython)
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -644,14 +665,15 @@ python3 pyroboros.py examples/demo.py
   crossing host library code is not caught by a host
   `except` naming that class -- host exception types are).
   PEP 695 type parameters/aliases are implemented in Pyroboros
-  itself (the host `typing` objects evaluate eagerly), so
-  `isinstance(T, typing.TypeVar)` and
-  `typing.get_origin(C[int])` do not recognise them yet --
-  `__origin__`/`__args__`/`__value__`/`__bound__` all work.
+  itself (the host `typing` objects evaluate eagerly);
+  `isinstance` and `typing.get_origin`/`get_args` recognise
+  them, but a host typing construct holding an interpreted
+  class still reprs it the host way
+  (`typing.Annotated[<class '__main__.C'>, 5]`).
 
 ## Tests
 
-380 differential tests: every snippet must print exactly what CPython
+391 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

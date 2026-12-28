@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.37.0"
+VERSION = "0.38.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -7059,6 +7059,14 @@ class TypeVar:
     def __repr__(self):
         return self.__name__
 
+    def __or__(self, other):
+        result = _make_union(self, other)
+        return NotImplemented if result is _MISSING else result
+
+    def __ror__(self, other):
+        result = _make_union(other, self)
+        return NotImplemented if result is _MISSING else result
+
 
 class TypeVarTuple:
     _pyroboros_type_param = True
@@ -7150,6 +7158,14 @@ class TypeAliasType:
                 "Only generic type aliases are subscriptable")
         return _PyGenericAlias(self, key)
 
+    def __or__(self, other):
+        result = _make_union(self, other)
+        return NotImplemented if result is _MISSING else result
+
+    def __ror__(self, other):
+        result = _make_union(other, self)
+        return NotImplemented if result is _MISSING else result
+
     def __repr__(self):
         return self._name
 
@@ -7224,12 +7240,21 @@ class _PyGenericAlias:
     def __getitem__(self, key):
         raise TypeError("%s is not a generic class" % repr(self))
 
+    def __or__(self, other):
+        result = _make_union(self, other)
+        return NotImplemented if result is _MISSING else result
+
+    def __ror__(self, other):
+        result = _make_union(other, self)
+        return NotImplemented if result is _MISSING else result
+
     def __mro_entries__(self, bases):
         return (self.__origin__,)
 
 
 def _is_type_alias(value):
     return isinstance(value, TypeAliasType) or \
+        isinstance(value, _host_typing.TypeAliasType) or \
         getattr(value, "_pyroboros_type_alias", False) is True or \
         (isinstance(value, PyInstance) and
          value.cls.lookup("_pyroboros_type_alias") is True)
@@ -7239,6 +7264,290 @@ def _is_generic_alias(value):
     return isinstance(value, (types.GenericAlias, _PyGenericAlias)) or \
         (isinstance(value, PyInstance) and
          value.cls.lookup("_pyroboros_generic_alias") is True)
+
+
+# -- PEP 604 union types (X | Y) --------------------------------------------
+# A union of plain host types is the host's own types.UnionType.
+# As soon as an interpreted class, generic alias, type alias or
+# PEP 695 type parameter takes part the host cannot build it (an
+# interpreted class is not a host type), so _PyUnionType stands in
+# with the same __args__/repr/equality/hash, and isinstance,
+# issubclass, typing.get_origin/get_args and type() recognise it.
+# A union involving a typing construct (typing.Optional[...],
+# Annotated, a TypeVar, Never, ...) is the typing flavour instead:
+# repr typing.Union[...], get_origin typing.Union, exactly as
+# CPython builds those.  The marker lets the interpreter recognise
+# the object when Pyroboros runs Pyroboros (where it is an
+# interpreted instance).
+
+
+def _is_type_param(value):
+    if isinstance(value, (TypeVar, TypeVarTuple, ParamSpec)):
+        return True
+    if isinstance(value, PyInstance) and \
+            value.cls.lookup("_pyroboros_type_param") is True:
+        return True
+    return isinstance(value, (_host_typing.TypeVar,
+                              _host_typing.TypeVarTuple,
+                              _host_typing.ParamSpec))
+
+
+def _is_union_type(value):
+    return isinstance(value, (_PyUnionType, types.UnionType)) or \
+        (isinstance(value, PyInstance) and
+         value.cls.lookup("_pyroboros_union_type") is True)
+
+
+def _union_args(value):
+    if isinstance(value, PyInstance):
+        # Nested level: the union is an interpreted instance and
+        # its members live in its dict.
+        return tuple(value.dict.get("_args", ()))
+    return tuple(value.__args__)
+
+
+def _union_is_typing_style(value):
+    if isinstance(value, _PyUnionType):
+        return value._typing_style
+    if isinstance(value, PyInstance):
+        return bool(value.dict.get("_typing_style"))
+    return False
+
+
+def _is_typing_union(value):
+    # typing.Union[int, str] / typing.Optional[int]: a host
+    # generic alias whose origin is typing.Union itself.
+    return isinstance(value, _host_typing._GenericAlias) and \
+        getattr(value, "__origin__", None) is _host_typing.Union
+
+
+def _union_member_display(arg, typing_style=False):
+    if arg is type(None):
+        return "NoneType" if typing_style else "None"
+    if isinstance(arg, PyClass):
+        return _alias_origin_display(arg)
+    if _is_union_type(arg) or _is_generic_alias(arg) or \
+            _is_type_alias(arg):
+        return repr(arg)
+    if _is_type_param(arg):
+        return repr(arg)
+    resolved = _resolve_type(arg)
+    if isinstance(resolved, type):
+        return _alias_origin_display(resolved)
+    return repr(arg)
+
+
+class _PyUnionType:
+    _pyroboros_union_type = True
+
+    def __init__(self, args, typing_style=False):
+        self._args = tuple(args)
+        self._typing_style = typing_style
+
+    @property
+    def __args__(self):
+        return self._args
+
+    @__args__.setter
+    def __args__(self, value):
+        if self._typing_style:
+            self._args = tuple(value)
+            return
+        raise AttributeError("readonly attribute")
+
+    @property
+    def __parameters__(self):
+        found = []
+
+        def collect(value):
+            if _is_type_param(value):
+                if not any(value is item for item in found):
+                    found.append(value)
+                return
+            if _is_union_type(value) or _is_typing_union(value):
+                for item in _union_args(value):
+                    collect(item)
+                return
+            if _is_generic_alias(value):
+                for item in value.__args__:
+                    collect(item)
+                return
+            params = getattr(value, "__parameters__", None)
+            if params:
+                for item in params:
+                    collect(item)
+
+        for arg in self._args:
+            collect(arg)
+        return tuple(found)
+
+    def __repr__(self):
+        if self._typing_style:
+            if len(self._args) == 2 and type(None) in self._args:
+                other = self._args[0] if self._args[1] is type(None) \
+                    else self._args[1]
+                return "typing.Optional[%s]" % \
+                    _union_member_display(other, typing_style=True)
+            return "typing.Union[%s]" % ", ".join(
+                _union_member_display(arg, typing_style=True)
+                for arg in self._args)
+        return " | ".join(_union_member_display(arg)
+                          for arg in self._args)
+
+    def __eq__(self, other):
+        if _is_union_type(other) or _is_typing_union(other):
+            mine = self._args
+            theirs = _union_args(other)
+            if len(mine) != len(theirs):
+                return False
+            return all(any(item is candidate or item == candidate
+                           for candidate in theirs)
+                       for item in mine)
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(frozenset(self._args))
+
+    def __or__(self, other):
+        result = _make_union(self, other)
+        return NotImplemented if result is _MISSING else result
+
+    def __ror__(self, other):
+        result = _make_union(other, self)
+        return NotImplemented if result is _MISSING else result
+
+    def __getitem__(self, key):
+        raise TypeError("%s is not a generic class" % repr(self))
+
+
+def _union_operand(value):
+    """(members, typing_style, is_pyro) when value may take part
+    in a PEP 604 union, else None.  Members are normalised the
+    way CPython stores them: None becomes NoneType and a builtin
+    wrapper (int, str, ...) becomes the host type it stands for.
+    is_pyro marks a member the host union cannot hold."""
+    if value is None:
+        return (type(None),), False, False
+    if _is_union_type(value):
+        args = _union_args(value)
+        return args, _union_is_typing_style(value), \
+            any(_union_operand(arg)[2] for arg in args)
+    if _is_typing_union(value):
+        args = tuple(value.__args__)
+        return args, True, \
+            any(_union_operand(arg)[2] for arg in args)
+    if isinstance(value, PyClass):
+        return (value,), False, True
+    if _is_generic_alias(value):
+        is_pyro = isinstance(value, _PyGenericAlias) or \
+            (isinstance(value, PyInstance)) or \
+            any(_union_operand(arg) is not None and
+                _union_operand(arg)[2] for arg in value.__args__)
+        # G[int] for an interpreted generic class is a
+        # typing._GenericAlias in CPython, so its unions are
+        # the typing flavour; list[int] / Alias[int] are
+        # types.GenericAlias and union the plain way.
+        origin = value.__origin__ \
+            if not isinstance(value, PyInstance) else \
+            value.dict.get("__origin__")
+        return (value,), isinstance(origin, PyClass), is_pyro
+    if _is_type_alias(value):
+        return (value,), False, True
+    if _is_type_param(value):
+        is_pyro = isinstance(
+            value, (TypeVar, TypeVarTuple, ParamSpec)) or \
+            isinstance(value, PyInstance)
+        return (value,), True, is_pyro
+    if value is _host_typing.Any:
+        return (value,), False, False
+    if isinstance(value, _host_typing._GenericAlias):
+        # typing.Annotated[...], Literal[...], Callable[...],
+        # ClassVar[...]: the typing flavour of union.
+        return (value,), True, \
+            any(_union_operand(arg) is not None and
+                _union_operand(arg)[2]
+                for arg in getattr(value, "__args__", ()))
+    if isinstance(value, _host_typing._SpecialForm):
+        # typing.Never / NoReturn / Self.
+        return (value,), True, False
+    resolved = _resolve_type(value)
+    if isinstance(resolved, type):
+        return (resolved,), False, False
+    return None
+
+
+def _make_union(left, right):
+    """left | right as a PEP 604 union, or _MISSING when either
+    side may not take part (the caller then falls through to the
+    ordinary operator rules and their error messages)."""
+    if left is None and right is None:
+        return _MISSING
+    left_operand = _union_operand(left)
+    right_operand = _union_operand(right)
+    # The typing flavour accepts anything as a member:
+    # typing.Union[int, str] | 1 is typing.Union[int, str, 1],
+    # and so is a TypeVar unioned with a plain value.
+    if left_operand is None and right_operand is not None and \
+            right_operand[1]:
+        member = type(None) if left is None else _resolve_type(left)
+        left_operand = ((member,), True,
+                        isinstance(left, (PyClass, PyInstance)))
+    if right_operand is None and left_operand is not None and \
+            left_operand[1]:
+        member = type(None) if right is None \
+            else _resolve_type(right)
+        right_operand = ((member,), True,
+                         isinstance(right, (PyClass, PyInstance)))
+    if left_operand is None or right_operand is None:
+        return _MISSING
+    for operand in (left, right):
+        if isinstance(operand, _host_typing._GenericAlias) and \
+                getattr(operand, "__origin__", None) in (
+                    _host_typing.ClassVar, _host_typing.Final):
+            raise TypeError("%r is not valid as type argument"
+                            % (operand,))
+    typing_style = left_operand[1] or right_operand[1]
+    is_pyro = left_operand[2] or right_operand[2]
+    if not is_pyro:
+        # Plain host types / typing constructs: the host builds
+        # exactly CPython's object (types.UnionType, or the
+        # typing flavour for a TypeVar/Optional/... operand).
+        host_left = left if left is None else _resolve_type(left)
+        host_right = right if right is None else _resolve_type(right)
+        try:
+            result = host_left | host_right
+        except TypeError:
+            result = NotImplemented
+        if result is not NotImplemented:
+            return result
+    members = []
+    for member in left_operand[0] + right_operand[0]:
+        if not any(member is kept or member == kept
+                   for kept in members):
+            members.append(member)
+    if len(members) == 1:
+        return members[0]
+    return _PyUnionType(members, typing_style)
+
+
+def _make_typing_union(members):
+    """typing.Union[...] / typing.Optional[...] with an
+    interpreted member: the typing flavour of union, flattened
+    and deduplicated like CPython's."""
+    flat = []
+    for member in members:
+        if member is None:
+            member = type(None)
+        member = _resolve_type(member)
+        operand = _union_operand(member)
+        parts = operand[0] if operand is not None else (member,)
+        for part in parts:
+            if not any(part is kept or part == kept
+                       for kept in flat):
+                flat.append(part)
+    if len(flat) == 1:
+        return flat[0]
+    return _PyUnionType(flat, typing_style=True)
 
 
 _MISSING = object()
@@ -7623,6 +7932,24 @@ class PyClass:
 
     # Host-side views so standard-library code that receives an
     # interpreted class (abc, enum, typing, ...) sees sane values.
+    def __or__(self, other):
+        # C | int from host code (pickle's reduce for a union,
+        # a library building annotations): the PEP 604 union,
+        # unless a metaclass __or__ claims it in interpreted
+        # code first (binary() handles that path).
+        if self.metaclass is not None and \
+                self.metaclass.find("__or__") is not _MISSING:
+            return NotImplemented
+        result = _make_union(self, other)
+        return NotImplemented if result is _MISSING else result
+
+    def __ror__(self, other):
+        if self.metaclass is not None and \
+                self.metaclass.find("__ror__") is not _MISSING:
+            return NotImplemented
+        result = _make_union(other, self)
+        return NotImplemented if result is _MISSING else result
+
     def __call__(self, *args, **kwargs):
         # Host code instantiating the class (functools.partial,
         # map(C, ...), a library factory): go through the
@@ -11275,9 +11602,33 @@ class Interpreter:
                 return
         raise _Raise(value)
 
+    def _validate_except_type(self, value, exc_type):
+        if isinstance(exc_type, tuple):
+            for item in exc_type:
+                self._validate_except_type(value, item)
+            return
+        if not self._is_exception_class(_resolve_type(exc_type)):
+            # except int / except (ValueError | TypeError): a
+            # union is not a class, and CPython rejects any
+            # handler type that does not inherit BaseException
+            # when the handler is checked.
+            error = TypeError(
+                "catching classes that do not inherit from "
+                "BaseException is not allowed")
+            _set_chain(error, "__context__", value)
+            _mark_context_noted(error)
+            raise _Raise(error)
+
     def exception_matches(self, value, exc_type):
         if isinstance(exc_type, tuple):
-            return any(self.exception_matches(value, t) for t in exc_type)
+            # Every member is validated before any matching:
+            # except (ValueError, TypeError | KeyError) is the
+            # catching-classes TypeError even though the first
+            # member matches, like CPython.
+            self._validate_except_type(value, exc_type)
+            return any(self.exception_matches(value, t)
+                       for t in exc_type)
+        self._validate_except_type(value, exc_type)
         if isinstance(value, PyInstance) and isinstance(exc_type, PyClass):
             return value.cls.is_subclass_of(exc_type)
         if isinstance(value, _HOST_BASE_EXCEPTION_GROUP) and \
@@ -13583,6 +13934,12 @@ class Interpreter:
         if _is_type_alias(func):
             self.error("TypeError: 'typing.TypeAliasType' object "
                        "is not callable", node)
+        if _is_union_type(func):
+            if _union_is_typing_style(func):
+                self.error("TypeError: Cannot instantiate "
+                           "typing.Union", node)
+            self.error("TypeError: 'types.UnionType' object is "
+                       "not callable", node)
         if isinstance(func, PyInstance):
             call = func.cls.lookup("__call__")
             if call is not None:
@@ -14500,13 +14857,37 @@ class Interpreter:
                                          [left], {}, node)
                 if result is not NotImplemented:
                     return result
+        if op == "|":
+            # A metaclass __or__/__ror__ wins over the union a
+            # plain type would build, like CPython (the reflected
+            # one through the subclass-priority rule).
+            for cls, other, name in ((left, right, "__or__"),
+                                     (right, left, "__ror__")):
+                if isinstance(cls, PyClass) and \
+                        cls.metaclass is not None:
+                    method = cls.metaclass.find(name)
+                    if method is not _MISSING:
+                        result = self.call_value(
+                            self._bind_for_class(method, cls),
+                            [other], {}, node)
+                        if result is not NotImplemented:
+                            return result
+            # PEP 604: X | Y for types, generic aliases, type
+            # aliases, type parameters and typing constructs.
+            try:
+                union = _make_union(left, right)
+            except TypeError as exc:
+                self._note_raised(exc)
+                raise _Raise(exc)
+            if union is not _MISSING:
+                return union
         # No interpreted dunder claimed it: a host-type
         # subclass instance operates through its payload
         # (MyInt(5) + 1 == 6, MyStr("a") + "b" == "ab",
         # MyList([1]) + [2] == [1, 2], all plain host results
         # like CPython).
-        left_name = self._type_name(left)
-        right_name = self._type_name(right)
+        left_name = self._operand_type_name(left)
+        right_name = self._operand_type_name(right)
         if op == "%" and isinstance(left, (str, bytes)):
             def format_arg(value):
                 if isinstance(value, PyInstance) and (
@@ -14661,6 +15042,17 @@ class Interpreter:
             self._note_raised(exc)
             raise _Raise(exc)
         return self.binary(op, current, value, node)
+
+    def _operand_type_name(self, value):
+        # The name CPython's unsupported-operand message uses:
+        # a class operand is a 'type', a union a
+        # 'types.UnionType', whatever the class itself is called.
+        if _is_union_type(value):
+            return "types.UnionType"
+        if isinstance(value, PyClass) or \
+                isinstance(_resolve_type(value), type):
+            return "type"
+        return self._type_name(value)
 
     def _type_name(self, value):
         if isinstance(value, PyInstance):
@@ -14868,6 +15260,25 @@ class Interpreter:
         if op in ("in", "not in"):
             found = self._contains(left, right, node)
             return found if op == "in" else not found
+        if op in ("==", "!=") and (
+                _is_union_type(left) or _is_typing_union(left) or
+                _is_union_type(right) or _is_typing_union(right)):
+            # A union equals another union (either flavour)
+            # with the same members, in any order; the host
+            # typing alias would not recognise our stand-in.
+            if (_is_union_type(left) or _is_typing_union(left)) \
+                    and (_is_union_type(right) or
+                         _is_typing_union(right)):
+                mine = _union_args(left)
+                theirs = _union_args(right)
+                equal = len(mine) == len(theirs) and all(
+                    any(item is candidate or
+                        self.compare("==", item, candidate, node)
+                        for candidate in theirs)
+                    for item in mine)
+            else:
+                equal = False
+            return equal if op == "==" else not equal
         swapped = {"<": ">", "<=": ">=", ">": "<", ">=": "<=",
                    "==": "==", "!=": "!="}[op]
         # A subclass on the right that overrides the reflected
@@ -15337,6 +15748,16 @@ class Interpreter:
             return sorted(obj.env.vars.keys())
         if isinstance(obj, (frame, traceback, _FunctionCode)):
             return obj.__dir__()
+        if _is_union_type(obj):
+            # dir() of the host object this stands in for, so
+            # the interpreter's own fields stay hidden.
+            sample = _host_typing.Union[int, str] \
+                if _union_is_typing_style(obj) else int | str
+            return _host_builtins.dir(sample)
+        if isinstance(obj, _PyGenericAlias):
+            sample = _host_typing._GenericAlias(object, int) \
+                if isinstance(obj.__origin__, PyClass) else list[int]
+            return _host_builtins.dir(sample)
         return _host_builtins.dir(obj)
 
     def _object_attr(self, obj, name, bound=True):
@@ -15573,6 +15994,12 @@ class Interpreter:
                 return types.TracebackType
             if isinstance(obj, _FunctionCode):
                 return types.CodeType
+            if _is_union_type(obj):
+                return _host_typing._UnionGenericAlias \
+                    if _union_is_typing_style(obj) \
+                    else types.UnionType
+            if _is_type_alias(obj):
+                return _host_typing.TypeAliasType
         if name == "with_traceback" and _is_exception_value(obj):
             def with_traceback(tb, _obj=obj):
                 try:
@@ -16382,6 +16809,20 @@ class Interpreter:
             self.error(
                 "AttributeError: 'code' object has no "
                 "attribute %r" % name, node)
+        if _is_union_type(obj) and not isinstance(
+                obj, types.UnionType) and not (
+                isinstance(obj, PyInstance) and name in (
+                    "_args", "_typing_style")):
+            if name == "__args__" and _union_is_typing_style(obj):
+                obj.__args__ = value
+                return
+            if name == "__args__":
+                self.error("AttributeError: readonly attribute",
+                           node)
+            self.error(
+                "AttributeError: %r object has no attribute %r"
+                % ("_SpecialForm" if _union_is_typing_style(obj)
+                   else "types.UnionType", name), node)
         if name == "__traceback__" and _is_exception_value(obj) \
                 and not (isinstance(obj, PyInstance)
                          and obj.cls.find("__traceback__")
@@ -16726,6 +17167,9 @@ class Interpreter:
         if isinstance(key, tuple):
             return tuple(self._normalize_generic_key(item)
                          for item in key)
+        if isinstance(key, list):
+            return [self._normalize_generic_key(item)
+                    for item in key]
         return _resolve_type(key)
 
     def get_item(self, obj, key, node):
@@ -16780,6 +17224,44 @@ class Interpreter:
                 return types.GenericAlias(resolved, normalized)
             self.error("TypeError: type %r is not subscriptable"
                        % resolved.__name__, node)
+        if isinstance(obj, (_host_typing._SpecialForm,
+                            _host_typing._GenericAlias)) or \
+                obj is _host_typing.Annotated:
+            # typing.Union[int, str], typing.Optional[C],
+            # typing.List[int], Annotated[int, 5], ...: the
+            # builtin wrappers in the key stand for the host
+            # types, so the host object compares and hashes
+            # like CPython's.  A Union/Optional with an
+            # interpreted member is built here instead, so its
+            # repr names the class the CPython way
+            # (typing.Union[__main__.C, int]).
+            normalized = self._normalize_generic_key(key)
+            if obj is _host_typing.Union or \
+                    obj is _host_typing.Optional:
+                members = normalized if isinstance(
+                    normalized, tuple) else (normalized,)
+                if obj is _host_typing.Optional:
+                    if len(members) != 1:
+                        self.error(
+                            "TypeError: typing.Optional "
+                            "requires a single type. Got %s."
+                            % self.to_repr(members), node)
+                    members = members + (type(None),)
+                if any(_union_operand(member) is not None and
+                       _union_operand(member)[2]
+                       for member in members):
+                    if not members:
+                        self.error(
+                            "TypeError: Cannot take a Union of "
+                            "no types.", node)
+                    return _make_typing_union(members)
+            try:
+                return obj[normalized]
+            except _Raise:
+                raise
+            except Exception as exc:
+                self._note_raised(exc)
+                raise _Raise(exc)
         if isinstance(obj, PyInstance):
             method = obj.cls.lookup("__getitem__")
             if method is not None:
@@ -17469,6 +17951,44 @@ class Interpreter:
                     cls.namespace.get("__qualname__", cls.name),
                     value.name)
         return cls
+
+    def _typing_module(self):
+        # The host typing module cannot see interpreted objects:
+        # get_origin/get_args answered None/() for a generic
+        # interpreted class, a PEP 695 alias subscript and a
+        # union with an interpreted member.  `import typing`
+        # therefore returns the host module's own namespace with
+        # those two functions replaced; every class and special
+        # form keeps its host identity, so typing.Generic bases,
+        # typing.Any and friends behave exactly as before.  A
+        # local typing.py still wins (checked in import_module).
+        host = importlib.import_module("typing")
+
+        def get_origin(tp):
+            if _is_union_type(tp):
+                return host.Union if _union_is_typing_style(tp) \
+                    else types.UnionType
+            if _is_generic_alias(tp):
+                return tp.__origin__
+            if _is_type_alias(tp) or _is_type_param(tp):
+                return None
+            return host.get_origin(tp)
+
+        def get_args(tp):
+            if _is_union_type(tp):
+                return _union_args(tp)
+            if _is_generic_alias(tp):
+                return tuple(tp.__args__)
+            if _is_type_alias(tp) or _is_type_param(tp):
+                return ()
+            return host.get_args(tp)
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "typing"
+        env.vars["get_origin"] = get_origin
+        env.vars["get_args"] = get_args
+        return PyModule("typing", env)
 
     def _dataclasses_module(self):
         interp = self
@@ -18859,6 +19379,7 @@ class Interpreter:
         host_io = importlib.import_module("io")
         host_struct = importlib.import_module("struct")
         host_operator = importlib.import_module("_operator")
+        host_functools = importlib.import_module("functools")
         try:
             compat = importlib.import_module("_compat_pickle")
             name_mapping = compat.NAME_MAPPING
@@ -18900,6 +19421,20 @@ class Interpreter:
             if func is host_operator.getitem and isinstance(
                     args[0], (PyClass, PyInstance, TypeAliasType)):
                 return interp.get_item(args[0], args[1], None)
+            if func is host_operator.or_:
+                # A union's reduce: the members may be
+                # interpreted classes / builtin wrappers, which
+                # only the interpreter's | understands.
+                return interp.binary("|", args[0], args[1], None)
+            if func is host_functools.reduce and len(args) >= 2 \
+                    and args[0] is host_operator.or_:
+                result = args[2] if len(args) > 2 else None
+                items = list(args[1])
+                if result is None and items:
+                    result = items.pop(0)
+                for item in items:
+                    result = interp.binary("|", result, item, None)
+                return result
             return interp.call_value(func, list(args),
                                      kwargs or {}, None)
 
@@ -19541,6 +20076,10 @@ class Interpreter:
                 key_arg = args[0] if len(args) == 1 else args
                 return (host_operator.getitem,
                         (obj.__origin__, key_arg))
+            if _is_union_type(obj):
+                # CPython's own reduce for a union.
+                return (host_functools.reduce,
+                        (host_operator.or_, _union_args(obj)))
             if isinstance(obj, PyModule):
                 raise _Raise(TypeError(
                     "cannot pickle 'module' object"))
@@ -22923,6 +23462,13 @@ class Interpreter:
             finally:
                 self.base_dir = old_base
             return module
+        if dotted == "typing":
+            # Same reason: the host get_origin/get_args cannot
+            # see interpreted generic classes, aliases or unions.
+            # A local typing.py (checked just above) still wins.
+            module = self._typing_module()
+            self.modules[dotted] = module
+            return module
         if dotted == "dataclasses":
             # The host module cannot process interpreted classes;
             # serve the shim implemented above instead.  A local
@@ -23205,6 +23751,17 @@ def make_builtins(interp):
             namespace.setdefault("__qualname__", value)
             return interp.make_class(value, list(bases or []),
                                      namespace, None, kwargs, None)
+        if _is_union_type(value):
+            return _host_typing._UnionGenericAlias \
+                if _union_is_typing_style(value) else types.UnionType
+        if _is_type_alias(value):
+            return _host_typing.TypeAliasType
+        if isinstance(value, (TypeVar, TypeVarTuple, ParamSpec)):
+            return getattr(_host_typing, type(value).__name__)
+        if isinstance(value, _PyGenericAlias):
+            return _host_typing._GenericAlias \
+                if isinstance(value.__origin__, PyClass) \
+                else types.GenericAlias
         if isinstance(value, PyInstance):
             return value.cls
         if isinstance(value, PyClass):
@@ -23247,12 +23804,77 @@ def make_builtins(interp):
     def _isinstance(value, cls):
         if isinstance(cls, tuple):
             return any(_isinstance(value, c) for c in cls)
-        if _is_generic_alias(cls):
+        if _is_union_type(cls) or _is_typing_union(cls):
+            # Members are checked in order, so a match before a
+            # parameterized generic wins, like CPython.  The
+            # typing flavour delegates to issubclass internally
+            # and its error messages say so.
+            typing_style = _is_typing_union(cls) or \
+                _union_is_typing_style(cls)
+            for arg in _union_args(cls):
+                if _is_generic_alias(arg):
+                    if isinstance(arg, _PyGenericAlias) and \
+                            isinstance(arg.__origin__, PyClass):
+                        raise TypeError(
+                            "Subscripted generics cannot be "
+                            "used with class and instance checks")
+                    raise TypeError(
+                        "%s() argument 2 cannot be a "
+                        "parameterized generic"
+                        % ("issubclass" if typing_style
+                           else "isinstance"))
+                if _is_type_alias(arg) or _is_type_param(arg):
+                    raise TypeError(
+                        "issubclass() arg 2 must be a class, a "
+                        "tuple of classes, or a union"
+                        if typing_style else
+                        "isinstance() arg 2 must be a type, a "
+                        "tuple of types, or a union")
+                if arg is _host_typing.Any:
+                    raise TypeError(
+                        "typing.Any cannot be used with "
+                        "isinstance()")
+                if isinstance(arg, _host_typing._SpecialForm):
+                    raise TypeError(
+                        "%r cannot be used with issubclass()"
+                        % (arg,))
+                if isinstance(arg, _host_typing._GenericAlias):
+                    raise TypeError(
+                        "Subscripted generics cannot be used "
+                        "with class and instance checks")
+                if _isinstance(value, arg):
+                    return True
+            return False
+        if _is_generic_alias(cls) or \
+                isinstance(cls, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")
+        if cls is _host_typing.Any:
+            raise TypeError("typing.Any cannot be used with "
+                            "isinstance()")
+        if isinstance(cls, _host_typing._SpecialForm):
+            raise TypeError("%r cannot be used with isinstance()"
+                            % (cls,))
         if _is_type_alias(cls):
             raise TypeError("isinstance() arg 2 must be a type, a "
                             "tuple of types, or a union")
+        if cls is types.UnionType:
+            return _is_union_type(value) and \
+                not _union_is_typing_style(value)
+        if cls is _host_typing.TypeVar:
+            return isinstance(value, _host_typing.TypeVar) or \
+                isinstance(value, TypeVar) or \
+                (isinstance(value, PyInstance) and
+                 value.cls.name == "TypeVar" and
+                 value.cls.lookup("_pyroboros_type_param") is True)
+        if cls is _host_typing.ParamSpec:
+            return isinstance(value, _host_typing.ParamSpec) or \
+                isinstance(value, ParamSpec)
+        if cls is _host_typing.TypeVarTuple:
+            return isinstance(value, _host_typing.TypeVarTuple) or \
+                isinstance(value, TypeVarTuple)
+        if cls is _host_typing.TypeAliasType:
+            return _is_type_alias(value)
         if cls is _type:
             return isinstance(value, (PyClass, type))
         if cls is OBJECT_CLASS:
@@ -23317,16 +23939,59 @@ def make_builtins(interp):
                                       types.CodeType))
         if isinstance(cls, type):
             return isinstance(value, cls)
-        return False
+        if isinstance(cls, PyClass):
+            return False
+        raise TypeError("isinstance() arg 2 must be a type, a "
+                        "tuple of types, or a union")
 
     def _issubclass(cls, base):
-        if isinstance(base, tuple):
-            return any(_issubclass(cls, b) for b in base)
-        if _is_generic_alias(base) or _is_generic_alias(cls):
+        if _is_generic_alias(cls) or \
+                isinstance(cls, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")
-        if _is_type_alias(base) or _is_type_alias(cls):
+        if not isinstance(cls, PyClass) and \
+                not isinstance(_resolve_type(cls), type):
             raise TypeError("issubclass() arg 1 must be a class")
+        if isinstance(base, tuple):
+            return any(_issubclass(cls, b) for b in base)
+        if _is_union_type(base) or _is_typing_union(base):
+            for arg in _union_args(base):
+                if _is_generic_alias(arg):
+                    if isinstance(arg, _PyGenericAlias) and \
+                            isinstance(arg.__origin__, PyClass):
+                        raise TypeError(
+                            "Subscripted generics cannot be "
+                            "used with class and instance checks")
+                    raise TypeError(
+                        "issubclass() argument 2 cannot be a "
+                        "parameterized generic")
+                if _is_type_alias(arg) or _is_type_param(arg):
+                    raise TypeError(
+                        "issubclass() arg 2 must be a class, a "
+                        "tuple of classes, or a union")
+                if isinstance(arg, _host_typing._SpecialForm):
+                    raise TypeError(
+                        "%r cannot be used with issubclass()"
+                        % (arg,))
+                if isinstance(arg, _host_typing._GenericAlias):
+                    raise TypeError(
+                        "Subscripted generics cannot be used "
+                        "with class and instance checks")
+                if arg is _host_typing.Any:
+                    continue
+                if _issubclass(cls, arg):
+                    return True
+            return False
+        if _is_generic_alias(base) or \
+                isinstance(base, _host_typing._GenericAlias):
+            raise TypeError("Subscripted generics cannot be used "
+                            "with class and instance checks")
+        if isinstance(base, _host_typing._SpecialForm):
+            raise TypeError("%r cannot be used with issubclass()"
+                            % (base,))
+        if _is_type_alias(base):
+            raise TypeError("issubclass() arg 2 must be a class, "
+                            "a tuple of classes, or a union")
         if base is _type:
             if isinstance(cls, PyClass):
                 return cls.is_metaclass
@@ -23355,7 +24020,10 @@ def make_builtins(interp):
             return _abc_class_matches(base, cls)
         if isinstance(cls, type) and isinstance(base, type):
             return issubclass(cls, base)
-        return False
+        if isinstance(base, (PyClass, type)):
+            return False
+        raise TypeError("issubclass() arg 2 must be a class, a "
+                        "tuple of classes, or a union")
 
     def _iter(value):
         return interp.iterate(value, None)
