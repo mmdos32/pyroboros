@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.39.0"
+VERSION = "0.40.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -7221,9 +7221,15 @@ class _PyGenericAlias:
 
     _pyroboros_generic_alias = True
 
-    def __init__(self, origin, key):
+    def __init__(self, origin, key, typing_style=None):
         self.__origin__ = origin
         self.__args__ = key if isinstance(key, tuple) else (key,)
+        # type() reports typing._GenericAlias for a generic
+        # class's alias but types.GenericAlias for a plain
+        # dict/list/... subclass subscripted through the host
+        # base's __class_getitem__ (a plain TypedDict included);
+        # None keeps the origin-based choice in _type.
+        self._typing_style = typing_style
 
     @property
     def __parameters__(self):
@@ -8754,6 +8760,255 @@ class PyClass:
         if module == "builtins":
             return "<class '%s'>" % qualname
         return "<class '%s.%s'>" % (module, qualname)
+
+
+# -- TypedDict and Protocol --------------------------------------------------
+# A TypedDict class is a PyClass whose real bases are (dict,) or
+# (Generic, dict), exactly like CPython's _TypedDictMeta builds it:
+# the TypedDict bases contribute annotations and required/optional
+# keys, not an MRO.  The marker in the namespace lets the
+# interpreter recognise it again when Pyroboros runs Pyroboros.
+# A Protocol class is usually a real host class (typing.Protocol's
+# metaclass builds it); only the structural isinstance/issubclass
+# checks need help, because the host metaclass cannot see
+# interpreted instances or classes.
+
+def _is_typeddict_form(value):
+    """typing.TypedDict itself, host or the shim's function."""
+    if value is _host_typing.TypedDict:
+        return True
+    if isinstance(value, PyFunction):
+        return value.__dict__.get(
+            "_pyroboros_typeddict_form") is True
+    return getattr(value, "_pyroboros_typeddict_form",
+                   False) is True
+
+
+def _is_typeddict_class(value):
+    if isinstance(value, PyClass):
+        return value.namespace.get(
+            "_pyroboros_typeddict") is True
+    return isinstance(value, _host_typing._TypedDictMeta)
+
+
+def _typeddict_base_info(base):
+    """(annotations, required, optional) a TypedDict base
+    contributes, from an interpreted or a host TypedDict."""
+    if isinstance(base, PyClass):
+        namespace = base.namespace
+    else:
+        namespace = base.__dict__
+    return (namespace.get("__annotations__", {}),
+            namespace.get("__required_keys__", ()),
+            namespace.get("__optional_keys__", ()))
+
+
+def _annotation_form(value):
+    """The typing form an annotation is built from
+    (Required/NotRequired/Annotated/ClassVar/...), or None."""
+    if _is_typing_alias(value):
+        return _typing_alias_field(value, "_form")
+    if isinstance(value, _host_typing._AnnotatedAlias):
+        return _host_typing.Annotated
+    if isinstance(value, _host_typing._GenericAlias):
+        return getattr(value, "__origin__", None)
+    return None
+
+
+def _annotation_arg(value):
+    if _is_typing_alias(value):
+        args = _typing_alias_field(value, "_args") or ()
+        return args[0] if args else None
+    args = getattr(value, "__args__", ())
+    return args[0] if args else None
+
+
+def _td_annotation_check(value, module):
+    """typing._type_check for a TypedDict field annotation:
+    strings become ForwardRefs, None becomes NoneType, and
+    ClassVar/Final/plain special forms are CPython's TypeError."""
+    if isinstance(value, str):
+        return _host_typing.ForwardRef(value, module=module)
+    if value is None:
+        return type(None)
+    form = _annotation_form(value)
+    if form is _host_typing.ClassVar or \
+            form is _host_typing.Final or \
+            form is _host_typing.Generic or \
+            form is _host_typing.Protocol:
+        raise TypeError("%s is not valid as type argument"
+                        % (value,))
+    if isinstance(value, _host_typing._SpecialForm) or \
+            value is _host_typing.Generic or \
+            value is _host_typing.Protocol:
+        raise TypeError("Plain %s is not valid as type argument"
+                        % (value,))
+    if _host_builtins.type(value) is _host_builtins.tuple:
+        raise TypeError(
+            "TypedDict('Name', {f0: t0, f1: t1, ...}); each t "
+            "must be a type Got %r." % (value,))
+    return value
+
+
+def _is_protocol_class(value):
+    """A protocol class itself (not a concrete subclass)."""
+    if isinstance(value, PyClass):
+        return value.namespace.get("_is_protocol") is True
+    return isinstance(value, type) and \
+        getattr(value, "_is_protocol", False) is True
+
+
+def _protocol_field(cls, name, default=None):
+    if isinstance(cls, PyClass):
+        value = cls.find(name)
+        return default if value is _MISSING else value
+    return getattr(cls, name, default)
+
+
+def _static_attr(value, name):
+    """(found, value) for a member-presence check, the way
+    inspect.getattr_static sees it: instance storage and class
+    dictionaries, never __getattr__ or a property getter."""
+    if isinstance(value, PyInstance):
+        if name in value.dict:
+            return True, value.dict[name]
+        if name in value.slot_values:
+            return True, value.slot_values[name]
+        found = value.cls.find(name)
+        if found is not _MISSING:
+            return True, found
+        for klass in value.cls._full_mro:
+            if isinstance(klass, type) and \
+                    name in klass.__dict__:
+                return True, klass.__dict__[name]
+        return False, None
+    if isinstance(value, PyClass):
+        found = value.find(name)
+        if found is not _MISSING:
+            return True, found
+        for klass in value._full_mro:
+            if isinstance(klass, type) and \
+                    name in klass.__dict__:
+                return True, klass.__dict__[name]
+        if value.metaclass is not None:
+            found = value.metaclass.find(name)
+            if found is not _MISSING:
+                return True, found
+        return False, None
+    # A host value or class: its own dict, then the type MRO
+    # (and the metaclass MRO for a class), like getattr_static.
+    own = getattr(value, "__dict__", None)
+    if isinstance(own, dict) and name in own:
+        return True, own[name]
+    for klass in type(value).__mro__:
+        if name in klass.__dict__:
+            return True, klass.__dict__[name]
+    if isinstance(value, type):
+        for klass in value.__mro__:
+            if name in klass.__dict__:
+                return True, klass.__dict__[name]
+    return False, None
+
+
+def _protocol_isinstance(value, cls):
+    """isinstance(value, cls) for a protocol cls, CPython's
+    _ProtocolMeta.__instancecheck__ over interpreted values."""
+    if cls is _host_typing.Protocol:
+        # type.__instancecheck__(Protocol, value): only a
+        # concrete protocol subclass instance qualifies, a
+        # protocol class itself does not.
+        if isinstance(value, PyInstance):
+            return any(klass is _host_typing.Protocol
+                       for klass in value.cls._full_mro)
+        if isinstance(value, PyClass):
+            return value.metaclass is not None and \
+                any(klass is _host_typing.Protocol
+                    for klass in value.metaclass._full_mro)
+        return _host_builtins.isinstance(
+            value, _host_typing.Protocol)
+    if not _protocol_field(cls, "_is_runtime_protocol", False):
+        raise TypeError(
+            "Instance and class checks can only be used with "
+            "@runtime_checkable protocols")
+    # Nominal membership wins, even with a member set to None.
+    if isinstance(value, PyInstance) and \
+            any(klass is cls for klass in value.cls._full_mro):
+        return True
+    if not isinstance(value, (PyInstance, PyClass)) and \
+            isinstance(cls, type):
+        # A host value against a host protocol: the host
+        # metaclass already does the structural check.
+        return _host_builtins.isinstance(value, cls)
+    non_callable = _protocol_field(
+        cls, "__non_callable_proto_members__", ()) or ()
+    for attr in _protocol_field(cls, "__protocol_attrs__", ()):
+        found, member = _static_attr(value, attr)
+        if not found:
+            return False
+        if member is None and attr not in non_callable:
+            return False
+    return True
+
+
+def _protocol_issubclass(cls, base):
+    """issubclass(cls, base) for a protocol base, CPython's
+    _ProtocolMeta.__subclasscheck__ plus its _proto_hook."""
+    cls = _resolve_type(cls)
+    if base is _host_typing.Protocol:
+        if isinstance(cls, PyClass):
+            return any(klass is _host_typing.Protocol
+                       for klass in cls._full_mro)
+        return isinstance(cls, type) and \
+            _host_builtins.issubclass(
+                cls, _host_typing.Protocol)
+    if not _protocol_field(base, "_is_runtime_protocol", False):
+        raise TypeError(
+            "Instance and class checks can only be used with "
+            "@runtime_checkable protocols")
+    non_callable = _protocol_field(
+        base, "__non_callable_proto_members__", ()) or ()
+    if non_callable:
+        # A user-defined __subclasshook__ replaces the
+        # non-method restriction in CPython; the host protocol
+        # class carries typing's own hook in its dict.
+        hook = base.__dict__.get("__subclasshook__") \
+            if isinstance(base, type) else \
+            base.namespace.get("__subclasshook__")
+        if hook is None or hook is _host_typing._proto_hook:
+            raise TypeError(
+                "Protocols with non-method members don't "
+                "support issubclass()")
+    if isinstance(cls, PyClass):
+        if any(klass is base for klass in cls._full_mro):
+            return True
+        # _proto_hook over the interpreted MRO: a member in a
+        # class dict (not None), or an annotation in a
+        # sub-protocol.
+        for attr in _protocol_field(
+                base, "__protocol_attrs__", ()):
+            for klass in cls._full_mro:
+                if isinstance(klass, PyClass):
+                    namespace = klass.namespace
+                elif isinstance(klass, type):
+                    namespace = klass.__dict__
+                else:
+                    continue
+                if attr in namespace:
+                    if namespace[attr] is None:
+                        return False
+                    break
+                annotations = namespace.get(
+                    "__annotations__", {})
+                if isinstance(annotations, dict) and \
+                        attr in annotations and \
+                        _is_protocol_class(cls):
+                    break
+            else:
+                return False
+        return True
+    if isinstance(base, type):
+        return _host_builtins.issubclass(cls, base)
+    return False
 
 
 def _payload(value):
@@ -11369,7 +11624,28 @@ class Interpreter:
 
     def make_class(self, name, bases, namespace, metaclass=None,
                    keywords=None, node=None):
-        keywords = keywords or {}
+        keywords = dict(keywords or {})
+        if any(_is_typeddict_form(base) or
+               _is_typeddict_class(base) for base in bases):
+            return self._make_typeddict_class(
+                name, bases, namespace, metaclass, keywords, node)
+        if any(base is _host_typing.Protocol for base in bases):
+            # Protocols can only inherit from other protocols
+            # (and Generic); the host metaclass enforces this
+            # for host bases, an interpreted base needs it here.
+            for base in bases:
+                if base is _host_typing.Protocol or \
+                        base is _host_typing.Generic or \
+                        _is_protocol_class(base):
+                    continue
+                raise _Raise(TypeError(
+                    "Protocols can only inherit from other "
+                    "protocols, got %r"
+                    % (_resolve_type(base),)))
+            if any(isinstance(base, PyClass) for base in bases):
+                return self._make_protocol_class(
+                    name, bases, namespace, metaclass,
+                    keywords, node)
         if metaclass is None:
             metaclass = self._metaclass_of(bases)
         if isinstance(metaclass, PyClass):
@@ -11394,6 +11670,126 @@ class Interpreter:
             return cls
         return self._make_class_raw(name, bases, namespace, metaclass,
                                     keywords, node)
+
+    def _make_typeddict_class(self, name, bases, namespace,
+                              metaclass, keywords, node):
+        """class TD(TypedDict) and friends, following
+        typing._TypedDictMeta.__new__: the real bases are
+        (dict,) or (Generic, dict), annotations merge from the
+        TypedDict bases, and Required/NotRequired (possibly
+        inside Annotated) override the total= default per key."""
+        for base in bases:
+            if _is_typeddict_form(base) or \
+                    _is_typeddict_class(base) or \
+                    base is _host_typing.Generic:
+                continue
+            raise _Raise(TypeError(
+                "cannot inherit from both a TypedDict type and "
+                "a non-TypedDict base class"))
+        total = keywords.pop("total", True)
+        if keywords:
+            raise _Raise(TypeError(
+                "_TypedDictMeta.__new__() got an unexpected "
+                "keyword argument %r"
+                % (next(iter(keywords)),)))
+        namespace = dict(namespace)
+        module = namespace.get("__module__", "__main__")
+        own_annotations = namespace.get("__annotations__", {})
+        try:
+            own_annotations = {
+                key: _td_annotation_check(value, module)
+                for key, value in own_annotations.items()}
+        except TypeError as exc:
+            raise _Raise(exc)
+        annotations = {}
+        required_keys = set()
+        optional_keys = set()
+        for base in bases:
+            if not _is_typeddict_class(base):
+                continue
+            base_annotations, base_required, base_optional = \
+                _typeddict_base_info(base)
+            annotations.update(base_annotations)
+            required_keys |= set(base_required)
+            optional_keys -= set(base_required)
+            required_keys -= set(base_optional)
+            optional_keys |= set(base_optional)
+        annotations.update(own_annotations)
+        for key, annotation in own_annotations.items():
+            form = _annotation_form(annotation)
+            if form is _host_typing.Annotated:
+                form = _annotation_form(
+                    _annotation_arg(annotation))
+            if form is _host_typing.Required:
+                is_required = True
+            elif form is _host_typing.NotRequired:
+                is_required = False
+            else:
+                is_required = total
+            if is_required:
+                required_keys.add(key)
+                optional_keys.discard(key)
+            else:
+                optional_keys.add(key)
+                required_keys.discard(key)
+        namespace["__annotations__"] = annotations
+        namespace["__required_keys__"] = frozenset(required_keys)
+        namespace["__optional_keys__"] = frozenset(optional_keys)
+        if "__total__" not in namespace:
+            namespace["__total__"] = total
+        namespace.setdefault("__orig_bases__", tuple(bases))
+        namespace["_pyroboros_typeddict"] = True
+        generic = any(
+            base is _host_typing.Generic or
+            (isinstance(base, PyClass) and
+             _host_typing.Generic in base._full_mro) or
+            (isinstance(base, type) and
+             issubclass(base, _host_typing.Generic))
+            for base in bases)
+        # _host_builtins.dict, not the plain name: when
+        # Pyroboros runs Pyroboros the plain name is the inner
+        # dict wrapper function, not a class.
+        actual = [_host_typing.Generic, _host_builtins.dict] \
+            if generic else [_host_builtins.dict]
+        return self._make_class_raw(
+            name, actual, namespace, None, {}, node)
+
+    def _make_protocol_class(self, name, bases, namespace,
+                             metaclass, keywords, node):
+        """A protocol with an interpreted protocol base, which
+        the host metaclass cannot build: a PyClass carrying the
+        same _is_protocol/__protocol_attrs__ bookkeeping
+        typing._ProtocolMeta and Protocol.__init_subclass__
+        would set."""
+        namespace = dict(namespace)
+        namespace["_is_protocol"] = True
+        cls = self._make_class_raw(
+            name, list(bases), namespace, metaclass,
+            keywords, node)
+        attrs = set()
+        for klass in cls._full_mro[:-1]:
+            if isinstance(klass, PyClass):
+                klass_namespace = klass.namespace
+                klass_name = klass.name
+            elif isinstance(klass, type):
+                klass_namespace = klass.__dict__
+                klass_name = klass.__name__
+            else:
+                continue
+            if klass_name in ("Protocol", "Generic"):
+                continue
+            annotations = klass_namespace.get(
+                "__annotations__", {})
+            names = list(klass_namespace)
+            if isinstance(annotations, dict):
+                names.extend(annotations)
+            for attr in names:
+                if not attr.startswith("_abc_") and \
+                        attr not in \
+                        _host_typing.EXCLUDED_ATTRIBUTES:
+                    attrs.add(attr)
+        cls.namespace["__protocol_attrs__"] = attrs
+        return cls
 
     def _make_class_raw(self, name, bases, namespace, metaclass,
                         keywords, node):
@@ -12062,6 +12458,16 @@ class Interpreter:
     def _is_instance(self, value, cls):
         if isinstance(cls, tuple):
             return any(self._is_instance(value, item) for item in cls)
+        if _is_typeddict_class(cls):
+            raise _Raise(TypeError(
+                "TypedDict does not support instance and "
+                "class checks"))
+        if _is_protocol_class(cls) or \
+                cls is _host_typing.Protocol:
+            try:
+                return _protocol_isinstance(value, cls)
+            except TypeError as exc:
+                raise _Raise(exc)
         if cls is self.builtins.get("type"):
             return isinstance(value, (PyClass, type))
         if cls is OBJECT_CLASS:
@@ -14731,6 +15137,24 @@ class Interpreter:
                    % type(func).__name__, node)
 
     def instantiate(self, cls, args, kwargs, node):
+        if _is_typeddict_class(cls):
+            # Calling a TypedDict builds a plain dict, with no
+            # runtime validation of the keys, like CPython.
+            if len(args) > 1:
+                self.error(
+                    "TypeError: dict expected at most 1 "
+                    "argument, got %d" % len(args), node)
+            try:
+                return self.builtins["dict"](*args, **kwargs)
+            except _Raise:
+                raise
+            except Exception as exc:
+                self._note_raised(exc)
+                raise _Raise(exc)
+        if _is_protocol_class(cls):
+            self.error(
+                "TypeError: Protocols cannot be instantiated",
+                node)
         # A metaclass may intercept instantiation of its classes.
         if cls.metaclass is not None:
             call = cls.metaclass.lookup("__call__")
@@ -17959,7 +18383,7 @@ class Interpreter:
             parameters = obj.namespace.get("__parameters__")
             if parameters is None and obj.type_params:
                 parameters = obj.type_params
-            if parameters is not None or \
+            if parameters or \
                     _host_typing.Generic in obj._full_mro:
                 expected = len(parameters) if parameters else 0
                 actual = len(key) if isinstance(key, tuple) else 1
@@ -17970,7 +18394,15 @@ class Interpreter:
                         % ("many" if actual > expected else "few",
                            obj, actual, expected), node)
                 return _PyGenericAlias(
-                    obj, self._normalize_generic_key(key))
+                    obj, self._normalize_generic_key(key), True)
+            if any(isinstance(klass, type) and
+                   "__class_getitem__" in klass.__dict__
+                   for klass in obj._full_mro):
+                # A dict/list/... subclass (a plain TypedDict
+                # included) subscripts through the host base's
+                # __class_getitem__: a types.GenericAlias.
+                return _PyGenericAlias(
+                    obj, self._normalize_generic_key(key), False)
             self.error("TypeError: type %r is not subscriptable"
                        % obj.name, node)
         resolved = _resolve_type(obj)
@@ -18807,7 +19239,11 @@ class Interpreter:
             # arguments, unless include_extras.
             if _is_typing_alias(tp):
                 form = _typing_alias_field(tp, "_form")
-                if form is host.Annotated:
+                if form is host.Annotated or \
+                        form is host.Required or \
+                        form is host.NotRequired:
+                    # Required/NotRequired are stripped too,
+                    # like typing._strip_annotations.
                     return strip_annotations(
                         _typing_alias_field(tp, "_args")[0])
                 args = tuple(_typing_alias_field(tp, "_args")
@@ -18818,6 +19254,10 @@ class Interpreter:
                     return tp
                 return _typing_alias_copy_with(tp, stripped)
             if isinstance(tp, host._AnnotatedAlias):
+                return strip_annotations(tp.__args__[0])
+            if isinstance(tp, host._GenericAlias) and \
+                    getattr(tp, "__origin__", None) in (
+                        host.Required, host.NotRequired):
                 return strip_annotations(tp.__args__[0])
             if _is_union_type(tp) or _is_typing_union(tp):
                 args = _union_args(tp)
@@ -18839,7 +19279,9 @@ class Interpreter:
                     return tp
                 key = stripped[0] if len(stripped) == 1 \
                     else stripped
-                return _PyGenericAlias(tp.__origin__, key)
+                return _PyGenericAlias(
+                    tp.__origin__, key,
+                    getattr(tp, "_typing_style", None))
             if isinstance(tp, host._GenericAlias):
                 stripped = tuple(strip_annotations(arg)
                                  for arg in tp.__args__)
@@ -18885,6 +19327,20 @@ class Interpreter:
                 annotations = dict(
                     obj.env.vars.get("__annotations__") or {})
                 base_globals = obj.env.vars
+            elif isinstance(obj, type) and (
+                    _is_protocol_class(obj) or
+                    _is_typeddict_class(obj)):
+                # A host-built protocol/TypedDict whose
+                # annotations may name interpreted classes.
+                annotations = {}
+                for klass in reversed(obj.__mro__):
+                    annotations.update(
+                        klass.__dict__.get("__annotations__")
+                        or {})
+                module = interp.modules.get(obj.__module__)
+                base_globals = module.env.vars \
+                    if module is not None else \
+                    interp.current_globals()
             else:
                 try:
                     hints = host.get_type_hints(
@@ -18898,7 +19354,17 @@ class Interpreter:
                         for name, value in hints.items()}
             hints = {}
             for name, value in annotations.items():
-                if isinstance(value, str):
+                # A TypedDict field annotation written as a
+                # string (or under __future__ annotations) is
+                # stored as a ForwardRef, like CPython; a quoted
+                # annotation under __future__ annotations
+                # evaluates to a string again, so keep going
+                # the way typing._eval_type recurses.
+                for _ in range(10):
+                    if isinstance(value, host.ForwardRef):
+                        value = value.__forward_arg__
+                    if not isinstance(value, str):
+                        break
                     env = Env()
                     env.vars.update(base_globals)
                     if globalns:
@@ -18912,12 +19378,94 @@ class Interpreter:
                     strip_annotations(value)
             return hints
 
+        def TypedDict(typename, fields=None, /, *, total=True,
+                      **kwargs):
+            # The functional syntax, building the same PyClass
+            # the class syntax builds, so is_typeddict, subclass
+            # syntax and pickle all see one representation.
+            if fields is None:
+                fields = kwargs
+            elif kwargs:
+                raise _Raise(TypeError(
+                    "TypedDict takes either a dict or keyword "
+                    "arguments, but not both"))
+            if kwargs:
+                warnings.warn(
+                    "The kwargs-based syntax for TypedDict "
+                    "definitions is deprecated in Python 3.11, "
+                    "will be removed in Python 3.13, and may not "
+                    "be understood by third-party type checkers.",
+                    DeprecationWarning, stacklevel=2)
+            if not isinstance(typename, str):
+                raise _Raise(TypeError(
+                    "type.__new__() argument 1 must be str, "
+                    "not %s" % type(typename).__name__))
+            try:
+                annotations = dict(fields)
+            except Exception as exc:
+                raise _Raise(exc)
+            namespace = {
+                "__annotations__": annotations,
+                "__module__": interp.current_globals().get(
+                    "__name__", "__main__"),
+                "__qualname__": typename,
+            }
+            return interp.make_class(
+                typename, [TypedDict], namespace, None,
+                {"total": total}, None)
+
+        TypedDict._pyroboros_typeddict_form = True
+        TypedDict.__qualname__ = "TypedDict"
+        TypedDict.__module__ = "typing"
+
+        def is_typeddict(tp):
+            return _is_typeddict_class(tp)
+
+        def runtime_checkable(cls):
+            if isinstance(cls, PyClass):
+                if not _is_protocol_class(cls):
+                    raise _Raise(TypeError(
+                        "@runtime_checkable can be only applied "
+                        "to protocol classes, got %r" % (cls,)))
+                cls.namespace["_is_runtime_protocol"] = True
+                non_callable = set()
+                for attr in cls.namespace.get(
+                        "__protocol_attrs__", ()):
+                    found, member = _static_attr(cls, attr)
+                    value = member if found else None
+                    # A plain function/classmethod/staticmethod
+                    # member is a method; an annotation-only or
+                    # property member is not, like CPython's
+                    # callable(getattr(cls, attr, None)).
+                    if isinstance(value, _StaticMethod):
+                        value = value.func
+                    if not (isinstance(
+                            value, (PyFunction, _ClassMethod)) or
+                            interp._is_callable_value(value)):
+                        non_callable.add(attr)
+                cls.namespace[
+                    "__non_callable_proto_members__"] = \
+                    non_callable
+                return cls
+            try:
+                return host.runtime_checkable(cls)
+            except Exception as exc:
+                raise _Raise(exc)
+
+        is_typeddict.__qualname__ = "is_typeddict"
+        is_typeddict.__module__ = "typing"
+        runtime_checkable.__qualname__ = "runtime_checkable"
+        runtime_checkable.__module__ = "typing"
+
         env = Env()
         env.vars.update(host.__dict__)
         env.vars["__name__"] = "typing"
         env.vars["get_origin"] = get_origin
         env.vars["get_args"] = get_args
         env.vars["get_type_hints"] = get_type_hints
+        env.vars["TypedDict"] = TypedDict
+        env.vars["is_typeddict"] = is_typeddict
+        env.vars["runtime_checkable"] = runtime_checkable
 
         def type_repr(obj):
             if isinstance(obj, tuple):
@@ -24731,12 +25279,20 @@ def make_builtins(interp):
         if isinstance(value, (TypeVar, TypeVarTuple, ParamSpec)):
             return getattr(_host_typing, type(value).__name__)
         if isinstance(value, _PyGenericAlias):
+            style = getattr(value, "_typing_style", None)
+            if style is not None:
+                return _host_typing._GenericAlias if style \
+                    else types.GenericAlias
             return _host_typing._GenericAlias \
                 if isinstance(value.__origin__, PyClass) \
                 else types.GenericAlias
         if isinstance(value, PyInstance):
             return value.cls
         if isinstance(value, PyClass):
+            if _is_typeddict_class(value):
+                return _host_typing._TypedDictMeta
+            if _is_protocol_class(value):
+                return _host_typing._ProtocolMeta
             return value.metaclass if value.metaclass is not None \
                 else type
         if isinstance(value, PyFunction):
@@ -24822,6 +25378,12 @@ def make_builtins(interp):
                 isinstance(cls, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")
+        if _is_typeddict_class(cls):
+            raise TypeError("TypedDict does not support "
+                            "instance and class checks")
+        if _is_protocol_class(cls) or \
+                cls is _host_typing.Protocol:
+            return _protocol_isinstance(value, cls)
         if cls is _host_typing.Any:
             raise TypeError("typing.Any cannot be used with "
                             "isinstance()")
@@ -24965,6 +25527,12 @@ def make_builtins(interp):
                 isinstance(base, _host_typing._GenericAlias):
             raise TypeError("Subscripted generics cannot be used "
                             "with class and instance checks")
+        if _is_typeddict_class(base):
+            raise TypeError("TypedDict does not support "
+                            "instance and class checks")
+        if _is_protocol_class(base) or \
+                base is _host_typing.Protocol:
+            return _protocol_issubclass(cls, base)
         if isinstance(base, _host_typing._SpecialForm):
             raise TypeError("%r cannot be used with issubclass()"
                             % (base,))

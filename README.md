@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.39.0
+## What works in v0.40.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -247,6 +247,35 @@ python3 pyroboros.py examples/demo.py
   `except (ValueError | TypeError)` is CPython's
   catching-classes `TypeError`. Unions copy and pickle
   (through `functools.reduce(operator.or_, ...)`, like CPython)
+- `typing.TypedDict` and `typing.Protocol` with interpreted
+  classes, like CPython: TypedDict class syntax, the functional
+  syntax, `total=False`, `Required`/`NotRequired` (also inside
+  `Annotated`), single and multiple inheritance merging
+  `__annotations__`/`__required_keys__`/`__optional_keys__`/
+  `__total__` (the real bases are `(dict,)` or
+  `(Generic, dict)`), generic TypedDicts (`GTD[int](v=1)`,
+  PEP 695 parameters included), calling one builds a plain
+  `dict` with no runtime key validation, `typing.is_typeddict`,
+  `typing.get_type_hints` (stripping `Required`/`NotRequired`
+  and `Annotated` unless `include_extras=True`, string and
+  `__future__` annotations stored as `ForwardRef`s), and
+  `isinstance`/`issubclass` against a TypedDict is CPython's
+  "TypedDict does not support instance and class checks"
+  `TypeError` (in tuples, unions and `match` class patterns
+  too). Protocols check structurally: a
+  `@runtime_checkable` protocol's `isinstance` looks for its
+  members (methods and data members, inherited protocol
+  members included, a member set to `None` only counting for
+  data members, `__getattr__` not counting) on interpreted and
+  host instances alike, `issubclass` does the same for
+  method-only protocols (non-method members are CPython's
+  `TypeError`), a non-runtime-checkable protocol raises
+  CPython's `TypeError` for both checks, protocols inheriting
+  protocols and generic protocols (`Protocol[T]`, PEP 695)
+  work, and instantiating a protocol or inheriting a protocol
+  from a non-protocol is rejected like CPython. A plain
+  `dict`/`list`/... subclass subscripts like CPython too
+  (`class D(dict): D[int]` is a `types.GenericAlias`)
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -693,7 +722,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-404 differential tests: every snippet must print exactly what CPython
+416 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

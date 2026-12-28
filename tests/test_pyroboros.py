@@ -7691,6 +7691,375 @@ def f(x: typing.List[typing.Annotated[C, 5]],
 print(typing.get_type_hints(f))
 print(typing.get_type_hints(f, include_extras=True))
 """,
+    """
+import typing
+from typing import TypedDict, Required, NotRequired
+class C: pass
+class TD(TypedDict):
+    a: int
+    b: C
+    c: NotRequired[str]
+print(TD, type(TD), TD.__annotations__)
+print(sorted(TD.__required_keys__), sorted(TD.__optional_keys__),
+      TD.__total__, TD.__bases__, TD.__mro__)
+print(TD(a=1), TD({'a': 1, 'extra': 2}), TD([('a', 3)]), TD())
+print(type(TD(a=1)), typing.is_typeddict(TD),
+      typing.is_typeddict(dict), typing.is_typeddict(TD(a=1)))
+print(typing.get_type_hints(TD))
+print(typing.get_type_hints(TD, include_extras=True))
+for make in (lambda: isinstance({}, TD),
+             lambda: issubclass(dict, TD),
+             lambda: TD(1, 2),
+             lambda: isinstance({}, (int, TD))):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+""",
+    """
+from typing import TypedDict, Required, NotRequired, Annotated
+class C: pass
+class Base(TypedDict):
+    a: int
+    b: C
+class Child(Base, total=False):
+    c: str
+    d: Required[float]
+    e: Annotated[Required[C], 5]
+print(Child.__annotations__)
+print(sorted(Child.__required_keys__),
+      sorted(Child.__optional_keys__), Child.__total__)
+class Opt(TypedDict, total=False):
+    p: int
+class Req(Opt):
+    q: str
+print(sorted(Req.__required_keys__), sorted(Req.__optional_keys__),
+      Req.__total__)
+class A(TypedDict):
+    a: int
+class B(TypedDict, total=False):
+    b: str
+class AB(A, B):
+    c: float
+print(sorted(AB.__required_keys__), sorted(AB.__optional_keys__),
+      AB.__bases__)
+class Override(A, total=False):
+    a: str
+print(Override.__annotations__, sorted(Override.__required_keys__),
+      sorted(Override.__optional_keys__))
+""",
+    """
+import typing
+from typing import TypedDict, Required, NotRequired
+class C: pass
+TD = TypedDict('TD', {'a': int, 'b': C}, total=False)
+print(TD, TD.__annotations__, sorted(TD.__required_keys__),
+      sorted(TD.__optional_keys__), TD(a=1), type(TD()))
+class Child(TD):
+    c: Required[str]
+print(Child.__annotations__, sorted(Child.__required_keys__),
+      sorted(Child.__optional_keys__), Child(c='x'),
+      typing.is_typeddict(Child))
+for make in (lambda: TypedDict('X', {'a': int}, a=str),
+             lambda: TypedDict(123, {}),
+             lambda: TypedDict('X', {'a': typing.ClassVar[int]})):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+try:
+    class Bad(TypedDict):
+        a: typing.ClassVar[int]
+except TypeError as e:
+    print(type(e).__name__, e)
+try:
+    class Bad2(TypedDict, dict):
+        a: int
+except TypeError as e:
+    print(type(e).__name__, e)
+try:
+    class Bad3(TypedDict, foo=1):
+        a: int
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
+    """
+from typing import TypedDict, Generic, TypeVar
+class C: pass
+T = TypeVar('T')
+class GTD(TypedDict, Generic[T]):
+    v: T
+print(GTD, GTD.__bases__, GTD.__mro__, GTD.__parameters__)
+print(GTD[int], type(GTD[int]), GTD[int].__origin__,
+      GTD[int].__args__, GTD[int](v=1), GTD[C](v=2))
+class Sub(GTD[int]):
+    w: str
+print(Sub.__annotations__, sorted(Sub.__required_keys__),
+      Sub.__bases__, Sub(v=1, w='x'))
+class TD(TypedDict):
+    a: int
+print(TD[int], type(TD[int]), TD[int](a=1))
+for make in (lambda: isinstance({}, GTD),
+             lambda: isinstance({}, GTD[int]),
+             lambda: GTD[int, str]):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+""",
+    """
+from __future__ import annotations
+import typing
+from typing import TypedDict, Required
+class C: pass
+class TD(TypedDict):
+    a: C
+    b: Required[C]
+print(TD.__annotations__, sorted(TD.__required_keys__))
+print(typing.get_type_hints(TD))
+print(typing.get_type_hints(TD, include_extras=True))
+class TD2(TypedDict):
+    a: 'int'
+print(TD2.__annotations__, typing.get_type_hints(TD2))
+""",
+    """
+import copy, pickle, typing
+from typing import TypedDict, NotRequired
+class C: pass
+class TD(TypedDict):
+    a: C
+    b: NotRequired[int]
+print(copy.copy(TD), copy.deepcopy(TD))
+print(pickle.loads(pickle.dumps(TD)))
+print(sorted(pickle.loads(pickle.dumps(TD(a=1))).keys()))
+X = type('X', (TD,), {'__annotations__': {'z': int},
+                       '__module__': '__main__'})
+print(X, X.__annotations__, sorted(X.__required_keys__),
+      sorted(X.__optional_keys__), X(z=1), typing.is_typeddict(X))
+class WithMethod(TypedDict):
+    a: int
+    x = 5
+    def f(self):
+        return 1
+print(WithMethod.__annotations__, WithMethod.x, WithMethod(a=1))
+class Sub(WithMethod):
+    b: str
+print(hasattr(Sub, 'f'), hasattr(Sub, 'x'), Sub.__annotations__)
+""",
+    """
+from typing import Protocol, runtime_checkable
+class P(Protocol):
+    x: int
+    def m(self) -> int: ...
+class Impl:
+    x = 1
+    def m(self):
+        return 2
+for make in (lambda: isinstance(Impl(), P),
+             lambda: issubclass(Impl, P),
+             lambda: P()):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+@runtime_checkable
+class RP(Protocol):
+    x: int
+    def m(self) -> int: ...
+print(isinstance(Impl(), RP), isinstance(object(), RP),
+      sorted(RP.__protocol_attrs__),
+      sorted(RP.__non_callable_proto_members__))
+class NoX:
+    def m(self):
+        return 1
+class Sub(Impl):
+    pass
+print(isinstance(NoX(), RP), isinstance(Sub(), RP))
+try:
+    print(issubclass(Impl, RP))
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
+    """
+from typing import Protocol, runtime_checkable
+@runtime_checkable
+class RP(Protocol):
+    def m(self): ...
+    def n(self): ...
+class Both:
+    def m(self): pass
+    def n(self): pass
+class OnlyM:
+    def m(self): pass
+class NoneM:
+    m = None
+    n = None
+class Dyn:
+    def __getattr__(self, name):
+        return lambda: 1
+print(isinstance(Both(), RP), isinstance(OnlyM(), RP),
+      isinstance(NoneM(), RP), isinstance(Dyn(), RP))
+print(issubclass(Both, RP), issubclass(OnlyM, RP),
+      issubclass(NoneM, RP), issubclass(Both, Protocol))
+class Impl(RP):
+    m = None
+    def n(self): pass
+print(isinstance(Impl(), RP), issubclass(Impl, RP),
+      Impl._is_protocol)
+print(isinstance(Both(), (int, RP)), isinstance(Both(), RP | int),
+      isinstance(1, RP | int))
+match Both():
+    case RP():
+        print('match rp')
+    case _:
+        print('no match')
+""",
+    """
+from typing import Protocol, runtime_checkable
+class C: pass
+@runtime_checkable
+class RP(Protocol):
+    def m(self): ...
+class SubP(RP, Protocol):
+    x: C
+    def n(self): ...
+print(sorted(SubP.__protocol_attrs__), SubP._is_runtime_protocol)
+class Impl:
+    x = C()
+    def m(self): pass
+    def n(self): pass
+class Partial:
+    def m(self): pass
+    def n(self): pass
+print(isinstance(Impl(), SubP), isinstance(Partial(), SubP))
+@runtime_checkable
+class DP(Protocol):
+    x: int
+class HasX:
+    def __init__(self):
+        self.x = 3
+class NoneX:
+    x = None
+print(isinstance(HasX(), DP), isinstance(NoneX(), DP),
+      isinstance(object(), DP))
+@runtime_checkable
+class Empty(Protocol):
+    pass
+print(isinstance(object(), Empty), issubclass(int, Empty))
+try:
+    @runtime_checkable
+    class Plain:
+        pass
+except TypeError as e:
+    print(type(e).__name__, e)
+try:
+    class Bad(dict, Protocol):
+        pass
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
+    """
+from typing import Protocol, runtime_checkable, Generic, TypeVar
+T = TypeVar('T')
+@runtime_checkable
+class GP(Protocol[T]):
+    def get(self) -> T: ...
+class Impl:
+    def get(self):
+        return 1
+print(isinstance(Impl(), GP), issubclass(Impl, GP),
+      sorted(GP.__protocol_attrs__))
+try:
+    print(isinstance(Impl(), GP[int]))
+except TypeError as e:
+    print(type(e).__name__, e)
+class ImplGP(GP[int]):
+    def get(self):
+        return 2
+print(isinstance(ImplGP(), GP), ImplGP().get(), ImplGP.__mro__)
+@runtime_checkable
+class PP[T](Protocol):
+    def get(self) -> T: ...
+print(PP.__parameters__, isinstance(Impl(), PP))
+import io
+@runtime_checkable
+class Reader(Protocol):
+    def read(self): ...
+print(isinstance(io.StringIO(), Reader),
+      issubclass(io.StringIO, Reader))
+@runtime_checkable
+class Appender(Protocol):
+    def append(self, item): ...
+class MyList(list):
+    pass
+print(isinstance(MyList(), Appender),
+      issubclass(MyList, Appender))
+""",
+    """
+from typing import Protocol, runtime_checkable
+class C: pass
+@runtime_checkable
+class CMP(Protocol):
+    @classmethod
+    def make(cls): ...
+    @property
+    def val(self): ...
+print(sorted(CMP.__protocol_attrs__),
+      sorted(CMP.__non_callable_proto_members__))
+class Impl:
+    @classmethod
+    def make(cls):
+        return 1
+    @property
+    def val(self):
+        return 2
+print(isinstance(Impl(), CMP), isinstance(Impl, CMP))
+@runtime_checkable
+class SizedP(Protocol):
+    def __len__(self): ...
+class MyLen:
+    def __len__(self):
+        return 3
+print(isinstance(MyLen(), SizedP), issubclass(MyLen, SizedP),
+      isinstance([1], SizedP))
+import typing
+class P2(Protocol):
+    x: C
+    def m(self, a: C) -> C: ...
+print(typing.get_type_hints(P2), P2._is_protocol,
+      typing.get_origin(P2), typing.get_args(P2))
+print(runtime_checkable(CMP) is CMP)
+""",
+    """
+from typing import TypedDict, Protocol, runtime_checkable
+class C: pass
+class TD(TypedDict):
+    a: C
+@runtime_checkable
+class RP(Protocol):
+    def m(self): ...
+class Impl:
+    def m(self): pass
+print(isinstance(Impl(), RP | int), isinstance(1, int | TD))
+for make in (lambda: isinstance({}, TD | int),
+             lambda: issubclass(Impl, TD),
+             lambda: issubclass(TD, RP)):
+    try:
+        print(make())
+    except TypeError as e:
+        print(type(e).__name__, e)
+print(issubclass(TD, dict), issubclass(RP, Protocol),
+      isinstance(RP, Protocol))
+match {'a': 1}:
+    case dict() as d:
+        print('match dict', d)
+try:
+    match {}:
+        case TD():
+            print('match td')
+except TypeError as e:
+    print(type(e).__name__, e)
+""",
 ]
 
 
