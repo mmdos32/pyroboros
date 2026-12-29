@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.43.0
+## What works in v0.44.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -366,6 +366,35 @@ python3 pyroboros.py examples/demo.py
   generator before the first item was asked for), and a
   trailing-comma target unpacks (`a, = [1]`, `for a, in
   [[1]]`, `del a,`)
+- `collections`/`heapq`/`bisect` host-interop edges:
+  subclassing `Counter` works (its plain Python methods
+  used to bind to the wrapper instance, whose `super()`
+  check they fail, so any construction raised `TypeError`;
+  they now bind to the real host value, and an `update`
+  override is what `__init__` and the keyword-count path
+  dispatch to, like CPython). A `defaultdict`/`Counter`
+  subclass's `__missing__` override wins over the
+  factory/`0` default, `defaultdict(list)` reprs as
+  `defaultdict(<class 'list'>, {...})` (the factory used
+  to show as the builtin wrapper it is stored as), and
+  `copy()` of a `deque`/`OrderedDict`/`defaultdict`/
+  `Counter` subclass answers the subclass -- running its
+  `__init__` the way CPython's copy does -- as do
+  `deque` `+`/`*` and `OrderedDict`/`defaultdict` `|`
+  (Counter arithmetic still answers a plain `Counter`,
+  like CPython). Host constructors honour an interpreted
+  `__iter__`/`keys`/`__getitem__` override on their
+  argument (`Counter`/`deque` over a list subclass whose
+  `__iter__` differs, `OrderedDict`/`ChainMap` over a
+  mapping whose `keys`/`__getitem__` differs, a custom
+  exception from a `ChainMap` mapping propagating as
+  itself), `deque`/`Counter` augmented assignment is in
+  place, unbound host methods work on subclass instances
+  (`OrderedDict.copy(od)`, `Counter.copy(c)`,
+  `list.append(lst, x)`), and `heapq.heappush`/
+  `bisect.insort` store the item they were given (an
+  `int` subclass instance stays one, instead of being
+  unwrapped to a plain `int`)
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -812,7 +841,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-445 differential tests: every snippet must print exactly what CPython
+455 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

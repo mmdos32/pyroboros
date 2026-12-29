@@ -9004,6 +9004,230 @@ except MyErr as exc:
 print(list(filter(None, [0, 1, "", "x"])),
       list(map(len, ["a", "bb"])))
 """,
+    # collections/heapq/bisect/array host-interop edges:
+    # subclassing Counter crashed outright (its plain Python
+    # __init__ bound to the wrapper, whose super() check
+    # fails), a defaultdict subclass's __missing__ override
+    # was bypassed by the payload's factory, defaultdict
+    # reprs leaked the builtin wrapper a factory is stored
+    # as, host constructors iterated a payload instead of
+    # an __iter__/keys override, subclass copy/+/*/| lost
+    # the subclass type, and heapq/bisect stored a plain
+    # int where an int subclass instance was pushed.
+    """
+from collections import Counter
+class MC(Counter):
+    def __missing__(self, key):
+        return 99
+c = MC("aab", c=1)
+print(c, c.most_common(), c.total(), list(c.elements()))
+print(c["a"], c["z"], "z" in c)
+print(type(c.copy()).__name__, c.copy())
+print(c + Counter(a=1), type(c + Counter()).__name__)
+print(+c, type(+c).__name__, -MC(a=1))
+c.update("a")
+c.subtract(Counter(b=5))
+print(c)
+print(MC(), MC({"x": 3}), MC(x=3))
+""",
+    """
+from collections import Counter
+class MC(Counter):
+    def update(self, iterable=None, **kwds):
+        print("update", iterable, kwds)
+        super().update(iterable, **kwds)
+c = MC("aab", c=1)
+print(c)
+c.update("a", d=2)
+print(c)
+class Tagged(Counter):
+    def __init__(self, *args, **kwds):
+        super().__init__(*args, **kwds)
+        self.tag = "t"
+t = Tagged(a=2)
+print(t, t.tag, type(t.copy()).__name__, t.copy().tag)
+""",
+    """
+from collections import defaultdict
+class DD(defaultdict):
+    def __missing__(self, key):
+        print("missing", key)
+        return self.default_factory()
+dd = DD(list, a=[1])
+print(dd["a"], dd["z"], dd)
+print(dd.get("q"), "q" in dd)
+print(defaultdict(list), [defaultdict(int)],
+      {"d": defaultdict(set)})
+print(str(defaultdict(dict)), format(defaultdict(list)))
+d = defaultdict(list)
+d["self"] = d
+print(repr(d))
+class Fac:
+    def __call__(self):
+        return [42]
+fac = Fac()
+print(defaultdict(fac)["x"],
+      defaultdict(fac).default_factory is fac)
+try:
+    defaultdict(5)
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+from collections import deque, OrderedDict, defaultdict
+class D(deque): pass
+class OD(OrderedDict): pass
+class DD(defaultdict): pass
+d = D([1, 2])
+print(type(d.copy()).__name__, type(d + D([3])).__name__,
+      type(d * 2).__name__, type(2 * d).__name__, d + D([3]))
+print(type(deque([0]) + d).__name__)
+od = OD(a=1)
+print(type(od.copy()).__name__, type(od | {"b": 2}).__name__,
+      type({"b": 2} | od).__name__, od | {"b": 2})
+dd = DD(list, a=[1])
+print(type(dd.copy()).__name__,
+      type(dd | {"b": [2]}).__name__, dd.copy())
+e = d
+d += [3, 4]
+print(d, e, d is e)
+d *= 2
+print(d, d is e)
+plain = deque([1])
+alias = plain
+plain += [2]
+print(plain, plain is alias)
+""",
+    """
+from collections import Counter, deque, OrderedDict, ChainMap
+class Weird(list):
+    def __iter__(self):
+        return iter([10, 20, 20])
+w = Weird([1, 2])
+print(list(w), Counter(w), deque(w), set(w))
+class WM(dict):
+    def keys(self):
+        return ["x"]
+    def __getitem__(self, key):
+        return 99
+m = WM(a=5)
+print(dict(m), OrderedDict(m), Counter(m))
+class Boom(Exception): pass
+class BadMap(dict):
+    def __getitem__(self, key):
+        raise Boom("bad")
+try:
+    print(ChainMap(BadMap(), {"a": 1})["a"])
+except Boom as exc:
+    print("boom", exc)
+print(ChainMap({"a": 1}, {"b": 2})["b"])
+""",
+    """
+import heapq, bisect
+class MyInt(int): pass
+h = []
+heapq.heappush(h, MyInt(3))
+heapq.heappush(h, MyInt(1))
+print(h, [type(x).__name__ for x in h])
+print(heapq.heappop(h), type(heapq.heappop(h)).__name__)
+h = [MyInt(5)]
+print(type(heapq.heapreplace(h, MyInt(1))).__name__,
+      type(h[0]).__name__)
+a = [MyInt(1), MyInt(3)]
+bisect.insort(a, MyInt(2))
+print(a, [type(x).__name__ for x in a])
+print(bisect.bisect_left(a, MyInt(3)),
+      bisect.bisect(a, 2, key=lambda x: x * 10))
+class Item:
+    def __init__(self, p):
+        self.p = p
+    def __lt__(self, other):
+        return self.p < other.p
+    def __repr__(self):
+        return "Item(%d)" % self.p
+print(heapq.nsmallest(2, [Item(3), Item(1), Item(2)]))
+print(list(heapq.merge([1, 3], [2, 4], key=lambda x: -x)))
+""",
+    """
+from collections import OrderedDict, deque, Counter
+class OD(OrderedDict): pass
+od = OD(a=1)
+print(OrderedDict.copy(od), type(OrderedDict.copy(od)).__name__)
+print(OD.copy(od), type(OD.copy(od)).__name__)
+class D(deque): pass
+d = D([1])
+deque.append(d, 2)
+print(d, type(deque.copy(d)).__name__)
+class L(list): pass
+lst = L([1])
+list.append(lst, 2)
+print(lst, list.copy(lst), type(list.copy(lst)).__name__)
+print(dict.get(od, "a"), list.__name__, list.__class__)
+print(repr(OrderedDict.copy), repr(list.append))
+class MC(Counter): pass
+c = MC(a=2)
+print(Counter.copy(c), type(Counter.copy(c)).__name__)
+print(Counter.most_common(c), Counter.total(c))
+""",
+    """
+from collections import deque, Counter
+class D(deque):
+    def __iter__(self):
+        return iter([99])
+print(repr(D([1, 2], maxlen=5)), str(D([1])), [D([1])])
+print(list(D([1, 2]).copy()), D([1, 2]).copy())
+class MC(Counter):
+    def most_common(self, n=None):
+        return [("x", 9)]
+print(repr(MC(a=1)), [MC(a=1)], repr(MC()))
+class Plain(deque): pass
+p = Plain()
+p.append(p)
+print(repr(p))
+""",
+    """
+from array import array
+from collections import UserDict, UserList, UserString
+class WL(list):
+    def __iter__(self):
+        return iter([7, 8])
+print(array("i", WL([1, 2])), UserList(WL([1, 2])))
+class WD(dict):
+    def __getitem__(self, key):
+        return 99
+print(UserDict(WD(a=5)))
+class WS(str):
+    def __iter__(self):
+        return iter("xy")
+print(UserString(WS("ab")))
+class A(array): pass
+a = A("i", [1, 2])
+a.append(3)
+print(a, type(a + a).__name__, a.tolist())
+class MyInt(int): pass
+print(array("i", [MyInt(4)]), array("d", [1, 2.5]))
+""",
+    """
+from collections import deque, OrderedDict, defaultdict
+class D(deque):
+    def __init__(self, *args, **kwds):
+        super().__init__(*args, **kwds)
+        self.tag = "d"
+d = D([1], maxlen=3)
+print(d, d.tag, d.copy(), d.copy().tag, d.copy().maxlen)
+class OD(OrderedDict):
+    def __init__(self, *args, **kwds):
+        super().__init__(*args, **kwds)
+        self.tag = "od"
+od = OD(a=1)
+print(od, od.copy(), od.copy().tag)
+class DD(defaultdict):
+    def __init__(self, *args, **kwds):
+        super().__init__(*args, **kwds)
+        self.tag = "dd"
+dd = DD(list, a=[1])
+print(dd, dd.copy(), dd.copy().tag, dd.copy()["z"])
+""",
 ]
 
 

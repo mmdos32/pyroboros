@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.43.0"
+VERSION = "0.44.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -8356,11 +8356,42 @@ class _HostUnboundMethod:
         if self.name.startswith("__") and \
                 self.name.endswith("__"):
             args = tuple(_unwrap(arg) for arg in args)
-        return self.raw.__get__(target, self.owner)(*args, **kwargs)
+        result = self.raw.__get__(
+            target, self.owner)(*args, **kwargs)
+        if payload is not _MISSING and \
+                isinstance(instance, PyInstance):
+            host_base = instance.cls._host_base
+            preserving = host_base is not None and (
+                host_base.__module__,
+                host_base.__qualname__) in (
+                    ("collections", "Counter"),
+                    ("collections", "deque"),
+                    ("collections", "OrderedDict"),
+                    ("collections", "defaultdict"))
+            if preserving and self.name in (
+                    "copy", "__add__", "__mul__", "__rmul__",
+                    "__or__", "__ror__") and \
+                    type(result) is host_base and not (
+                        self.name != "copy" and
+                        host_base.__qualname__ == "Counter"):
+                wrapped = PyInstance(instance.cls)
+                wrapped.host_value = result
+                return wrapped
+            if self.name in ("__repr__", "__str__") and \
+                    isinstance(result, str):
+                if isinstance(payload,
+                              collections.defaultdict):
+                    return _defaultdict_host_text(
+                        payload, instance.cls.name)
+                return _payload_text(instance, result)
+        return result
 
     def __repr__(self):
+        owner = self.owner.__name__
+        if self.owner.__module__ != "builtins":
+            owner = self.owner.__module__ + "." + owner
         return "<method %r of %r objects>" % (
-            self.name, self.owner.__name__)
+            self.name, owner)
 
 
 def _class_display_name(cls):
@@ -9473,6 +9504,77 @@ def _unwrap(value):
     return value if payload is _MISSING else payload
 
 
+# The plain Python functions a solid host base carries in its
+# own MRO (collections.Counter.__init__/most_common/__repr__,
+# fractions.Fraction.__eq__, ...), cached per host base.
+_HOST_BASE_FUNCTIONS = {}
+
+
+def _is_host_base_function(cls, value):
+    """True when value is a plain Python function defined by
+    cls's solid host base (or one of its ancestors): the
+    function expects a real instance of that host type as
+    self -- Counter.__init__ calls super().__init__(), which
+    rejects the PyInstance wrapper -- so it binds to the
+    payload instead.  A mixin function from a plain host base
+    outside the solid base's MRO (collections.abc Mapping.get
+    on a dict subclass) is not one of these and keeps binding
+    to the interpreted instance, whose attributes it reads."""
+    if not isinstance(value, types.FunctionType):
+        return False
+    host_base = cls._host_base
+    if host_base is None:
+        return False
+    functions = _HOST_BASE_FUNCTIONS.get(host_base)
+    if functions is None:
+        functions = set()
+        for owner in host_base.__mro__:
+            for item in owner.__dict__.values():
+                if isinstance(item, types.FunctionType):
+                    functions.add(id(item))
+        _HOST_BASE_FUNCTIONS[host_base] = functions
+    return id(value) in functions
+
+
+def _interpreted_overrides(cls, names):
+    """The subset of names an interpreted class in cls's MRO
+    defines itself (a host base's own version does not count)."""
+    found = set()
+    for entry in cls.mro():
+        for name in names:
+            if name in entry.namespace:
+                found.add(name)
+    return found
+
+
+_HOST_REPR_ACTIVE = threading.local()
+
+
+def _defaultdict_host_text(payload, name):
+    """defaultdict(<factory>, {...}) at the host boundary,
+    where no interpreter is at hand to repr the factory: a
+    builtin wrapper factory (list, int, ...) shows as the
+    class CPython shows, not <function list at 0x...>."""
+    factory = payload.default_factory
+    resolved = _resolve_type(factory)
+    if resolved is not factory:
+        factory_text = "<class '%s'>" % resolved.__name__
+    else:
+        factory_text = repr(factory)
+    active = getattr(_HOST_REPR_ACTIVE, "ids", None)
+    if active is None:
+        active = set()
+        _HOST_REPR_ACTIVE.ids = active
+    if id(payload) in active:
+        return "%s(%s, {...})" % (name, factory_text)
+    active.add(id(payload))
+    try:
+        return "%s(%s, %r)" % (name, factory_text,
+                               dict(payload))
+    finally:
+        active.discard(id(payload))
+
+
 def _call_bound_dunder(value, args, kwargs=None):
     """Call the bound form a descriptor returned for a dunder.
     Interpreted callables go through call_value directly, not
@@ -9559,6 +9661,13 @@ def _call_instance_dunder(instance, method, args,
                                         None)
     if isinstance(method, _GeneratedMethod):
         return method.func(instance, *args, **(kwargs or {}))
+    if _is_host_base_function(instance.cls, method) and \
+            instance.host_value is not _MISSING:
+        # A plain Python method of the solid host base
+        # (Counter.__init__/__repr__/most_common, ...): self
+        # is the payload, the real host instance it expects.
+        return method(instance.host_value, *args,
+                      **(kwargs or {}))
     if isinstance(method, _BoundClassMethod):
         return method.interp.call_value(
             method.func, [method.cls] + list(args), kwargs or {},
@@ -10119,12 +10228,26 @@ class PyInstance:
     def __repr__(self):
         method = self.cls.find("__repr__")
         if method is not _MISSING:
+            if _is_host_base_function(self.cls, method) and \
+                    _interpreted_overrides(
+                        self.cls, ("most_common",)):
+                # Counter.__repr__ through the subclass's
+                # most_common override, like CPython.
+                if not self.host_value:
+                    return self.cls.name + "()"
+                most_common = self.cls.find("most_common")
+                pairs = _host_call(
+                    _call_instance_dunder, self, most_common,
+                    ())
+                return "%s(%r)" % (self.cls.name, dict(pairs))
             result = _host_call(_call_instance_dunder, self,
                                 method, ())
             if not isinstance(result, str):
                 raise TypeError(
                     "__repr__ returned non-string (type %s)"
                     % type(result).__name__)
+            if _is_host_base_function(self.cls, method):
+                return _payload_text(self, result)
             return result
         if self.host_value is not _MISSING:
             if type(self.host_value) in (list, tuple, dict):
@@ -10132,6 +10255,35 @@ class PyInstance:
                 # __repr__ the host container repr now reaches
                 # through this slot.
                 return repr(self.host_value)
+            if isinstance(self.host_value,
+                          collections.defaultdict):
+                return _defaultdict_host_text(
+                    self.host_value, self.cls.name)
+            if isinstance(self.host_value,
+                          collections.deque) and \
+                    _interpreted_overrides(
+                        self.cls, ("__iter__",)):
+                # The host deque repr iterates the payload;
+                # CPython's iterates the subclass instance.
+                suffix = ""
+                if self.host_value.maxlen is not None:
+                    suffix = ", maxlen=%r" % (
+                        self.host_value.maxlen,)
+                active = getattr(_HOST_REPR_ACTIVE, "ids",
+                                 None)
+                if active is None:
+                    active = set()
+                    _HOST_REPR_ACTIVE.ids = active
+                if id(self) in active:
+                    return "%s([[...]]%s)" % (
+                        self.cls.name, suffix)
+                active.add(id(self))
+                try:
+                    items = [repr(item) for item in self]
+                finally:
+                    active.discard(id(self))
+                return "%s([%s]%s)" % (
+                    self.cls.name, ", ".join(items), suffix)
             return _payload_text(self, repr(self.host_value))
         if _is_group_value(self):
             return "%s(%r, [%s])" % (
@@ -10154,6 +10306,8 @@ class PyInstance:
                 raise TypeError(
                     "__str__ returned non-string (type %s)"
                     % type(result).__name__)
+            if _is_host_base_function(self.cls, method):
+                return _payload_text(self, result)
             return result
         if _is_group_value(self):
             count = len(_group_exceptions(self))
@@ -10172,7 +10326,16 @@ class PyInstance:
                 return self.host_value
             if self.cls.find("__repr__") is not _MISSING:
                 return repr(self)
-            return str(self.host_value)
+            if isinstance(self.host_value,
+                          collections.defaultdict):
+                return _defaultdict_host_text(
+                    self.host_value, self.cls.name)
+            if isinstance(self.host_value,
+                          collections.deque) and \
+                    _interpreted_overrides(
+                        self.cls, ("__iter__",)):
+                return repr(self)
+            return _payload_text(self, str(self.host_value))
         return repr(self)
 
 
@@ -10254,15 +10417,23 @@ class PyInstance:
             return result
         payload = _payload(self)
         if payload is not _MISSING:
-            try:
-                return payload[_host_index_key(payload, key)]
-            except KeyError:
-                missing = self.cls.find("__missing__")
-                if missing is not _MISSING and \
-                        isinstance(payload, dict):
+            missing = self.cls.find("__missing__")
+            if missing is not _MISSING and \
+                    isinstance(payload, dict):
+                # dict.get bypasses the payload's own
+                # __missing__ (defaultdict's factory,
+                # Counter's 0; dict.__getitem__ would still
+                # invoke it through the subscript slot), so
+                # an interpreted override is the one that
+                # runs, like CPython.
+                result = dict.get(
+                    payload, _host_index_key(payload, key),
+                    _MISSING)
+                if result is _MISSING:
                     return _host_call(_call_instance_dunder,
                                       self, missing, (key,))
-                raise
+                return result
+            return payload[_host_index_key(payload, key)]
         raise TypeError("%r object is not subscriptable"
                         % self.cls.name)
 
@@ -15539,6 +15710,96 @@ class Interpreter:
             self._tls.in_async = outer_async
         return None
 
+    # Host constructors that consume an iterable/mapping
+    # argument, and which position it is in: an interpreted
+    # __iter__/keys/__getitem__ override on that argument is
+    # what CPython's constructor would run, so the instance
+    # itself (not its payload) is handed over and the host
+    # protocol slots dispatch to the override.
+    _ITERABLE_CTOR_ARGS = {
+        ("collections", "Counter"): (0,),
+        ("collections", "deque"): (0,),
+        ("collections", "OrderedDict"): (0,),
+        ("collections", "defaultdict"): (1,),
+        ("collections", "UserDict"): (0,),
+        ("collections", "UserList"): (0,),
+        ("collections", "UserString"): (0,),
+        ("array", "array"): (1,),
+    }
+
+    def _unwrap_host_call_args(self, func, args):
+        """Arguments for a host type constructor or module
+        builtin: payloads, except where unwrapping would
+        bypass an interpreted override CPython would run
+        (Counter/deque over a list subclass whose __iter__
+        differs, OrderedDict/ChainMap over a mapping whose
+        keys/__getitem__ differs) or lose the identity of an
+        item heapq/bisect stores (heappush(h, MyInt(3))
+        stores the MyInt, not a plain int)."""
+        if isinstance(func, type):
+            key = (func.__module__, func.__qualname__)
+            positions = self._ITERABLE_CTOR_ARGS.get(key, ())
+            result = []
+            for index, arg in enumerate(args):
+                if not isinstance(arg, PyInstance) or \
+                        arg.host_value is _MISSING:
+                    result.append(arg)
+                    continue
+                payload = arg.host_value
+                if key == ("collections", "defaultdict") and \
+                        index == 0:
+                    # The factory is stored as given; a
+                    # callable instance keeps its identity.
+                    result.append(
+                        arg if _interpreted_overrides(
+                            arg.cls, ("__call__",))
+                        else payload)
+                    continue
+                if key == ("collections", "ChainMap"):
+                    if _interpreted_overrides(arg.cls, (
+                            "__iter__", "keys", "__getitem__",
+                            "__len__", "__contains__")):
+                        result.append(arg)
+                        continue
+                elif index in positions:
+                    overrides = _interpreted_overrides(
+                        arg.cls, ("__iter__", "keys",
+                                  "__getitem__"))
+                    if key in (("collections", "OrderedDict"),
+                               ("collections", "UserDict")) \
+                            and overrides & {
+                                "keys", "__getitem__"}:
+                        result.append(arg)
+                        continue
+                    if "__iter__" in overrides and not (
+                            isinstance(payload, dict) and
+                            issubclass(func, dict)) and not (
+                            key == ("array", "array") and
+                            isinstance(payload, (list, tuple))):
+                        # array('i', list_subclass) copies the
+                        # underlying list in CPython, __iter__
+                        # override and all.
+                        # A dict subclass argument to a dict
+                        # constructor is copied from the
+                        # underlying dict in CPython (the
+                        # mapping fast path), __iter__ and
+                        # all; every other iterable argument
+                        # is iterated through the override.
+                        result.append(arg)
+                        continue
+                result.append(payload)
+            return result
+        name = getattr(func, "__name__", None)
+        module = getattr(func, "__module__", None)
+        if module in ("_heapq", "heapq") and name in (
+                "heappush", "heapreplace", "heappushpop",
+                "_heapreplace_max") or \
+                module in ("_bisect", "bisect") and name in (
+                    "insort", "insort_left", "insort_right"):
+            return [_unwrap(arg) if index != 1 else arg
+                    for index, arg in enumerate(args)]
+        return [_unwrap(arg) for arg in args]
+
     def call_value(self, func, args, kwargs, node):
         if isinstance(func, PyFunction):
             return self.call_function(func, args, kwargs, node)
@@ -15604,11 +15865,17 @@ class Interpreter:
                 # real int/list/... .  Bound methods are not
                 # unwrapped: list.append(MyInt) stores the
                 # subclass instance itself, like CPython.
-                args = [_unwrap(arg) for arg in args]
+                # _unwrap_host_call_args keeps the instance
+                # itself where unwrapping would bypass an
+                # interpreted override or lose a stored
+                # item's identity.
+                args = self._unwrap_host_call_args(func, args)
                 if not (isinstance(func, type) and
                         issubclass(func, dict)):
-                    kwargs = {key: _unwrap(value)
-                              for key, value in kwargs.items()}
+                    kwargs = {
+                        key: value if key == "key" else
+                        _unwrap(value)
+                        for key, value in kwargs.items()}
             # Profile 'c_call' for host callables (builtin
             # functions and methods, library functions); type
             # constructors report none, like CPython, and an
@@ -15790,9 +16057,32 @@ class Interpreter:
                         "value", args[0] if args else None)
                 break
         init = instance.cls.lookup("__init__")
-        if init is not None:
-            result = self.call_value(self.bind_maybe(init, instance), args,
-                                     kwargs, node)
+        if init is not None and _is_host_base_function(
+                cls, init) and host_base is not None and (
+                    host_base.__module__,
+                    host_base.__qualname__) == (
+                        "collections", "Counter") and \
+                _interpreted_overrides(cls, ("update",)) and \
+                len(args) <= 1:
+            # Counter.__init__ is super().__init__() plus
+            # self.update(...): the subclass's update
+            # override runs, with the arguments as given.
+            self.call_value(
+                self.get_attr(instance, "update", node),
+                list(args), kwargs, node)
+        elif init is not None:
+            init_args = args
+            if _is_host_base_function(cls, init):
+                # The host base's own __init__ (Counter's)
+                # receives constructor arguments the way the
+                # host constructor would: a mapping argument
+                # as its payload, an __iter__ override as
+                # the instance itself.
+                init_args = self._unwrap_host_call_args(
+                    host_base, args)
+            result = self.call_value(
+                self.bind_maybe(init, instance), init_args,
+                kwargs, node)
             if result is not None:
                 self.error("TypeError: __init__() should return None", node)
         elif host_base is not None and \
@@ -15812,8 +16102,10 @@ class Interpreter:
         """Arguments for a host type's __new__/__init__: payload
         instances become their payload (MyInt(MyInt(5)),
         MyList(MyList([1]))), except dict keyword values,
-        which are stored as the objects they are."""
-        host_args = [_unwrap(arg) for arg in args]
+        which are stored as the objects they are, and the
+        iterable/mapping arguments _unwrap_host_call_args
+        keeps as the instance itself."""
+        host_args = self._unwrap_host_call_args(host_base, args)
         if issubclass(host_base, dict):
             host_kwargs = dict(kwargs)
         else:
@@ -15859,6 +16151,15 @@ class Interpreter:
         if isinstance(value, _ClassMethod):
             return _BoundClassMethod(self, value.func, instance.cls)
         if isinstance(value, types.FunctionType):
+            if _is_host_base_function(instance.cls, value) and \
+                    instance.host_value is not _MISSING:
+                # A plain Python method of the solid host base
+                # (Counter.__init__/most_common/__repr__, ...):
+                # it expects a real instance of that type --
+                # Counter.__init__'s super().__init__() rejects
+                # the wrapper -- so it binds to the payload.
+                return types.MethodType(value,
+                                        instance.host_value)
             # A plain host function inherited from a host base
             # (an ABC mixin, a library base class) binds like a
             # function defined in the class body.
@@ -15998,8 +16299,7 @@ class Interpreter:
                 except _Raise:
                     raise
                 except Exception as exc:
-                    self._note_raised(exc)
-                    raise _Raise(exc)
+                    self._raise_from_host(exc)
             self.error("TypeError: %r object does not support "
                        "item deletion" % obj.cls.name, node)
         else:
@@ -16008,8 +16308,7 @@ class Interpreter:
             except _Raise:
                 raise
             except Exception as exc:
-                self._note_raised(exc)
-                raise _Raise(exc)
+                self._raise_from_host(exc)
 
     def lookup_name(self, name, env, node):
         # CPython scoping: locals are decided for the whole body, a
@@ -16553,6 +16852,7 @@ class Interpreter:
         # like CPython).
         left_name = self._operand_type_name(left)
         right_name = self._operand_type_name(right)
+        orig_left, orig_right = left, right
         if op == "%" and isinstance(left, (str, bytes)):
             def format_arg(value):
                 if isinstance(value, PyInstance) and (
@@ -16573,31 +16873,33 @@ class Interpreter:
             right = _unwrap(right)
         try:
             if op == "+":
-                return left + right
-            if op == "-":
-                return left - right
-            if op == "*":
-                return left * right
-            if op == "@":
-                return left @ right
-            if op == "/":
-                return left / right
-            if op == "//":
-                return left // right
-            if op == "%":
-                return left % right
-            if op == "**":
-                return left ** right
-            if op == "<<":
-                return left << right
-            if op == ">>":
-                return left >> right
-            if op == "&":
-                return left & right
-            if op == "|":
-                return left | right
-            if op == "^":
-                return left ^ right
+                result = left + right
+            elif op == "-":
+                result = left - right
+            elif op == "*":
+                result = left * right
+            elif op == "@":
+                result = left @ right
+            elif op == "/":
+                result = left / right
+            elif op == "//":
+                result = left // right
+            elif op == "%":
+                result = left % right
+            elif op == "**":
+                result = left ** right
+            elif op == "<<":
+                result = left << right
+            elif op == ">>":
+                result = left >> right
+            elif op == "&":
+                result = left & right
+            elif op == "|":
+                result = left | right
+            elif op == "^":
+                result = left ^ right
+            else:
+                self.error("unsupported operator %r" % op, node)
         except _Raise:
             # Set/dict arithmetic hashing or comparing an
             # interpreted element whose dunder raised.
@@ -16612,7 +16914,22 @@ class Interpreter:
                     "unsupported operand type(s) for %s: %r "
                     "and %r" % (op, left_name, right_name)))
             raise _Raise(exc)
-        self.error("unsupported operator %r" % op, node)
+        if op in ("+", "*", "|"):
+            # deque +/* and OrderedDict/defaultdict | build
+            # type(self)(...): a subclass operand's result is
+            # a subclass instance, like CPython (the left
+            # operand wins when both are subclasses).
+            operands = (orig_left,) if op == "+" else \
+                (orig_left, orig_right)
+            for operand in operands:
+                if isinstance(operand, PyInstance) and \
+                        self._preserves_subclass(
+                            operand.cls, binary=True) and \
+                        type(result) is \
+                        operand.cls._host_base:
+                    return self._wrap_payload_result(
+                        operand.cls, result)
+        return result
 
     def augmented(self, op, current, value, node):
         # Keep list/dict/set augmented assignment in-place so
@@ -16625,8 +16942,33 @@ class Interpreter:
                     self.bind_maybe(method, current), [value], {},
                     node)
                 if result is not NotImplemented:
+                    if result is current.host_value and \
+                            _is_host_base_function(
+                                current.cls, method):
+                        # Counter.__iadd__ and friends mutate
+                        # the payload and return it; the
+                        # augmented assignment keeps the
+                        # subclass instance's identity.
+                        return current
                     return result
             payload = _payload(current)
+            if payload is not _MISSING and isinstance(
+                    payload, collections.deque) and \
+                    op in ("+", "*"):
+                # deque.__iadd__ extends from any iterable
+                # (unlike deque + deque) and __imul__ repeats
+                # in place, identity kept like CPython.
+                try:
+                    if op == "+":
+                        payload.extend(
+                            self.iterate(value, node))
+                    else:
+                        payload *= _unwrap(value)
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    self._raise_from_host(exc)
+                return current
             if payload is not _MISSING and isinstance(
                     payload, (list, dict, set, bytearray)):
                 # A mutable host-type subclass mutates its
@@ -16677,6 +17019,13 @@ class Interpreter:
                 return current
             if op == "*" and isinstance(current, list):
                 current *= _unwrap(value)
+                return current
+            if isinstance(current, collections.deque) and \
+                    op in ("+", "*"):
+                if op == "+":
+                    current.extend(self.iterate(value, node))
+                else:
+                    current *= _unwrap(value)
                 return current
             if op == "|" and isinstance(current, dict):
                 current.update(_unwrap(value))
@@ -17669,6 +18018,32 @@ class Interpreter:
                     if isinstance(iterable, PyInstance)
                     else iterable, value)
             return fromkeys
+        resolved = _resolve_type(obj)
+        if resolved is not obj:
+            # A builtin type wrapper (list, dict, int, ...):
+            # attributes are the host type's, so list.append
+            # and dict.get exist unbound, and __name__/
+            # __class__ answer like the type they stand for.
+            try:
+                value = getattr(resolved, name)
+            except AttributeError:
+                self.error(
+                    "AttributeError: type object %r has no "
+                    "attribute %r" % (resolved.__name__, name),
+                    node)
+            raw = None
+            for owner in resolved.__mro__:
+                if name in owner.__dict__:
+                    raw = owner.__dict__[name]
+                    break
+            if type(value).__name__ in (
+                    "method_descriptor", "wrapper_descriptor"):
+                return _HostUnboundMethod(value, resolved, name)
+            if isinstance(value, types.FunctionType) and \
+                    not isinstance(raw, (staticmethod,
+                                         classmethod)):
+                return self._host_base_unbound(name, value)
+            return value
         if name == "__class__":
             if isinstance(obj, frame):
                 return types.FrameType
@@ -17804,7 +18179,7 @@ class Interpreter:
                         % (origin.__name__, name), node)
                 self.error("AttributeError: %s" % name, node)
         try:
-            return getattr(obj, name)
+            value = getattr(obj, name)
         except _Raise:
             raise
         except AttributeError:
@@ -17813,6 +18188,20 @@ class Interpreter:
         except Exception as exc:
             self._note_raised(exc)
             raise _Raise(exc)
+        if isinstance(obj, type) and \
+                isinstance(value, types.FunctionType):
+            # An unbound plain Python method of a host type
+            # (Counter.copy(c)): a payload instance argument
+            # must reach it as its payload.
+            return self._host_base_unbound(name, value)
+        if isinstance(obj, type) and type(value).__name__ in (
+                "method_descriptor", "wrapper_descriptor"):
+            # An unbound C method of a host type
+            # (OrderedDict.copy(od), deque.append(d, x)): the
+            # descriptor rejects the wrapper, so a payload
+            # instance argument is replaced by its payload.
+            return _HostUnboundMethod(value, obj, name)
+        return value
 
     def _ascii_value(self, value):
         text = self.to_repr(value)
@@ -17933,6 +18322,137 @@ class Interpreter:
             return instance
         return result
 
+    # Host types whose copy() (and, for deque/OrderedDict/
+    # defaultdict, +/*/|) builds type(self)(...), so a
+    # subclass instance's copy is a subclass instance, unlike
+    # list/dict/set copy and Counter arithmetic, which answer
+    # the plain host type even for a subclass.
+    _SUBCLASS_PRESERVING = {
+        ("collections", "Counter"), ("collections", "deque"),
+        ("collections", "OrderedDict"),
+        ("collections", "defaultdict"),
+    }
+
+    def _preserves_subclass(self, cls, binary=False):
+        host_base = cls._host_base
+        if host_base is None:
+            return False
+        key = (host_base.__module__, host_base.__qualname__)
+        if binary:
+            # Counter arithmetic answers a plain Counter even
+            # for a subclass; only deque +/* and
+            # OrderedDict/defaultdict | preserve it.
+            return key in self._SUBCLASS_PRESERVING and \
+                key != ("collections", "Counter")
+        return key in self._SUBCLASS_PRESERVING
+
+    def _subclass_copy(self, obj):
+        """copy() of a deque/OrderedDict/defaultdict/Counter
+        subclass that defines __init__: CPython's copy builds
+        the subclass instance through __init__ (Counter and
+        deque pass the original, OrderedDict passes nothing
+        and then copies the items in, defaultdict passes the
+        factory and the original), so attributes __init__
+        sets are present on the copy.  None when there is no
+        interpreted __init__ to run."""
+        if not _interpreted_overrides(obj.cls, ("__init__",)):
+            return None
+        host_base = obj.cls._host_base
+        key = (host_base.__module__, host_base.__qualname__)
+        payload = obj.host_value
+        if key == ("collections", "OrderedDict"):
+            copied = self.instantiate(obj.cls, [], {}, None)
+            copied.host_value.update(payload)
+            return copied
+        if key == ("collections", "defaultdict"):
+            return self.instantiate(
+                obj.cls, [payload.default_factory, obj], {},
+                None)
+        if key == ("collections", "deque"):
+            copied = self.instantiate(obj.cls, [obj], {}, None)
+            if copied.host_value.maxlen != payload.maxlen:
+                copied.host_value = collections.deque(
+                    copied.host_value,
+                    maxlen=payload.maxlen)
+            return copied
+        if key == ("collections", "Counter"):
+            return self.instantiate(obj.cls, [obj], {}, None)
+        return None
+
+    def _host_base_method(self, obj, name, function):
+        """A plain Python method of the solid host base
+        (Counter.most_common/copy/__repr__, ...) bound to the
+        payload, with the subclass name/type restored on the
+        results CPython builds from type(self)."""
+        payload = obj.host_value
+
+        def method(*args, **kwargs):
+            host_base = obj.cls._host_base
+            if host_base is not None and (
+                    host_base.__module__,
+                    host_base.__qualname__) == (
+                        "collections", "Counter") and \
+                    name in ("__init__", "update", "subtract"):
+                if name == "__init__" and \
+                        _interpreted_overrides(
+                            obj.cls, ("update",)) and \
+                        len(args) <= 1:
+                    # Counter.__init__ is super().__init__()
+                    # plus self.update(...): the subclass's
+                    # update override is the one that runs.
+                    return self.call_value(
+                        self.get_attr(obj, "update", None),
+                        list(args), kwargs, None)
+                args = tuple(self._unwrap_host_call_args(
+                    host_base, list(args)))
+            if name == "copy" and self._preserves_subclass(
+                    obj.cls):
+                copied = self._subclass_copy(obj)
+                if copied is not None:
+                    return copied
+            result = function(payload, *args, **kwargs)
+            if name == "copy" and self._preserves_subclass(
+                    obj.cls):
+                return self._wrap_payload_result(obj.cls, result)
+            if name in ("__repr__", "__str__") and \
+                    isinstance(result, str):
+                return _payload_text(obj, result)
+            return result
+        method.__name__ = name
+        return method
+
+    def _host_base_unbound(self, name, function):
+        """The unbound form (Counter.copy(c), MC.copy(c)):
+        a payload instance argument is replaced by its
+        payload, so self.__class__ inside the host method is
+        the host type, and copy/repr results name the
+        interpreted subclass again, like CPython."""
+
+        def unbound(*args, **kwargs):
+            if args and isinstance(args[0], PyInstance) and \
+                    args[0].host_value is not _MISSING and \
+                    _is_host_base_function(args[0].cls,
+                                           function):
+                obj = args[0]
+                if name == "copy" and \
+                        self._preserves_subclass(obj.cls):
+                    copied = self._subclass_copy(obj)
+                    if copied is not None:
+                        return copied
+                result = function(obj.host_value, *args[1:],
+                                  **kwargs)
+                if name == "copy" and \
+                        self._preserves_subclass(obj.cls):
+                    return self._wrap_payload_result(
+                        obj.cls, result)
+                if name in ("__repr__", "__str__") and \
+                        isinstance(result, str):
+                    return _payload_text(obj, result)
+                return result
+            return function(*args, **kwargs)
+        unbound.__name__ = name
+        return unbound
+
     def _host_bound_attr(self, obj, owner, raw, name, node):
         """Attribute `name` found on host class `owner` in the
         MRO of a payload instance, bound to the payload:
@@ -17949,17 +18469,35 @@ class Interpreter:
                 if not isinstance(payload, str) and \
                         obj.cls.find("__repr__") is not _MISSING:
                     return self.to_repr(obj)
-                if type(payload) in (list, tuple, dict, set,
-                                     frozenset):
+                if type(payload) in (set, frozenset):
+                    if not payload:
+                        return obj.cls.name + "()"
+                    return "%s(%s)" % (
+                        obj.cls.name,
+                        self.container_repr(payload))
+                if type(payload) in (list, tuple, dict):
                     return self.container_repr(payload)
-                return str(payload)
+                if isinstance(payload,
+                              collections.defaultdict):
+                    return self._defaultdict_text(
+                        payload, obj.cls.name)
+                return _payload_text(obj, str(payload))
             return host_str
         if name == "__repr__":
             def host_repr():
-                if type(payload) in (list, tuple, dict, set,
-                                     frozenset):
+                if type(payload) in (set, frozenset):
+                    if not payload:
+                        return obj.cls.name + "()"
+                    return "%s(%s)" % (
+                        obj.cls.name,
+                        self.container_repr(payload))
+                if type(payload) in (list, tuple, dict):
                     return self.container_repr(payload)
-                return repr(payload)
+                if isinstance(payload,
+                              collections.defaultdict):
+                    return self._defaultdict_text(
+                        payload, obj.cls.name)
+                return _payload_text(obj, repr(payload))
             return host_repr
         if name == "__hash__":
             return lambda: hash(payload)
@@ -17979,6 +18517,68 @@ class Interpreter:
                 isinstance(payload, str):
             return self._str_format_method(
                 payload, node, map_only=name == "format_map")
+        if callable(value) and name == "__init__" and (
+                owner.__module__, owner.__qualname__) in \
+                self._ITERABLE_CTOR_ARGS:
+            # super().__init__(...) in a Counter/deque/
+            # OrderedDict/defaultdict subclass receives
+            # constructor arguments the way the host
+            # constructor would.
+            bound = value
+
+            def init_call(*args, **kwargs):
+                if (owner.__module__,
+                        owner.__qualname__) == (
+                            "collections", "Counter") and \
+                        _interpreted_overrides(
+                            obj.cls, ("update",)) and \
+                        len(args) <= 1:
+                    # Counter.__init__ calls self.update:
+                    # the subclass override runs.
+                    return self.call_value(
+                        self.get_attr(obj, "update", node),
+                        list(args), kwargs, node)
+                return bound(
+                    *self._unwrap_host_call_args(owner, args),
+                    **kwargs)
+            return init_call
+        if callable(value) and name in ("update", "subtract") \
+                and (owner.__module__,
+                     owner.__qualname__) == (
+                         "collections", "Counter"):
+            # super().update(...)/subtract(...) in a Counter
+            # subclass: the iterable argument transforms the
+            # way the constructor's would, and the keyword
+            # counts dispatch back through the subclass's
+            # own update/subtract, like CPython's
+            # self.update(kwds) at the end of Counter.update.
+            bound = value
+
+            def update_call(*args, **kwargs):
+                if len(args) > 1:
+                    return bound(*args, **kwargs)
+                result = bound(
+                    *self._unwrap_host_call_args(owner, args))
+                if kwargs and _interpreted_overrides(
+                        obj.cls, (name,)):
+                    return self.call_value(
+                        self.get_attr(obj, name, node),
+                        [kwargs], {}, node)
+                if kwargs:
+                    return bound(None, **kwargs)
+                return result
+            return update_call
+        if callable(value) and name == "copy" and \
+                self._preserves_subclass(obj.cls):
+            bound = value
+
+            def copy_call(*args, **kwargs):
+                copied = self._subclass_copy(obj)
+                if copied is not None:
+                    return copied
+                return self._wrap_payload_result(
+                    obj.cls, bound(*args, **kwargs))
+            return copy_call
         if callable(value) and name in (
                 "__add__", "__radd__", "__sub__", "__rsub__",
                 "__mul__", "__rmul__", "__matmul__", "__rmatmul__",
@@ -17990,6 +18590,19 @@ class Interpreter:
                 "__eq__", "__ne__", "__lt__", "__le__", "__gt__",
                 "__ge__"):
             bound = value
+            if name in ("__add__", "__mul__", "__rmul__",
+                        "__or__", "__ror__") and \
+                    self._preserves_subclass(obj.cls,
+                                             binary=True):
+                # deque +/* and OrderedDict/defaultdict |
+                # build type(self)(...), so the result is a
+                # subclass instance, like CPython.
+                def preserving_call(*args, **kwargs):
+                    return self._wrap_payload_result(
+                        obj.cls, bound(
+                            *[_unwrap(arg) for arg in args],
+                            **kwargs))
+                return preserving_call
             return lambda *args, **kwargs: bound(
                 *[_unwrap(arg) for arg in args], **kwargs)
         if callable(value) and name in ("__getitem__",
@@ -18099,6 +18712,14 @@ class Interpreter:
                 return None
             return add_note
         if class_value is not _MISSING:
+            if _is_host_base_function(obj.cls, class_value) and \
+                    obj.host_value is not _MISSING:
+                # Bind to the payload directly: the descriptor
+                # protocol would bind to the wrapper, and a
+                # method reading self.__class__ (Counter.copy)
+                # would then build a wrapper, not a counter.
+                return self._host_base_method(
+                    obj, name, class_value)
             get = self._descriptor_method(class_value, "__get__")
             if get is not None:
                 return self.call_value(get, [obj, obj.cls], {}, node)
@@ -18191,6 +18812,8 @@ class Interpreter:
                 return _BoundClassMethod(self, value.func, obj)
             if isinstance(value, _Property):
                 return value
+            if _is_host_base_function(obj, value):
+                return self._host_base_unbound(name, value)
             get = self._descriptor_method(value, "__get__")
             if get is not None:
                 return self.call_value(get, [None, obj], {}, node)
@@ -18916,6 +19539,25 @@ class Interpreter:
                     for item in key]
         return _resolve_type(key)
 
+    def _raise_from_host(self, exc):
+        """Re-raise a host exception at the interpreter
+        boundary: an interpreted exception that travelled
+        through host code (a ChainMap mapping's __getitem__
+        raising a custom exception) comes back as itself,
+        not as the travelling wrapper."""
+        self._note_raised(exc)
+        if isinstance(exc, _PyroRaised):
+            wrapped = _Raise(exc.value)
+            wrapped.pyro_frames = exc.pyro_frames
+            raise wrapped
+        original = getattr(exc, "_pyro_original", None)
+        if original is not None:
+            wrapped = _Raise(original)
+            wrapped.pyro_frames = getattr(
+                exc, "pyro_frames", None)
+            raise wrapped
+        raise _Raise(exc)
+
     def get_item(self, obj, key, node):
         if isinstance(obj, PyClass):
             # C[int] goes through __class_getitem__, which CPython
@@ -19049,22 +19691,34 @@ class Interpreter:
                                        {}, node)
             payload = _payload(obj)
             if payload is not _MISSING:
+                missing = obj.cls.lookup("__missing__")
                 try:
+                    if missing is not None and \
+                            isinstance(payload, dict):
+                        # dict.get bypasses the payload's own
+                        # __missing__ (defaultdict's factory,
+                        # Counter's 0; dict.__getitem__ would
+                        # still invoke it through the
+                        # subscript slot), so an interpreted
+                        # override is the one that runs, like
+                        # CPython.
+                        result = dict.get(
+                            payload,
+                            self._index_key(payload, key, node),
+                            _MISSING)
+                        if result is _MISSING:
+                            return self.call_value(
+                                self.bind_maybe(missing, obj),
+                                [key], {}, node)
+                        return result
                     return payload[self._index_key(payload, key,
                                                    node)]
                 except KeyError:
-                    missing = obj.cls.lookup("__missing__")
-                    if missing is not None and \
-                            isinstance(payload, dict):
-                        return self.call_value(
-                            self.bind_maybe(missing, obj), [key],
-                            {}, node)
                     raise _Raise(KeyError(key))
                 except _Raise:
                     raise
                 except Exception as exc:
-                    self._note_raised(exc)
-                    raise _Raise(exc)
+                    self._raise_from_host(exc)
             self.error("TypeError: %r object is not subscriptable"
                        % obj.cls.name, node)
         try:
@@ -19074,8 +19728,7 @@ class Interpreter:
             # __hash__/__eq__ that raised.
             raise
         except Exception as exc:
-            self._note_raised(exc)
-            raise _Raise(exc)
+            self._raise_from_host(exc)
 
     def set_item(self, obj, key, value, node):
         if isinstance(obj, PyInstance):
@@ -19093,8 +19746,7 @@ class Interpreter:
                 except _Raise:
                     raise
                 except Exception as exc:
-                    self._note_raised(exc)
-                    raise _Raise(exc)
+                    self._raise_from_host(exc)
             self.error("TypeError: %r object does not support item "
                        "assignment" % obj.cls.name, node)
         try:
@@ -19102,8 +19754,7 @@ class Interpreter:
         except _Raise:
             raise
         except Exception as exc:
-            self._note_raised(exc)
-            raise _Raise(exc)
+            self._raise_from_host(exc)
 
     def iterate(self, value, node):
         if isinstance(value, PyInstance):
@@ -19148,12 +19799,74 @@ class Interpreter:
             raise _Raise(exc)
 
     # -- string conversion ------------------------------------------------------------
+    def _deque_text(self, obj):
+        """deque subclass repr through its __iter__ override:
+        the host deque repr iterates the payload, where
+        CPython's iterates the subclass instance."""
+        payload = obj.host_value
+        active = getattr(self._tls, "repr_active", None)
+        if active is None:
+            active = set()
+            self._tls.repr_active = active
+        suffix = ""
+        if payload.maxlen is not None:
+            suffix = ", maxlen=%r" % (payload.maxlen,)
+        if id(obj) in active:
+            return "%s([[...]]%s)" % (obj.cls.name, suffix)
+        active.add(id(obj))
+        try:
+            items = [self.to_repr(item)
+                     for item in self.iterate(obj, None)]
+        finally:
+            active.discard(id(obj))
+        return "%s([%s]%s)" % (
+            obj.cls.name, ", ".join(items), suffix)
+
+    def _counter_text(self, obj):
+        """Counter subclass repr through its most_common
+        override, the way CPython's Counter.__repr__ builds
+        it from dict(self.most_common())."""
+        if not obj.host_value:
+            return obj.cls.name + "()"
+        most_common = self.get_attr(obj, "most_common", None)
+        pairs = self.call_value(most_common, [], {}, None)
+        return "%s(%s)" % (
+            obj.cls.name,
+            self.container_repr(self.call_value(
+                self.builtins["dict"], [pairs], {}, None)))
+
+    def _defaultdict_text(self, payload, name):
+        """defaultdict(<factory>, {...}) with the factory
+        repr'd the interpreted way: the host repr shows the
+        builtin wrapper a factory like list is stored as
+        (<function list at 0x...>) where CPython shows
+        <class 'list'>.  A self-reference answers {...} for
+        the inner mapping, like CPython."""
+        active = getattr(self._tls, "repr_active", None)
+        if active is None:
+            active = set()
+            self._tls.repr_active = active
+        factory = self.to_repr(payload.default_factory)
+        if id(payload) in active:
+            return "%s(%s, {...})" % (name, factory)
+        active.add(id(payload))
+        try:
+            return "%s(%s, %s)" % (
+                name, factory,
+                self.container_repr(dict(payload)))
+        finally:
+            active.discard(id(payload))
+
     def to_str(self, value):
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__str__")
             if method is not None:
-                return self.call_value(self.bind_maybe(method, value), [],
-                                       {}, None)
+                result = self.call_value(
+                    self.bind_maybe(method, value), [], {}, None)
+                if _is_host_base_function(value.cls, method) and \
+                        isinstance(result, str):
+                    return _payload_text(value, result)
+                return result
             # BaseException.__str__ (args / group message) wins
             # over a custom __repr__, like CPython; only plain
             # objects fall back to __repr__ for str().
@@ -19176,13 +19889,29 @@ class Interpreter:
                 return payload
             method = value.cls.lookup("__repr__")
             if method is not None:
-                return self.call_value(self.bind_maybe(method, value),
-                                       [], {}, None)
+                if _is_host_base_function(value.cls, method) and \
+                        _interpreted_overrides(
+                            value.cls, ("most_common",)):
+                    return self._counter_text(value)
+                result = self.call_value(
+                    self.bind_maybe(method, value), [], {}, None)
+                if _is_host_base_function(value.cls, method) and \
+                        isinstance(result, str):
+                    return _payload_text(value, result)
+                return result
             if payload is not _MISSING:
+                if isinstance(payload, collections.deque) and \
+                        _interpreted_overrides(
+                            value.cls, ("__iter__",)):
+                    return self._deque_text(value)
                 if type(payload) is set:
                     return self.to_repr(value)
                 if type(payload) in (list, tuple, dict):
                     return self.container_repr(payload)
+                if isinstance(payload,
+                              collections.defaultdict):
+                    return self._defaultdict_text(
+                        payload, value.cls.name)
                 return _payload_text(value, str(payload))
             if value.dict.get("args"):
                 args = value.dict["args"]
@@ -19195,6 +19924,9 @@ class Interpreter:
             return "<function %s>" % value.name
         if type(value) in (list, tuple, dict, set, frozenset):
             return self.container_repr(value)
+        if isinstance(value, collections.defaultdict):
+            return self._defaultdict_text(
+                value, type(value).__name__)
         resolved = _resolve_type(value)
         if resolved is not value:
             return "<class '%s'>" % resolved.__name__
@@ -19204,8 +19936,16 @@ class Interpreter:
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__repr__")
             if method is not None:
-                return self.call_value(self.bind_maybe(method, value), [],
-                                       {}, None)
+                if _is_host_base_function(value.cls, method) and \
+                        _interpreted_overrides(
+                            value.cls, ("most_common",)):
+                    return self._counter_text(value)
+                result = self.call_value(
+                    self.bind_maybe(method, value), [], {}, None)
+                if _is_host_base_function(value.cls, method) and \
+                        isinstance(result, str):
+                    return _payload_text(value, result)
+                return result
             if _is_group_value(value):
                 return "%s(%r, [%s])" % (
                     value.cls.name, _group_message(value),
@@ -19218,6 +19958,10 @@ class Interpreter:
                               value.dict.get("args", ())))
             payload = _payload(value)
             if payload is not _MISSING:
+                if isinstance(payload, collections.deque) and \
+                        _interpreted_overrides(
+                            value.cls, ("__iter__",)):
+                    return self._deque_text(value)
                 if type(payload) is set:
                     # A set subclass reprs with its name.
                     if not payload:
@@ -19227,10 +19971,17 @@ class Interpreter:
                         self.container_repr(payload))
                 if type(payload) in (list, tuple, dict):
                     return self.container_repr(payload)
+                if isinstance(payload,
+                              collections.defaultdict):
+                    return self._defaultdict_text(
+                        payload, value.cls.name)
                 return _payload_text(value, repr(payload))
             return "<%s object>" % value.cls.name
         if type(value) in (list, tuple, dict, set, frozenset):
             return self.container_repr(value)
+        if isinstance(value, collections.defaultdict):
+            return self._defaultdict_text(
+                value, type(value).__name__)
         resolved = _resolve_type(value)
         if resolved is not value:
             return "<class '%s'>" % resolved.__name__
@@ -19271,6 +20022,9 @@ class Interpreter:
                             "to %s.__format__" % value.cls.name)
                     self._note_raised(exc)
                     raise _Raise(exc)
+        if not spec and isinstance(
+                value, collections.defaultdict):
+            return self.to_str(value)
         try:
             return format(value, spec)
         except _Raise:
