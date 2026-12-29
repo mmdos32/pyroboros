@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.42.0"
+VERSION = "0.43.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -616,6 +616,9 @@ class Parser:
                 self.advance()
                 targets = [self.parse_postfix()]
                 while self.accept_op(","):
+                    if self.at_kind("NEWLINE", "SEMI", "EOF",
+                                    "DEDENT"):
+                        break
                     targets.append(self.parse_postfix())
                 return Node("del", tok.line, targets=targets)
             if word == "import":
@@ -645,13 +648,17 @@ class Parser:
         # Expression / assignment.
         first = self.parse_expression()
         targets = [first]
+        saw_comma = False
         while self.at_op(","):
-            # Could be a tuple display or a tuple target.
+            # Could be a tuple display or a tuple target; a
+            # trailing comma alone still makes a one-element
+            # tuple (a, = [1] unpacks, a, displays (a,)).
+            saw_comma = True
             self.advance()
             if self.at_kind("NEWLINE", "SEMI", "EOF", "DEDENT") or self.at_op("="):
                 break
             targets.append(self.parse_expression())
-        if len(targets) > 1:
+        if saw_comma:
             first = Node("tuple", tok.line, elts=targets)
             targets = [first]
         if self.at_op("=", "+=", "-=", "*=", "/=", "//=", "%=", "**=",
@@ -919,11 +926,15 @@ class Parser:
             return self.parse_postfix()
 
         targets = [one_target()]
+        saw_comma = False
         while self.accept_op(","):
+            # A trailing comma still makes a tuple target:
+            # for a, in [[1]] unpacks each item.
+            saw_comma = True
             if self.at_name("in") or self.at_op(")", "]", ":"):
                 break
             targets.append(one_target())
-        if len(targets) == 1:
+        if not saw_comma:
             target = targets[0]
         else:
             target = Node("tuple", targets[0].line, elts=targets)
@@ -19107,7 +19118,7 @@ class Interpreter:
                 # itself, so mutations through the instance
                 # are seen exactly like CPython.
                 try:
-                    return iter(payload)
+                    return _wrap_host_iterator(iter(payload))
                 except TypeError:
                     self.error("TypeError: %r object is not "
                                "iterable" % value.cls.name, node)
@@ -19129,7 +19140,7 @@ class Interpreter:
             self.error("TypeError: %r object is not iterable"
                        % value.cls.name, node)
         try:
-            return iter(value)
+            return _wrap_host_iterator(iter(value))
         except _Raise:
             raise
         except Exception as exc:
@@ -20727,6 +20738,292 @@ class Interpreter:
         env.vars["singledispatchmethod"] = singledispatchmethod
         env.vars["total_ordering"] = total_ordering
         return PyModule("functools", env)
+
+    def _contextlib_module(self):
+        # The host contextlib cannot finish an
+        # asynccontextmanager whose body raised: its
+        # __aexit__ does exc.__traceback__ = traceback with
+        # the traceback object interpreted code handed it,
+        # and a host exception refuses our traceback stand-in
+        # ("__traceback__ must be a traceback or None"), so
+        # the body's exception was replaced by that TypeError.
+        # The sync contextmanager only escaped by accident
+        # (the generator's _Raise wrapper travelled past the
+        # host except clauses), and still diverged for a
+        # StopIteration body (PEP 479's RuntimeError reached
+        # the user instead of the StopIteration), a manual
+        # __exit__ before __enter__, and decorator use with a
+        # custom exception.  `import contextlib` therefore
+        # returns the host module's own namespace with
+        # contextmanager/asynccontextmanager (and their
+        # _GeneratorContextManager classes) replaced by the
+        # implementations below, which follow CPython's
+        # logic but record the traceback through
+        # _set_traceback and unwrap the travelling wrappers.
+        # Everything else (suppress, closing, ExitStack,
+        # AsyncExitStack, redirect_stdout/stderr,
+        # nullcontext, aclosing, chdir, the abstract bases
+        # and ContextDecorator/AsyncContextDecorator) already
+        # works through the host protocol slots and keeps its
+        # host identity.  A local contextlib.py still wins
+        # (checked in import_module).
+        host = importlib.import_module("contextlib")
+        interp = self
+
+        def normalize(typ, value):
+            # The (typ, value) an __exit__/__aexit__ was
+            # called with, as the real exception instance:
+            # interpreted code passes the instance itself (a
+            # PyInstance for a custom exception, a host
+            # instance otherwise), host code (the
+            # ContextDecorator wrapper) passes the travelling
+            # _PyroRaised/_Raise wrapper, and a manual call
+            # may pass a type with value=None, which CPython
+            # instantiates so identity checks work.
+            if isinstance(value, (_Raise, _PyroRaised)):
+                value = value.value
+            if value is None and typ is not None:
+                value = interp.call_value(typ, [], {}, None)
+            return value
+
+        def propagated(exc, value, tb, async_):
+            # True when the exception that came back out of
+            # the generator is the one thrown in (so __exit__
+            # returns False and the with statement re-raises
+            # the original), recording the traceback CPython
+            # records.  A StopIteration/StopAsyncIteration
+            # thrown in comes back as PEP 479's RuntimeError
+            # chained from it; that counts too.
+            if exc is value:
+                _set_traceback(exc, tb)
+                return True
+            if isinstance(exc, RuntimeError) and \
+                    _get_chain(exc, "__cause__") is value and \
+                    (interp.exception_matches(
+                        value, StopIteration) or
+                     (async_ and interp.exception_matches(
+                         value, StopAsyncIteration))):
+                _set_traceback(value, tb)
+                return True
+            return False
+
+        class _GeneratorContextManager(
+                host._GeneratorContextManagerBase,
+                host.AbstractContextManager,
+                host.ContextDecorator):
+            def __enter__(self):
+                # do not keep args and kwds alive
+                # unnecessarily, like CPython
+                del self.args, self.kwds, self.func
+                try:
+                    return next(self.gen)
+                except StopIteration:
+                    raise _Raise(RuntimeError(
+                        "generator didn't yield")) from None
+
+            def __exit__(self, typ, value, tb):
+                if typ is None:
+                    try:
+                        next(self.gen)
+                    except StopIteration:
+                        return False
+                    else:
+                        try:
+                            raise _Raise(RuntimeError(
+                                "generator didn't stop"))
+                        finally:
+                            self.gen.close()
+                value = normalize(typ, value)
+                try:
+                    self.gen.throw(value)
+                except StopIteration as exc:
+                    # Suppress StopIteration unless it is the
+                    # same exception that was passed to
+                    # throw(), like CPython.
+                    return exc is not value
+                except (_Raise, _PyroRaised) as exc:
+                    if propagated(exc.value, value, tb, False):
+                        return False
+                    raise
+                except BaseException as exc:
+                    if propagated(exc, value, tb, False):
+                        return False
+                    raise
+                try:
+                    raise _Raise(RuntimeError(
+                        "generator didn't stop after throw()"))
+                finally:
+                    self.gen.close()
+
+        class _AsyncGeneratorContextManager(
+                host._GeneratorContextManagerBase,
+                host.AbstractAsyncContextManager,
+                host.AsyncContextDecorator):
+            async def __aenter__(self):
+                del self.args, self.kwds, self.func
+                try:
+                    return await anext(self.gen)
+                except StopAsyncIteration:
+                    raise _Raise(RuntimeError(
+                        "generator didn't yield")) from None
+
+            async def __aexit__(self, typ, value, tb):
+                if typ is None:
+                    try:
+                        await anext(self.gen)
+                    except StopAsyncIteration:
+                        return False
+                    else:
+                        try:
+                            raise _Raise(RuntimeError(
+                                "generator didn't stop"))
+                        finally:
+                            await self.gen.aclose()
+                value = normalize(typ, value)
+                try:
+                    await self.gen.athrow(value)
+                except StopAsyncIteration as exc:
+                    return exc is not value
+                except (_Raise, _PyroRaised) as exc:
+                    if propagated(exc.value, value, tb, True):
+                        return False
+                    raise
+                except BaseException as exc:
+                    if propagated(exc, value, tb, True):
+                        return False
+                    raise
+                try:
+                    raise _Raise(RuntimeError(
+                        "generator didn't stop after athrow()"))
+                finally:
+                    await self.gen.aclose()
+
+        _GeneratorContextManager.__module__ = "contextlib"
+        _GeneratorContextManager.__qualname__ = \
+            "_GeneratorContextManager"
+        _AsyncGeneratorContextManager.__module__ = "contextlib"
+        _AsyncGeneratorContextManager.__qualname__ = \
+            "_AsyncGeneratorContextManager"
+
+        def contextmanager(func):
+            @host.wraps(func)
+            def helper(*args, **kwds):
+                return _GeneratorContextManager(func, args, kwds)
+            return helper
+
+        def asynccontextmanager(func):
+            @host.wraps(func)
+            def helper(*args, **kwds):
+                return _AsyncGeneratorContextManager(
+                    func, args, kwds)
+            return helper
+
+        contextmanager.__module__ = "contextlib"
+        contextmanager.__qualname__ = "contextmanager"
+        asynccontextmanager.__module__ = "contextlib"
+        asynccontextmanager.__qualname__ = "asynccontextmanager"
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "contextlib"
+        env.vars["contextmanager"] = contextmanager
+        env.vars["asynccontextmanager"] = asynccontextmanager
+        env.vars["_GeneratorContextManager"] = \
+            _GeneratorContextManager
+        env.vars["_AsyncGeneratorContextManager"] = \
+            _AsyncGeneratorContextManager
+        return PyModule("contextlib", env)
+
+    def _operator_module(self):
+        # The host operator.length_hint cannot see an
+        # interpreted __length_hint__ (there is no host slot
+        # for it: defining one on PyInstance would make every
+        # instance look like it has a hint and lose the
+        # default argument), so it answered 0/the default
+        # where CPython answers the hint, and never validated
+        # the hint's return.  `import operator` therefore
+        # returns the host module's own namespace with
+        # length_hint replaced; everything else (attrgetter,
+        # itemgetter, methodcaller, the arithmetic and
+        # in-place operators, truth/index/contains/countOf/
+        # indexOf, ...) already works through the host
+        # protocol slots and keeps its host identity.  A
+        # local operator.py still wins (checked in
+        # import_module).
+        host = importlib.import_module("operator")
+        interp = self
+
+        def length_hint(*args, **kwargs):
+            if kwargs:
+                raise _Raise(TypeError(
+                    "_operator.length_hint() takes no keyword "
+                    "arguments"))
+            if not args:
+                raise _Raise(TypeError(
+                    "length_hint expected at least 1 argument, "
+                    "got 0"))
+            if len(args) > 2:
+                raise _Raise(TypeError(
+                    "length_hint expected at most 2 arguments, "
+                    "got %d" % len(args)))
+            obj = args[0]
+            default = args[1] if len(args) == 2 else 0
+            if not isinstance(obj, PyInstance):
+                try:
+                    return host.length_hint(obj, default)
+                except _PyroRaised as exc:
+                    wrapped = _Raise(exc.value)
+                    wrapped.pyro_frames = exc.pyro_frames
+                    raise wrapped
+            method = obj.cls.find("__length_hint__")
+            if method is _MISSING:
+                # __len__ (or a payload's length) through the
+                # host slot, like CPython.
+                return host.length_hint(obj, default)
+            # CPython validates the default (through
+            # __index__) before anything else, even when the
+            # hint ends up used.
+            try:
+                default = host.index(_unwrap(default))
+            except _PyroRaised as exc:
+                wrapped = _Raise(exc.value)
+                wrapped.pyro_frames = exc.pyro_frames
+                raise wrapped
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+            # __len__ wins over __length_hint__ when it works;
+            # a __len__ that fails with TypeError (including
+            # returning a non-int) falls through to the hint.
+            # The sentinel default tells that apart from a
+            # real length, which is never negative.
+            sentinel = -987654321
+            length = host.length_hint(obj, sentinel)
+            if length != sentinel:
+                return length
+            result = interp.call_value(
+                interp.bind_maybe(method, obj), [], {}, None)
+            result = _unwrap(result)
+            if not isinstance(result, int):
+                raise _Raise(TypeError(
+                    "__length_hint__ must be an integer, not %s"
+                    % (result.cls.name
+                       if isinstance(result, PyInstance)
+                       else type(result).__name__)))
+            if result < 0:
+                raise _Raise(ValueError(
+                    "__length_hint__() should return >= 0"))
+            return int(result)
+
+        # CPython's length_hint lives in _operator.
+        length_hint.__module__ = "_operator"
+        length_hint.__qualname__ = "length_hint"
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "operator"
+        env.vars["length_hint"] = length_hint
+        return PyModule("operator", env)
 
     def _dataclasses_module(self):
         interp = self
@@ -22388,7 +22685,8 @@ class Interpreter:
                      "json",
                      "json.encoder",
                      "json.decoder", "json.scanner", "copy",
-                     "pickle", "traceback")
+                     "pickle", "traceback", "contextlib",
+                     "operator")
             for module_name, module in list(
                     interp.modules.items()):
                 if only_shims and module_name not in shims:
@@ -26270,6 +26568,21 @@ class Interpreter:
             module = self._functools_module()
             self.modules[dotted] = module
             return module
+        if dotted == "contextlib":
+            # Same reason: the host asynccontextmanager
+            # assigns our traceback stand-in to a host
+            # exception, which refuses it.  A local
+            # contextlib.py (checked just above) still wins.
+            module = self._contextlib_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "operator":
+            # Same reason: the host length_hint cannot see
+            # an interpreted __length_hint__.  A local
+            # operator.py (checked just above) still wins.
+            module = self._operator_module()
+            self.modules[dotted] = module
+            return module
         if dotted == "dataclasses":
             # The host module cannot process interpreted classes;
             # serve the shim implemented above instead.  A local
@@ -26379,7 +26692,16 @@ class _PyIterator:
                     stop._pyro_original = exc.value
                     raise stop
                 raise
-        return next(self.iterator)
+        try:
+            return next(self.iterator)
+        except _PyroRaised as exc:
+            # A host iterator (itertools.takewhile and friends)
+            # calling interpreted code: the custom exception
+            # comes back wrapped for host code, and interpreted
+            # except clauses must see the real exception.
+            wrapped = _Raise(exc.value)
+            wrapped.pyro_frames = exc.pyro_frames
+            raise wrapped
 
     def send(self, value):
         # Lets a hand-written __await__ iterator be driven like a
@@ -26421,6 +26743,69 @@ class _PyIterator:
                         raise stop
                     raise
         _raise_value(exc)
+
+
+# Iterator types that only hand back stored items: next() on
+# them never calls interpreted code, so they need no wrapper
+# (and keep their identity in genexp locals and the like).
+_PLAIN_ITERATOR_TYPES = (
+    type(iter([])), type(iter(())), type(iter({})),
+    type(iter({}.keys())), type(iter({}.values())),
+    type(iter({}.items())), type(iter(set())),
+    type(iter(frozenset())), type(iter("")),
+    type(iter(b"")), type(iter(bytearray())),
+    type(iter(range(0))),
+)
+
+
+class _HostIterator:
+    """A host iterator (itertools.chain/takewhile/groupby,
+    enumerate, zip, a host generator, ...) being consumed by
+    interpreted code.
+
+    When such an iterator calls back into interpreted code
+    and that code raises a custom exception, the exception
+    crosses the host iterator as _PyroRaised -- the wrapper
+    host code needs.  Interpreted consumption (for,
+    comprehensions, starred displays, `in`, yield from) must
+    see the real exception again, so __next__ unwraps it
+    back into a _Raise.  Everything else (send/throw/close
+    and any other attribute) delegates to the wrapped
+    iterator, and a missing attribute stays missing, so
+    `yield from` delegation checks behave like CPython's.
+    The builtin iter() unwraps this again, so
+    iter(chain) is chain and its type/repr are CPython's.
+    """
+
+    def __init__(self, iterator):
+        self._inner = iterator
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._inner)
+        except _PyroRaised as exc:
+            wrapped = _Raise(exc.value)
+            wrapped.pyro_frames = exc.pyro_frames
+            raise wrapped
+
+    def __getattr__(self, name):
+        if name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    def __repr__(self):
+        return repr(self._inner)
+
+
+def _wrap_host_iterator(iterator):
+    if isinstance(iterator, (_PyIterator, _HostIterator,
+                             _ThreadGenerator)) or \
+            type(iterator) in _PLAIN_ITERATOR_TYPES:
+        return iterator
+    return _HostIterator(iterator)
 
 
 # -- collections.abc virtual subclasses -------------------------------------
@@ -26858,7 +27243,13 @@ def make_builtins(interp):
                         "tuple of classes, or a union")
 
     def _iter(value):
-        return interp.iterate(value, None)
+        result = interp.iterate(value, None)
+        if isinstance(result, _HostIterator):
+            # iter(chain) is chain, like CPython; the wrapper
+            # is only for interpreted consumption, which
+            # re-wraps through iterate().
+            return result._inner
+        return result
 
     def _next(iterator, *default):
         try:
@@ -27088,26 +27479,56 @@ def make_builtins(interp):
             total = interp.binary("+", total, item, None)
         return total
 
-    def _enumerate(iterable, start=0):
-        start = interp._index_value(start, None)
-        return iter([(index + start, item)
-                     for index, item in enumerate(_items(iterable))])
+    # enumerate/zip/map/filter are lazy like CPython's: the
+    # host iterator over iterate() pulls items (and calls
+    # the function) only as the consumer asks, so a
+    # generator that yields then raises delivers its items
+    # first and infinite iterables work with islice.  They
+    # used to materialise everything up front.
+    def _enumerate(*args, **kwargs):
+        if kwargs:
+            if set(kwargs) != {"start"} or len(args) > 1:
+                raise TypeError(
+                    "enumerate() takes at most 2 arguments "
+                    "(%d given)" % (len(args) + len(kwargs)))
+            args = args + (kwargs["start"],)
+        if not args:
+            raise TypeError("enumerate() missing required "
+                            "argument 'iterable'")
+        if len(args) > 2:
+            raise TypeError("enumerate() takes at most 2 "
+                            "arguments (%d given)" % len(args))
+        start = interp._index_value(args[1], None) \
+            if len(args) == 2 else 0
+        return _host_builtins.enumerate(
+            interp.iterate(args[0], None), start)
 
-    def _zip(*iterables):
-        return iter(list(zip(*[_items(item) for item in iterables])))
+    def _zip(*iterables, **kwargs):
+        strict = kwargs.pop("strict", False)
+        if kwargs:
+            raise TypeError(
+                "%r is an invalid keyword argument for zip()"
+                % next(iter(kwargs)))
+        return _host_builtins.zip(
+            *[interp.iterate(item, None)
+              for item in iterables], strict=strict)
 
-    def _map(func, *iterables):
-        columns = [_items(item) for item in iterables]
-        return iter([interp.call_value(func, list(row), {}, None)
-                     for row in zip(*columns)])
+    def _map(*args):
+        if len(args) < 2:
+            raise TypeError(
+                "map() must have at least two arguments.")
+        func, iterables = args[0], args[1:]
+        return _host_builtins.map(
+            func,
+            *[interp.iterate(item, None) for item in iterables])
 
-    def _filter(func, iterable):
-        if func is None:
-            return iter([item for item in _items(iterable)
-                         if interp.truthy(item)])
-        return iter([item for item in _items(iterable)
-                     if interp.truthy(interp.call_value(func, [item], {},
-                                                         None))])
+    def _filter(*args):
+        if len(args) != 2:
+            raise TypeError("filter expected 2 arguments, "
+                            "got %d" % len(args))
+        func, iterable = args
+        return _host_builtins.filter(
+            func, interp.iterate(iterable, None))
 
     def _reversed(value):
         if isinstance(value, PyInstance):

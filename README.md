@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.42.0
+## What works in v0.43.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -329,6 +329,43 @@ python3 pyroboros.py examples/demo.py
   see the field signature. The field descriptor reprs like
   `collections._tuplegetter` and pickles as one, though it
   is not an instance of the host class
+- `contextlib.contextmanager`/`asynccontextmanager` and
+  `operator.length_hint`, implemented in Pyroboros itself
+  (the host `asynccontextmanager` assigned Pyroboros's
+  traceback object to a host exception, which refuses it, so
+  a body that raised got a `TypeError` instead of its own
+  exception; the host `length_hint` cannot see an
+  interpreted `__length_hint__` at all). Both follow
+  CPython: a body raising `ValueError`/`RuntimeError`/
+  `StopIteration`/`StopAsyncIteration`/a custom exception/
+  `GeneratorExit`/`KeyboardInterrupt` propagates that very
+  instance, suppression inside the generator works,
+  "generator didn't yield/stop" `RuntimeError`s, manual
+  `__exit__`/`__aexit__` before entering, docstrings,
+  `type()`/`isinstance()` against
+  `AbstractContextManager`/`ContextDecorator` (and the
+  async pair), and decorator use -- including a decorated
+  function raising a custom exception. The rest of
+  `contextlib` (`suppress`, `closing`, `ExitStack`,
+  `AsyncExitStack`, `redirect_stdout`/`stderr`,
+  `nullcontext`, `aclosing`, `chdir`) and of `operator`
+  keeps its host identity. `length_hint` honours
+  `__length_hint__` with CPython's precedence (`__len__`
+  first, a `TypeError` from `__len__` falls through to the
+  hint) and validation (a non-int hint is a `TypeError`, a
+  negative one a `ValueError`, the default is validated
+  through `__index__` first). A custom exception raised in
+  a callback a host iterator invokes
+  (`itertools.takewhile`/`groupby`/`accumulate`/`starmap`/
+  `filterfalse`, `enumerate`, `zip`, ...) is now caught by
+  the matching `except` in `for` loops, comprehensions,
+  starred displays, `in` and unpacking, instead of leaking
+  as an internal wrapper; `enumerate`/`zip`/`map`/`filter`
+  are lazy like CPython's (they used to materialise
+  everything up front, so `enumerate(gen())` ran the
+  generator before the first item was asked for), and a
+  trailing-comma target unpacks (`a, = [1]`, `for a, in
+  [[1]]`, `del a,`)
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -775,7 +812,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-435 differential tests: every snippet must print exactly what CPython
+445 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

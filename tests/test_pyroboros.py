@@ -8635,6 +8635,375 @@ class Cfg(typing.NamedTuple):
 print(Cfg(Point(1)), typing.get_type_hints(Cfg))
 print(Cfg(Point(1)).tags is Cfg(Point(2)).tags)
 """,
+    # contextlib/operator/itertools host-interop edges: the host
+    # asynccontextmanager assigned our traceback stand-in to a
+    # host exception (TypeError instead of the body's error),
+    # operator.length_hint could not see __length_hint__, and a
+    # custom exception raised in a callback a host iterator
+    # (itertools.takewhile/groupby, enumerate, ...) invoked
+    # leaked as the travelling wrapper in for/comprehensions.
+    """
+import contextlib, asyncio
+class MyErr(Exception): pass
+@contextlib.asynccontextmanager
+async def acm(x):
+    print("aenter", x)
+    try:
+        yield x + 1
+    finally:
+        print("aexit")
+async def main():
+    async with acm(1) as v:
+        print("inside", v)
+    for exc in [ValueError("v"), RuntimeError("r"),
+                StopIteration("s"), StopAsyncIteration(),
+                MyErr("m"), GeneratorExit(), KeyboardInterrupt()]:
+        try:
+            async with acm(2):
+                raise exc
+        except BaseException as e:
+            print("caught", type(e).__name__, e is exc)
+asyncio.run(main())
+""",
+    """
+import contextlib, asyncio
+class MyErr(Exception): pass
+@contextlib.contextmanager
+def cm(x):
+    print("enter", x)
+    try:
+        yield x + 1
+    finally:
+        print("exit")
+with cm(1) as v:
+    print("inside", v)
+for exc in [ValueError("v"), RuntimeError("r"),
+            StopIteration("s"), MyErr("m"), GeneratorExit(),
+            KeyboardInterrupt()]:
+    try:
+        with cm(2):
+            raise exc
+    except BaseException as e:
+        print("caught", type(e).__name__, e is exc)
+@contextlib.asynccontextmanager
+async def sup():
+    try:
+        yield
+    except MyErr:
+        print("suppressed inside")
+async def main():
+    async with sup():
+        raise MyErr("x")
+    print("after sup")
+asyncio.run(main())
+""",
+    """
+import contextlib, asyncio
+@contextlib.contextmanager
+def two():
+    yield 1
+    yield 2
+@contextlib.contextmanager
+def none_():
+    if False:
+        yield
+@contextlib.contextmanager
+def again():
+    try:
+        yield 1
+    except ValueError:
+        yield 2
+for make in (two, none_):
+    try:
+        with make() as v:
+            print(v)
+    except RuntimeError as e:
+        print("err", e)
+try:
+    with again() as v:
+        raise ValueError("x")
+except RuntimeError as e:
+    print("err", e)
+c = two()
+print(c.__enter__())
+try:
+    print(c.__exit__(None, None, None))
+except RuntimeError as e:
+    print("manual exit err", e)
+print(two().__exit__(ValueError, ValueError("x"), None))
+@contextlib.asynccontextmanager
+async def atwo():
+    yield 1
+    yield 2
+async def main():
+    try:
+        async with atwo() as v:
+            print(v)
+    except RuntimeError as e:
+        print("aerr", e)
+    a = atwo()
+    print(await a.__aenter__())
+    try:
+        print(await a.__aexit__(None, None, None))
+    except RuntimeError as e:
+        print("manual aexit err", e)
+    print(await atwo().__aexit__(ValueError, ValueError("x"), None))
+asyncio.run(main())
+""",
+    """
+import contextlib, asyncio
+class MyErr(Exception): pass
+@contextlib.contextmanager
+def cm():
+    '''sync doc'''
+    print("enter")
+    try:
+        yield 5
+    finally:
+        print("exit")
+c = cm()
+print(c.__doc__, type(c).__name__, type(c).__module__,
+      isinstance(c, contextlib.AbstractContextManager),
+      isinstance(c, contextlib.ContextDecorator),
+      type(c) is contextlib._GeneratorContextManager)
+with c as v:
+    print(v)
+try:
+    with c as v:
+        print("again", v)
+except AttributeError as e:
+    print("reuse", type(e).__name__, e)
+@cm()
+def f(x):
+    print("f", x)
+    return x + 1
+print(f(1), f(2))
+@cm()
+def boom():
+    raise MyErr("custom")
+try:
+    boom()
+except MyErr as e:
+    print("decorator caught", e)
+@cm()
+def boom2():
+    raise ValueError("host")
+try:
+    boom2()
+except ValueError as e:
+    print("decorator caught", e)
+""",
+    """
+import contextlib, asyncio
+class MyErr(Exception): pass
+@contextlib.asynccontextmanager
+async def acm():
+    '''async doc'''
+    print("aenter")
+    try:
+        yield 6
+    finally:
+        print("aexit")
+a = acm()
+print(a.__doc__, type(a).__name__,
+      isinstance(a, contextlib.AbstractAsyncContextManager),
+      isinstance(a, contextlib.AsyncContextDecorator),
+      type(a) is contextlib._AsyncGeneratorContextManager)
+@acm()
+async def g(x):
+    print("g", x)
+    return x + 1
+@acm()
+async def boom():
+    raise MyErr("custom")
+@acm()
+async def boom2():
+    raise ValueError("host")
+async def main():
+    async with a as v:
+        print(v)
+    print(await g(1), await g(2))
+    try:
+        await boom()
+    except MyErr as e:
+        print("decorator caught", e)
+    try:
+        await boom2()
+    except ValueError as e:
+        print("decorator caught", e)
+asyncio.run(main())
+""",
+    """
+import operator
+class Hint:
+    def __length_hint__(self): return 7
+print(operator.length_hint(Hint()), operator.length_hint(Hint(), 99))
+class Bad:
+    def __length_hint__(self): return "x"
+try:
+    print(operator.length_hint(Bad()))
+except TypeError as e:
+    print(type(e).__name__, e)
+class Neg:
+    def __length_hint__(self): return -5
+try:
+    print(operator.length_hint(Neg()))
+except ValueError as e:
+    print(type(e).__name__, e)
+class NoHint:
+    def __iter__(self): return iter([])
+print(operator.length_hint(NoHint()), operator.length_hint(NoHint(), 5))
+class Sized:
+    def __len__(self): return 3
+    def __length_hint__(self): return 9
+print(operator.length_hint(Sized()))
+class LenFails:
+    def __len__(self): raise TypeError("no len")
+    def __length_hint__(self): return 9
+print(operator.length_hint(LenFails(), 5))
+class MyList(list):
+    def __length_hint__(self): return 99
+print(operator.length_hint(MyList([1, 2])))
+class MyInt(int): pass
+class HintInt:
+    def __length_hint__(self): return MyInt(6)
+print(operator.length_hint(HintInt()))
+print(operator.length_hint([1, 2], 5), operator.length_hint(object(), 5))
+""",
+    """
+import operator
+class MyErr(Exception): pass
+class HintRaises:
+    def __length_hint__(self): raise MyErr("hint fail")
+try:
+    print(operator.length_hint(HintRaises()))
+except MyErr as e:
+    print("caught", e)
+for call in (lambda: operator.length_hint(),
+             lambda: operator.length_hint([1], 2, 3),
+             lambda: operator.length_hint([1], default=5),
+             lambda: operator.length_hint(object(), "x")):
+    try:
+        print(call())
+    except TypeError as e:
+        print(type(e).__name__, e)
+print(operator.length_hint(object(), True),
+      operator.length_hint(object(), -5))
+from operator import length_hint
+print(length_hint([1, 2, 3]))
+import contextlib
+from contextlib import contextmanager, asynccontextmanager
+print(contextmanager.__module__, asynccontextmanager.__module__,
+      length_hint.__module__)
+""",
+    """
+import itertools
+class MyErr(Exception): pass
+def key(x): raise MyErr("keyfail")
+def gen():
+    yield 1
+    raise MyErr("genfail")
+for name, make in [
+        ("groupby", lambda: itertools.groupby([1, 2], key=key)),
+        ("takewhile", lambda: itertools.takewhile(key, [1])),
+        ("dropwhile", lambda: itertools.dropwhile(key, [1])),
+        ("filterfalse", lambda: itertools.filterfalse(key, [1])),
+        ("accumulate", lambda: itertools.accumulate(
+            [1, 2], lambda a, b: key(a))),
+        ("starmap", lambda: itertools.starmap(
+            lambda a: key(a), [(1,)])),
+        ("chain", lambda: itertools.chain(gen())),
+        ("enumerate", lambda: enumerate(gen())),
+        ("zip", lambda: zip(gen()))]:
+    try:
+        for x in make():
+            print(name, x)
+    except MyErr as e:
+        print(name, "caught", e)
+try:
+    print([x for x in itertools.takewhile(key, [1])])
+except MyErr as e:
+    print("comp caught", e)
+try:
+    print([*itertools.takewhile(key, [1])])
+except MyErr as e:
+    print("star caught", e)
+try:
+    print(1 in itertools.takewhile(key, [1]))
+except MyErr as e:
+    print("in caught", e)
+try:
+    a, = itertools.takewhile(key, [1])
+except MyErr as e:
+    print("unpack caught", e)
+""",
+    """
+import itertools
+chain = itertools.chain([1, 2], [3])
+print(iter(chain) is chain, type(chain).__name__, list(chain))
+a, = [1]
+print(a)
+def f():
+    a, = [2]
+    b, = iter([3])
+    return a, b
+print(f())
+for a, in [[4], [5]]:
+    print(a)
+print([a for a, in [[6], [7]]])
+x = 8
+y = x,
+print(y)
+del x,
+try:
+    print(x)
+except NameError:
+    print("x gone")
+class It:
+    def __iter__(self): return itertools.chain([1], [2])
+print(list(It()), [v for v in It()])
+def delegating():
+    result = yield from itertools.chain([1, 2])
+    yield result
+print(list(delegating()))
+""",
+    """
+import itertools
+# enumerate/zip/map/filter are lazy: items (and function
+# calls) happen only as the consumer pulls.
+def gen():
+    print("gen 1")
+    yield 1
+    print("gen 2")
+    yield 2
+e = enumerate(gen(), start=10)
+print(type(e).__name__)
+print(next(e))
+print(list(e))
+print(type(zip([1])).__name__, type(map(len, ["a"])).__name__,
+      type(filter(None, [1])).__name__)
+print(list(itertools.islice(map(lambda x: x * x,
+                                itertools.count()), 4)))
+print(list(zip([1, 2], "ab", strict=True)))
+try:
+    print(list(zip([1, 2], [3], strict=True)))
+except ValueError as exc:
+    print(type(exc).__name__, exc)
+class MyErr(Exception): pass
+def bad(x): raise MyErr("map fail")
+try:
+    for x in map(bad, [1]):
+        print(x)
+except MyErr as exc:
+    print("map caught", exc)
+try:
+    for x in filter(bad, [1]):
+        print(x)
+except MyErr as exc:
+    print("filter caught", exc)
+print(list(filter(None, [0, 1, "", "x"])),
+      list(map(len, ["a", "bb"])))
+""",
 ]
 
 
