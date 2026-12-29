@@ -8060,6 +8060,302 @@ try:
 except TypeError as e:
     print(type(e).__name__, e)
 """,
+    # functools singledispatch / singledispatchmethod /
+    # total_ordering (the host module cannot see interpreted
+    # classes, so these are implemented in Pyroboros itself)
+    """
+from functools import singledispatch
+@singledispatch
+def f(x):
+    "docf"
+    return "base"
+@f.register
+def _(x: int):
+    return "int"
+class C: pass
+class D(C): pass
+@f.register(C)
+def _(x):
+    return "C"
+print(f(1), f(True), f("s"), f(C()), f(D()),
+      f.dispatch(D).__name__, list(f.registry),
+      int in f.registry, object in f.registry,
+      f.registry[int].__name__, f.registry.get(str),
+      f.__name__, f.__doc__, f.__wrapped__.__name__,
+      type(f.registry).__name__)
+@f.register(int | str)
+def _(x):
+    return "union"
+print(f(1), f("s"), list(f.registry))
+@f.register(object)
+def _(x):
+    return "obj"
+print(f(1.5), f(1))
+""",
+    """
+from functools import singledispatch
+from typing import Union, Optional
+@singledispatch
+def f(x): return "base"
+@f.register
+def _(x: Union[bytes, bytearray]): return "byteslike"
+@f.register
+def _(x: Optional[complex]): return "maybe complex"
+print(f(b"x"), f(bytearray(b"x")), f(1j), f(None), f(1))
+for make in (lambda: f(), lambda: f.register(5, lambda x: 1),
+             lambda: f.dispatch(5), lambda: f.dispatch(int | str),
+             lambda: f.dispatch(list[int]).__name__):
+    try:
+        print(make())
+    except Exception as e:
+        print(type(e).__name__, e)
+try:
+    @f.register
+    def _(x: list[int]): return "bad"
+except Exception as e:
+    print(type(e).__name__, e)
+try:
+    @f.register
+    def _(x: Union[int, list[int]]): return "bad"
+except Exception as e:
+    print(type(e).__name__, e)
+""",
+    """
+from functools import singledispatch
+import abc
+import collections.abc as cabc
+@singledispatch
+def g(x): return "base"
+@g.register(cabc.Mapping)
+def _(x): return "mapping"
+@g.register(cabc.Iterable)
+def _(x): return "iterable"
+print(g({}), g([1]), g(5))
+class MyMap(cabc.Mapping):
+    def __getitem__(self, k): raise KeyError(k)
+    def __iter__(self): return iter([])
+    def __len__(self): return 0
+print(g(MyMap()))
+class A(abc.ABC): pass
+class B(abc.ABC): pass
+class E: pass
+A.register(E)
+B.register(E)
+@singledispatch
+def h(x): return "base"
+@h.register(A)
+def _(x): return "A"
+@h.register(B)
+def _(x): return "B"
+try:
+    print(h(E()))
+except RuntimeError as e:
+    print(type(e).__name__, e)
+@h.register(E)
+def _(x): return "E"
+print(h(E()))
+class Animal: pass
+class Dog(Animal): pass
+class Pet(abc.ABC): pass
+Pet.register(Dog)
+@singledispatch
+def k(x): return "base"
+@k.register(Animal)
+def _(x): return "animal"
+@k.register(Pet)
+def _(x): return "pet"
+print(k(Dog()), k(Animal()))
+""",
+    """
+from functools import singledispatchmethod
+class S:
+    @singledispatchmethod
+    def m(self, x): return ("base", type(self).__name__)
+    @m.register
+    def _(self, x: int): return ("int", type(self).__name__)
+    @m.register(str)
+    def _(self, x): return ("str", type(self).__name__)
+    @singledispatchmethod
+    @classmethod
+    def cm(cls, x): return ("base", cls.__name__)
+    @cm.register
+    @classmethod
+    def _(cls, x: int): return ("int", cls.__name__)
+    @singledispatchmethod
+    @staticmethod
+    def sm(x): return "base"
+    @sm.register(int)
+    @staticmethod
+    def _(x): return "int"
+print(S().m(1), S().m("s"), S().m(1.5), S.m(S(), 1),
+      S.cm(1), S.cm("s"), S().cm(1), S.sm(1), S.sm("s"),
+      S().m.__name__)
+class Sub(S): pass
+print(Sub().m(1), Sub.cm(1))
+try:
+    print(S().m())
+except Exception as e:
+    print(type(e).__name__, e)
+""",
+    """
+import abc
+from functools import singledispatchmethod
+class Shape(abc.ABC):
+    @singledispatchmethod
+    @abc.abstractmethod
+    def draw(self, x): ...
+print(sorted(Shape.__abstractmethods__))
+try:
+    Shape()
+except Exception as e:
+    print(type(e).__name__, e)
+class Circle(Shape):
+    @singledispatchmethod
+    def draw(self, x): return "circle base"
+    @draw.register
+    def _(self, x: int): return "circle int"
+print(Circle().draw(1), Circle().draw("s"))
+""",
+    """
+from functools import total_ordering
+@total_ordering
+class N:
+    def __init__(self, v): self.v = v
+    def __eq__(self, o): return isinstance(o, N) and self.v == o.v
+    def __lt__(self, o): return self.v < o.v
+    def __repr__(self): return "N(%r)" % self.v
+print(sorted([N(3), N(1), N(2)]), N(1) <= N(1), N(2) >= N(2),
+      N(1) > N(2), N.__le__.__name__)
+class Base:
+    def __lt__(self, o): return self.v < o.v
+    def __eq__(self, o): return self.v == o.v
+@total_ordering
+class Sub(Base):
+    def __init__(self, v): self.v = v
+print(Sub(1) <= Sub(1), Sub(2) > Sub(1), Sub(1) >= Sub(2))
+def make(root):
+    ops = {"__lt__": lambda s, o: s.v < o.v,
+           "__le__": lambda s, o: s.v <= o.v,
+           "__gt__": lambda s, o: s.v > o.v,
+           "__ge__": lambda s, o: s.v >= o.v}
+    ns = {"__eq__": lambda s, o: s.v == o.v,
+          "__init__": lambda s, v: setattr(s, "v", v),
+          root: ops[root]}
+    return total_ordering(type("K", (), ns))
+for root in ("__lt__", "__le__", "__gt__", "__ge__"):
+    K = make(root)
+    print(root, K(1) < K(2), K(1) <= K(1), K(2) > K(1),
+          K(2) >= K(2), K(1) == K(1), K(1) != K(2))
+""",
+    """
+from functools import total_ordering
+@total_ordering
+class MyInt(int):
+    def __eq__(self, o): return int(self) == o
+print(MyInt(1) < MyInt(2), MyInt(1) <= MyInt(1),
+      MyInt(2) > MyInt(1))
+@total_ordering
+class MyStr(str): pass
+print(MyStr("a") < MyStr("b"), MyStr("a") <= MyStr("a"))
+@total_ordering
+class W:
+    def __init__(self, v): self.v = v
+    def __lt__(self, o):
+        return NotImplemented if not isinstance(o, W) \\
+            else self.v < o.v
+    def __eq__(self, o):
+        return NotImplemented if not isinstance(o, W) \\
+            else self.v == o.v
+print(W(1) <= W(1), W(1) >= W(2))
+try:
+    print(W(1) <= 5)
+except Exception as e:
+    print(type(e).__name__, e)
+try:
+    @total_ordering
+    class Empty: pass
+except Exception as e:
+    print(type(e).__name__, e)
+@total_ordering
+class NoEq:
+    def __init__(self, v): self.v = v
+    def __lt__(self, o): return self.v < o.v
+a = NoEq(1)
+print(a <= a, NoEq(1) <= NoEq(1), NoEq(1) >= NoEq(1))
+""",
+    """
+from __future__ import annotations
+from functools import singledispatch
+from decimal import Decimal
+import datetime
+class C: pass
+@singledispatch
+def f(x): return "base"
+@f.register
+def _(x: C): return "C"
+@f.register
+def _(x: "int | str"): return "union"
+@f.register(Decimal)
+def _(x): return "decimal"
+@f.register(datetime.date)
+def _(x): return "date"
+print(f(C()), f(1), f("s"), f(Decimal(1)),
+      f(datetime.date(2020, 1, 1)),
+      f(datetime.datetime(2020, 1, 1)))
+""",
+    """
+from functools import singledispatch
+from typing import Protocol, runtime_checkable
+@runtime_checkable
+class Sized(Protocol):
+    def __len__(self): ...
+@singledispatch
+def g(x): return "base"
+@g.register(Sized)
+def _(x): return "sized"
+class Bag:
+    def __len__(self): return 0
+print(g(Bag()), g([1]), g(5))
+class C: pass
+@singledispatch
+def h(x): return "base"
+@h.register(type)
+def _(x): return "type"
+print(h(C), h(int), h(5))
+class Meta(type): pass
+class WithMeta(metaclass=Meta): pass
+@singledispatch
+def k(x): return "base"
+@k.register(Meta)
+def _(x): return "meta"
+print(k(WithMeta), k(C))
+@singledispatch
+def e(x): return "base"
+@e.register(ValueError)
+def _(x): return "value error"
+class MyErr(ValueError): pass
+print(e(MyErr("x")), e(KeyError("y")))
+""",
+    """
+import functools, pickle
+from functools import partial, lru_cache, cached_property
+print(pickle.loads(pickle.dumps(partial)) is partial,
+      pickle.loads(
+          pickle.dumps(functools.singledispatchmethod)).__name__,
+      pickle.loads(
+          pickle.dumps(functools.total_ordering)).__name__,
+      functools.singledispatch.__module__,
+      functools.singledispatchmethod.__qualname__)
+@lru_cache(maxsize=None)
+def fib(n): return n if n < 2 else fib(n - 1) + fib(n - 2)
+print(fib(10), fib.cache_info())
+class P:
+    def __init__(self): self.n = 0
+    @cached_property
+    def val(self): self.n += 1; return 42
+p = P()
+print(p.val, p.val, p.n, partial(lambda a, b: a + b, 1)(2))
+""",
 ]
 
 

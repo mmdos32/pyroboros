@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.40.0
+## What works in v0.41.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -276,6 +276,32 @@ python3 pyroboros.py examples/demo.py
   from a non-protocol is rejected like CPython. A plain
   `dict`/`list`/... subclass subscripts like CPython too
   (`class D(dict): D[int]` is a `types.GenericAlias`)
+- `functools.singledispatch`, `singledispatchmethod` and
+  `total_ordering`, implemented in Pyroboros itself (the host
+  module cannot see interpreted classes: registering an
+  `x: int` annotation or an interpreted class failed, and
+  `total_ordering` wrote its generated comparisons where
+  instance lookup never reads): registration by class, by
+  annotation (string and `__future__` annotations evaluated
+  like `typing.get_type_hints`), by union (`int | str`,
+  `typing.Union[...]`/`Optional[...]`), dispatch through
+  the class MRO with implicit ABC matches woven in
+  (`collections.abc.Mapping`/`Iterable`, virtual subclasses,
+  runtime-checkable protocols, ambiguous dispatch is
+  CPython's `RuntimeError`), `dispatch()`/`registry` (a
+  mappingproxy whose keys display like CPython's and answer
+  `int in f.registry`), and CPython's `register()` error
+  messages. `singledispatchmethod` works on plain methods,
+  `classmethod`s and `staticmethod`s, including abstract
+  methods in an ABC. `total_ordering` fills in the missing
+  comparisons from any one root (`__lt__`/`__le__`/`__gt__`/
+  `__ge__`, inherited roots and host-type subclass roots
+  included), with `NotImplemented` and `__eq__` handling
+  like CPython; a class with no ordering root is CPython's
+  `ValueError`. The rest of `functools` (`partial`,
+  `lru_cache`, `wraps`, `cached_property`, ...) keeps its
+  host identity and already worked through the host
+  protocol slots
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -722,7 +748,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-416 differential tests: every snippet must print exactly what CPython
+426 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

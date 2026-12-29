@@ -26,7 +26,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.40.0"
+VERSION = "0.41.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -19476,6 +19476,653 @@ class Interpreter:
         env.vars["_type_repr"] = type_repr
         return PyModule("typing", env)
 
+    def _functools_module(self):
+        # The host functools cannot see interpreted classes:
+        # singledispatch rejected an `x: int` annotation (the
+        # int builtin is a wrapper function here, not a class)
+        # and a registered interpreted class, and total_ordering
+        # set its generated comparisons on the PyClass object
+        # where no instance lookup ever finds them.  `import
+        # functools` therefore returns the host module's own
+        # namespace with singledispatch, singledispatchmethod
+        # and total_ordering replaced; everything else
+        # (partial, lru_cache, wraps, cached_property, ...)
+        # already works through the host protocol slots and
+        # keeps its host identity.  A local functools.py still
+        # wins (checked in import_module).
+        host = importlib.import_module("functools")
+        interp = self
+
+        def normalize_class(cls):
+            # The class a registry key / dispatch argument
+            # stands for: the object class and the builtin
+            # type wrappers become their host types, so the
+            # registry displays like CPython's
+            # (dict_keys([<class 'object'>, <class 'int'>])).
+            if cls is OBJECT_CLASS:
+                return _host_builtins.object
+            return _resolve_type(cls)
+
+        def is_dispatch_class(cls):
+            return isinstance(cls, PyClass) or \
+                isinstance(normalize_class(cls), type)
+
+        def union_members(cls):
+            if _is_union_type(cls) or _is_typing_union(cls):
+                return _union_args(cls)
+            return None
+
+        def is_valid_dispatch_type(cls):
+            if is_dispatch_class(cls):
+                return True
+            members = union_members(cls)
+            return members is not None and all(
+                is_dispatch_class(member) for member in members)
+
+        def class_of(value):
+            # type(value), the class dispatch looks at.
+            if isinstance(value, PyInstance):
+                return value.cls
+            if isinstance(value, PyClass):
+                return value.metaclass \
+                    if value.metaclass is not None else type
+            if isinstance(value, PyFunction):
+                return types.MethodType \
+                    if value.bound_self is not None \
+                    else types.FunctionType
+            if isinstance(value, (_BoundClassMethod,
+                                  _BoundGeneratedMethod)):
+                return types.MethodType
+            if isinstance(value, _GeneratedMethod):
+                return types.FunctionType
+            if isinstance(value, PyModule):
+                return types.ModuleType
+            if isinstance(value, _Property):
+                return _host_builtins.property
+            if isinstance(value, _StaticMethod):
+                return _host_builtins.staticmethod
+            if isinstance(value, _ClassMethod):
+                return _host_builtins.classmethod
+            if _is_union_type(value):
+                return _host_typing._UnionGenericAlias \
+                    if _union_is_typing_style(value) \
+                    else types.UnionType
+            pyro_class = getattr(value, "_pyroboros_class", None)
+            if pyro_class is not None:
+                return pyro_class
+            if _resolve_type(value) is not value:
+                # A builtin type wrapper (int, list, ...) is a
+                # class, so its type is type.
+                return type
+            return type(value)
+
+        def mro_of(cls):
+            cls = normalize_class(cls)
+            if isinstance(cls, PyClass):
+                return [normalize_class(entry)
+                        for entry in cls._full_mro]
+            return list(cls.__mro__)
+
+        def bases_of(cls):
+            cls = normalize_class(cls)
+            if isinstance(cls, PyClass):
+                if not cls.bases:
+                    return [_host_builtins.object]
+                return [normalize_class(base)
+                        for base in cls.bases]
+            return list(cls.__bases__)
+
+        def is_subclass_of(cls, base):
+            cls = normalize_class(cls)
+            base = normalize_class(base)
+            if base is _host_builtins.object:
+                return True
+            if _is_protocol_class(base) or \
+                    base is _host_typing.Protocol:
+                return _protocol_issubclass(cls, base)
+            if isinstance(cls, PyClass) and \
+                    isinstance(base, PyClass):
+                return cls.is_subclass_of(base)
+            if isinstance(cls, PyClass) and \
+                    isinstance(base, type):
+                return _abc_class_matches(base, cls)
+            if isinstance(cls, type) and \
+                    isinstance(base, type):
+                try:
+                    return _host_builtins.issubclass(cls, base)
+                except TypeError:
+                    return False
+            return False
+
+        def c3_mro(cls, abcs=None):
+            # functools._c3_mro over the interpreted object
+            # model: implicit ABCs are inserted where their
+            # behaviour is introduced.
+            bases = bases_of(cls)
+            boundary = 0
+            for index, base in enumerate(reversed(bases)):
+                if isinstance(base, PyClass):
+                    explicit = base.find(
+                        "__abstractmethods__") is not _MISSING \
+                        or any(isinstance(entry, type) and
+                               "__abstractmethods__"
+                               in entry.__dict__
+                               for entry in base._full_mro)
+                else:
+                    explicit = hasattr(
+                        base, "__abstractmethods__")
+                if explicit:
+                    boundary = len(bases) - index
+                    break
+            abcs = list(abcs) if abcs else []
+            explicit_bases = bases[:boundary]
+            abstract_bases = []
+            other_bases = bases[boundary:]
+            for base in abcs:
+                if is_subclass_of(cls, base) and not any(
+                        is_subclass_of(entry, base)
+                        for entry in bases):
+                    abstract_bases.append(base)
+            for base in abstract_bases:
+                abcs = [entry for entry in abcs
+                        if entry is not base]
+            sequences = [[cls]]
+            sequences += [c3_mro(base, abcs)
+                          for base in explicit_bases]
+            sequences += [c3_mro(base, abcs)
+                          for base in abstract_bases]
+            sequences += [c3_mro(base, abcs)
+                          for base in other_bases]
+            sequences += [explicit_bases, abstract_bases,
+                          other_bases]
+            return _c3_merge(sequences)
+
+        def compose_mro(cls, registry_keys):
+            # functools._compose_mro: the class MRO with the
+            # registered implicit ABCs woven in.
+            own_mro = mro_of(cls)
+            related = [
+                key for key in registry_keys
+                if not any(key is entry for entry in own_mro)
+                and is_subclass_of(cls, key)]
+            related = [
+                key for key in related
+                if not any(other is not key and
+                           any(key is entry
+                               for entry in mro_of(other))
+                           for other in related)]
+            ordered = []
+            for key in related:
+                if isinstance(key, PyClass):
+                    subclasses = list(key._subclasses)
+                else:
+                    subclasses = key.__subclasses__()
+                found = []
+                for sub in subclasses:
+                    sub = normalize_class(sub)
+                    if any(sub is entry for entry in own_mro):
+                        continue
+                    if is_subclass_of(cls, sub):
+                        found.append([
+                            entry for entry in mro_of(sub)
+                            if any(entry is candidate
+                                   for candidate in related)])
+                if not found:
+                    ordered.append(key)
+                    continue
+                found.sort(key=len, reverse=True)
+                for sub in found:
+                    for entry in sub:
+                        if not any(entry is seen
+                                   for seen in ordered):
+                            ordered.append(entry)
+            return c3_mro(cls, ordered)
+
+        def find_impl(cls, registry):
+            # functools._find_impl, ambiguity included.
+            own_mro = mro_of(cls)
+            match = None
+            for entry in compose_mro(cls, list(registry.keys())):
+                if match is not None:
+                    if any(entry is key
+                           for key in registry.keys()) \
+                            and not any(entry is own
+                                        for own in own_mro) \
+                            and not any(match is own
+                                        for own in own_mro) \
+                            and not is_subclass_of(match, entry):
+                        raise RuntimeError(
+                            "Ambiguous dispatch: %s or %s"
+                            % (interp.to_repr(match),
+                               interp.to_repr(entry)))
+                    break
+                if any(entry is key
+                       for key in registry.keys()):
+                    match = entry
+            if match is None:
+                return None
+            return registry[match]
+
+        def copy_wrapper(wrapper, wrapped):
+            # functools.update_wrapper, tolerant of the
+            # interpreted function/class attribute shapes.
+            for attr in ("__module__", "__name__",
+                         "__qualname__", "__annotations__",
+                         "__doc__"):
+                try:
+                    value = getattr(wrapped, attr)
+                except AttributeError:
+                    continue
+                try:
+                    setattr(wrapper, attr, value)
+                except Exception:
+                    pass
+            try:
+                wrapper.__dict__.update(
+                    getattr(wrapped, "__dict__", {}) or {})
+            except Exception:
+                pass
+            wrapper.__wrapped__ = wrapped
+            return wrapper
+
+        def annotation_target(func):
+            target = func
+            while isinstance(target, (_StaticMethod,
+                                      _ClassMethod)):
+                target = target.func
+            while isinstance(target, (staticmethod,
+                                      classmethod)):
+                target = target.__func__
+            return target
+
+        def evaluate_annotation(value, target):
+            # typing.get_type_hints for one annotation: string
+            # annotations (quoted, or from __future__
+            # annotations) evaluate in the defining module's
+            # globals, None means NoneType.
+            for _ in range(10):
+                if isinstance(value, _host_typing.ForwardRef):
+                    value = value.__forward_arg__
+                if not isinstance(value, str):
+                    break
+                env = Env()
+                if isinstance(target, PyFunction):
+                    env.vars.update(
+                        target.closure.root().vars)
+                else:
+                    globals_dict = getattr(
+                        target, "__globals__", None)
+                    if isinstance(globals_dict, dict):
+                        env.vars.update(globals_dict)
+                tree = parse(value, "<string>")
+                value = interp.evaluate(
+                    tree.body[0].value, env)
+            if value is None:
+                return type(None)
+            return value
+
+        def first_annotation(func):
+            # (argname, annotation) of the first annotation,
+            # every annotation evaluated first like
+            # get_type_hints does, or None when there are
+            # none.  The first annotation wins even when it
+            # belongs to a later parameter or the return.
+            target = annotation_target(func)
+            annotations = getattr(
+                target, "__annotations__", None)
+            if not annotations or \
+                    not isinstance(annotations, dict):
+                return None
+            evaluated = {}
+            for name, value in annotations.items():
+                evaluated[name] = evaluate_annotation(
+                    value, target)
+            return next(iter(evaluated.items()))
+
+        class _DispatchRegistry(dict):
+            # Registry keys are normalized classes (host int,
+            # host object); looking one up with the class as
+            # the program sees it (the int wrapper, the
+            # object class) still finds it, like CPython.
+            # Lookups walk items() by identity: the storage
+            # is this dict, or its payload dict when
+            # Pyroboros runs Pyroboros, and items() reaches
+            # either one.
+            def __contains__(self, key):
+                normalized = normalize_class(key)
+                return any(entry is normalized
+                           for entry in self.keys())
+
+            def __getitem__(self, key):
+                normalized = normalize_class(key)
+                for entry, value in self.items():
+                    if entry is normalized:
+                        return value
+                raise KeyError(key)
+
+            def get(self, key, default=None):
+                normalized = normalize_class(key)
+                for entry, value in self.items():
+                    if entry is normalized:
+                        return value
+                return default
+
+        def singledispatch(func):
+            registry = _DispatchRegistry()
+            registry[_host_builtins.object] = func
+
+            def dispatch(cls):
+                if not is_dispatch_class(cls):
+                    # CPython's dispatch cache is a
+                    # WeakKeyDictionary: a generic alias is
+                    # weak-referenceable and falls through to
+                    # the object implementation, a typing
+                    # construct dies on __mro__, and anything
+                    # else cannot be weakly referenced.
+                    if _is_generic_alias(cls):
+                        return registry[_host_builtins.object]
+                    if _is_typing_alias(cls) or \
+                            _is_typing_union(cls) or \
+                            isinstance(
+                                cls,
+                                _host_typing._GenericAlias):
+                        raise AttributeError("__mro__")
+                    type_name = "types.UnionType" \
+                        if _is_union_type(cls) \
+                        else interp._type_name(cls)
+                    raise TypeError(
+                        "cannot create weak reference to "
+                        "'%s' object" % type_name)
+                normalized = normalize_class(cls)
+                for key in list(registry.keys()):
+                    if key is normalized:
+                        return registry[key]
+                return find_impl(normalized, registry)
+
+            def register(cls, func=None):
+                if is_valid_dispatch_type(cls):
+                    if func is None:
+                        return lambda f: register(cls, f)
+                else:
+                    if func is not None:
+                        raise TypeError(
+                            "Invalid first argument to "
+                            "`register()`. %s is not a class "
+                            "or union type."
+                            % interp.to_repr(cls))
+                    annotation = first_annotation(cls)
+                    if annotation is None:
+                        raise TypeError(
+                            "Invalid first argument to "
+                            "`register()`: %s. Use either "
+                            "`@register(some_class)` or plain "
+                            "`@register` on an annotated "
+                            "function." % interp.to_repr(cls))
+                    func = cls
+                    argname, cls = annotation
+                    if not is_valid_dispatch_type(cls):
+                        if union_members(cls) is not None:
+                            raise TypeError(
+                                "Invalid annotation for %r. "
+                                "%s not all arguments are "
+                                "classes."
+                                % (argname,
+                                   interp.to_repr(cls)))
+                        raise TypeError(
+                            "Invalid annotation for %r. %s "
+                            "is not a class."
+                            % (argname, interp.to_repr(cls)))
+                members = union_members(cls)
+                if members is not None:
+                    for member in members:
+                        registry[normalize_class(member)] = func
+                else:
+                    registry[normalize_class(cls)] = func
+                return func
+
+            def wrapper(*args, **kwargs):
+                if not args:
+                    raise TypeError(
+                        "%s requires at least 1 positional "
+                        "argument" % funcname)
+                impl = dispatch(class_of(args[0]))
+                return interp.call_value(
+                    impl, list(args), kwargs, None)
+
+            funcname = getattr(
+                func, "__name__", "singledispatch function")
+            wrapper.register = register
+            wrapper.dispatch = dispatch
+            try:
+                proxy = types.MappingProxyType(registry)
+                # The lookup must go through the registry's
+                # own __getitem__ (which normalizes the
+                # object class to its host type).  When
+                # Pyroboros runs Pyroboros the host
+                # mappingproxy reaches the payload dict
+                # directly and this raises KeyError, so the
+                # registry itself is exposed instead.
+                proxy[OBJECT_CLASS]
+                wrapper.registry = proxy
+            except Exception:
+                wrapper.registry = registry
+            wrapper._clear_cache = lambda: None
+            copy_wrapper(wrapper, func)
+            return wrapper
+
+        def bind_impl(impl, obj, cls):
+            # method.__get__(obj, cls) for a registered
+            # implementation, whatever shape it has.
+            if isinstance(impl, PyFunction):
+                return impl if obj is None else impl.bind(obj)
+            if isinstance(impl, _StaticMethod):
+                return impl.func
+            if isinstance(impl, _ClassMethod):
+                return impl.__get__(obj, cls)
+            if isinstance(impl, _GeneratedMethod):
+                return impl if obj is None else impl.bind(obj)
+            get = interp._descriptor_method(impl, "__get__")
+            if get is not None:
+                return interp.call_value(
+                    get, [obj, cls], {}, None)
+            raise AttributeError(
+                "%r object has no attribute '__get__'"
+                % interp._type_name(impl))
+
+        class singledispatchmethod:
+            # functools.singledispatchmethod over the
+            # interpreted object model: the dispatcher is
+            # ours, binding goes through bind_impl so plain
+            # methods, classmethods and staticmethods all
+            # dispatch on the first argument's class.
+            def __init__(self, func):
+                if not interp._is_callable_value(func) and \
+                        not isinstance(func, (_StaticMethod,
+                                              _ClassMethod)) and \
+                        interp._descriptor_method(
+                            func, "__get__") is None:
+                    raise TypeError(
+                        "%s is not callable or a descriptor"
+                        % interp.to_repr(func))
+                self.dispatcher = singledispatch(func)
+                self.func = func
+
+            def register(self, cls, method=None):
+                return self.dispatcher.register(
+                    cls, func=method)
+
+            def __get__(self, obj, cls=None):
+                dispatcher = self.dispatcher
+                func = self.func
+
+                def _method(*args, **kwargs):
+                    if not args:
+                        raise IndexError(
+                            "tuple index out of range")
+                    impl = dispatcher.dispatch(
+                        class_of(args[0]))
+                    bound = bind_impl(impl, obj, cls)
+                    return interp.call_value(
+                        bound, list(args), kwargs, None)
+
+                _method.__isabstractmethod__ = \
+                    self.__isabstractmethod__
+                _method.register = self.register
+                copy_wrapper(_method, func)
+                return _method
+
+            @property
+            def __isabstractmethod__(self):
+                return getattr(
+                    annotation_target(self.func),
+                    "__isabstractmethod__", False) or getattr(
+                    self.func, "__isabstractmethod__", False)
+
+        def call_ordering(self, opname, other):
+            # type(self).__lt__(self, other) and friends, the
+            # way functools' generated comparisons call them:
+            # the class lookup at call time, NotImplemented
+            # passed through, object.__eq__ identity.
+            if isinstance(self, PyInstance):
+                method = self.cls.find(opname)
+                if method is not _MISSING:
+                    return _call_instance_dunder(
+                        self, method, (other,))
+                payload_result = _payload_compare(
+                    self, opname, other)
+                if payload_result is not _MISSING:
+                    return payload_result
+                if opname == "__eq__":
+                    return True if self is other \
+                        else NotImplemented
+                return NotImplemented
+            for klass in type(self).__mro__:
+                if opname in klass.__dict__:
+                    raw = klass.__dict__[opname]
+                    get = getattr(raw, "__get__", None)
+                    bound = get(self, type(self)) \
+                        if get is not None else raw
+                    return interp.call_value(
+                        bound, [other], {}, None)
+            if opname == "__eq__":
+                return True if self is other \
+                    else NotImplemented
+            return NotImplemented
+
+        def eq_result(self, other):
+            # self == other, the way functools' generated
+            # comparisons spell it: a __eq__ returning
+            # NotImplemented (or no __eq__ at all) falls back
+            # to the reflected comparison and identity, so
+            # the result is never NotImplemented itself.
+            result = call_ordering(self, "__eq__", other)
+            if result is NotImplemented:
+                return interp.compare("==", self, other, None)
+            return result
+
+        def total_ordering(cls):
+            if not isinstance(cls, PyClass):
+                # A host class (or anything else): the real
+                # module already does the right thing.
+                try:
+                    return host.total_ordering(cls)
+                except Exception as exc:
+                    raise _Raise(exc)
+            ordering = ("__lt__", "__le__", "__gt__", "__ge__")
+            roots = set()
+            for opname in ordering:
+                if cls.find(opname) is not _MISSING:
+                    roots.add(opname)
+                    continue
+                # A host base's slot (int.__lt__, date.__le__)
+                # is excluded from find() but still counts as
+                # defined, like CPython's getattr check.
+                for entry in cls._full_mro:
+                    if isinstance(entry, type) and \
+                            entry is not _host_builtins.object \
+                            and opname in entry.__dict__:
+                        roots.add(opname)
+                        break
+            if not roots:
+                raise ValueError(
+                    "must define at least one ordering "
+                    "operation: < > <= >=")
+            root = max(roots)
+
+            def make(opname):
+                def method(self, other):
+                    result = call_ordering(
+                        self, root, other)
+                    if result is NotImplemented:
+                        return result
+                    if opname == "__lt__":
+                        # From __le__: le and not eq; from
+                        # __gt__: not gt and not eq; from
+                        # __ge__: not ge.
+                        if root == "__le__":
+                            return interp.truthy(result) and \
+                                not interp.truthy(
+                                    eq_result(self, other))
+                        if root == "__gt__":
+                            return not interp.truthy(result) \
+                                and not interp.truthy(
+                                    eq_result(self, other))
+                        return not interp.truthy(result)
+                    if opname == "__le__":
+                        # From __lt__: lt or eq; from __gt__:
+                        # not gt; from __ge__: not ge or eq.
+                        if root == "__lt__":
+                            return result if interp.truthy(
+                                result) else eq_result(self, other)
+                        if root == "__gt__":
+                            return not interp.truthy(result)
+                        return not interp.truthy(result) or \
+                            eq_result(self, other)
+                    if opname == "__gt__":
+                        # From __le__: not le; from __lt__:
+                        # not lt and not eq; from __ge__:
+                        # ge and not eq.
+                        if root == "__le__":
+                            return not interp.truthy(result)
+                        if root == "__lt__":
+                            return not interp.truthy(result) \
+                                and not interp.truthy(
+                                    eq_result(self, other))
+                        return interp.truthy(result) and \
+                            not interp.truthy(eq_result(self, other))
+                    # __ge__: from __lt__: not lt; from __le__:
+                    # not le or eq; from __gt__: gt or eq.
+                    if root == "__lt__":
+                        return not interp.truthy(result)
+                    if root == "__le__":
+                        return not interp.truthy(result) or \
+                            eq_result(self, other)
+                    return result if interp.truthy(result) \
+                        else eq_result(self, other)
+                return method
+
+            for opname in ordering:
+                if opname not in roots:
+                    cls.namespace[opname] = _GeneratedMethod(
+                        make(opname), opname)
+            return cls
+
+        singledispatch.__module__ = "functools"
+        singledispatch.__qualname__ = "singledispatch"
+        singledispatchmethod.__module__ = "functools"
+        singledispatchmethod.__qualname__ = \
+            "singledispatchmethod"
+        total_ordering.__module__ = "functools"
+        total_ordering.__qualname__ = "total_ordering"
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "functools"
+        env.vars["singledispatch"] = singledispatch
+        env.vars["singledispatchmethod"] = singledispatchmethod
+        env.vars["total_ordering"] = total_ordering
+        return PyModule("functools", env)
+
     def _dataclasses_module(self):
         interp = self
 
@@ -21118,7 +21765,8 @@ class Interpreter:
             namespace there) -- how the shim functions and
             classes, whose host closures carry no useful
             __module__, pickle by their real names."""
-            shims = ("dataclasses", "inspect", "json",
+            shims = ("dataclasses", "functools", "inspect",
+                     "json",
                      "json.encoder",
                      "json.decoder", "json.scanner", "copy",
                      "pickle", "traceback")
@@ -24985,6 +25633,14 @@ class Interpreter:
             # see interpreted generic classes, aliases or unions.
             # A local typing.py (checked just above) still wins.
             module = self._typing_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "functools":
+            # Same reason: the host singledispatch cannot see
+            # interpreted classes and total_ordering writes to
+            # a place instance lookup never reads.  A local
+            # functools.py (checked just above) still wins.
+            module = self._functools_module()
             self.modules[dotted] = module
             return module
         if dotted == "dataclasses":
