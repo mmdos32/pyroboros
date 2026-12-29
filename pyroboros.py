@@ -16,6 +16,7 @@ import asyncio
 import builtins as _host_builtins
 import collections.abc
 import importlib
+import keyword as _host_keyword
 import os
 import queue
 import string as _host_string
@@ -26,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.41.0"
+VERSION = "0.42.0"
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -8289,6 +8290,44 @@ class member_descriptor:
         return "<member %r of %r objects>" % (self.name, self.owner_name)
 
 
+class _tuplegetter:
+    """The descriptor a NamedTuple field name carries, standing
+    in for collections._tuplegetter (the host one rejects
+    interpreted instances, which are not real tuple subclasses
+    at the host level).  It reprs and pickles like the host
+    descriptor; only isinstance(x, collections._tuplegetter)
+    can tell them apart."""
+
+    def __init__(self, index, doc):
+        self._index = index
+        self.__doc__ = doc
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        payload = _payload(obj)
+        if payload is not _MISSING:
+            return payload[self._index]
+        return obj[self._index]
+
+    def __set__(self, obj, value):
+        raise AttributeError("can't set attribute")
+
+    def __delete__(self, obj):
+        raise AttributeError("can't delete attribute")
+
+    def __repr__(self):
+        return "_tuplegetter(%d, %r)" % (self._index,
+                                         self.__doc__)
+
+    def __reduce__(self):
+        return (collections._tuplegetter,
+                (self._index, self.__doc__))
+
+
+_tuplegetter.__module__ = "collections"
+
+
 class _HostUnboundMethod:
     """A host method descriptor reached through an interpreted
     subclass (MyList.append): calling it with an instance
@@ -8562,12 +8601,26 @@ class PyClass:
             elif isinstance(cls, type) and cls is not object:
                 if name in cls.__dict__:
                     value = cls.__dict__[name]
+                    if _is_host_namedtuple(cls) and (
+                            name in ("__new__", "_make",
+                                     "_replace", "_asdict",
+                                     "__repr__",
+                                     "__getnewargs__") or
+                            name in cls.__dict__["_fields"]):
+                        # The host namedtuple methods build
+                        # real tuple-subclass instances and
+                        # cannot see the interpreted subclass;
+                        # the generated equivalents can.
+                        return _host_namedtuple_generated(
+                            cls)[name]
                     if isinstance(value, (types.FunctionType,
                                           classmethod,
                                           staticmethod, property)):
                         return value
                     if name == "__hash__" and value is None:
                         return None
+                    if name in ("__match_args__", "__slots__"):
+                        return value
                     if not name.startswith("__") and not (
                             type(value).__module__ == "builtins"
                             and type(value).__name__.endswith(
@@ -9009,6 +9062,343 @@ def _protocol_issubclass(cls, base):
     if isinstance(base, type):
         return _host_builtins.issubclass(cls, base)
     return False
+
+
+# -- NamedTuple ---------------------------------------------------------------
+# A typing.NamedTuple class is a PyClass whose real base is tuple
+# (plus typing.Generic for a generic one), exactly like CPython's
+# _NamedTupleMeta builds it: the fields live in the tuple payload,
+# each field name is a collections._tuplegetter descriptor, and
+# __new__/_make/_replace/_asdict/__repr__/__getnewargs__ are
+# generated methods.  A subclass of a host collections.namedtuple
+# class gets the same generated methods through PyClass.find,
+# because the host versions build real tuple-subclass instances
+# and cannot see the interpreted subclass.  The marker in the
+# namespace lets the interpreter recognise its own NamedTuple
+# classes again when Pyroboros runs Pyroboros.
+
+def _is_namedtuple_form(value):
+    """typing.NamedTuple itself, host or the shim's function."""
+    if value is _host_typing.NamedTuple:
+        return True
+    if isinstance(value, PyFunction):
+        return value.__dict__.get(
+            "_pyroboros_namedtuple_form") is True
+    return getattr(value, "_pyroboros_namedtuple_form",
+                   False) is True
+
+
+def _is_host_namedtuple(value):
+    """A host namedtuple class (collections.namedtuple, or a
+    host typing.NamedTuple): a tuple subclass carrying _fields
+    and _make in its own dict."""
+    return isinstance(value, type) and \
+        issubclass(value, _host_builtins.tuple) and \
+        "_fields" in value.__dict__ and \
+        "_make" in value.__dict__
+
+
+def _is_namedtuple_class(value):
+    if isinstance(value, PyClass):
+        return value.namespace.get(
+            "_pyroboros_namedtuple") is True
+    return _is_host_namedtuple(value)
+
+
+def _is_namedtuple_like_class(cls):
+    """An interpreted class that is a NamedTuple or inherits
+    from one (host or interpreted), so its instances carry a
+    plain tuple payload of field values."""
+    return isinstance(cls, PyClass) and any(
+        _is_namedtuple_class(entry) for entry in cls._full_mro)
+
+
+def _nt_value_repr(value):
+    """repr() for an annotation error message: the builtin
+    type wrappers stand for their host types, like CPython."""
+    resolved = _resolve_type(value)
+    if resolved is not value:
+        return repr(resolved)
+    if isinstance(value, tuple):
+        inner = ", ".join(_nt_value_repr(item)
+                          for item in value)
+        if len(value) == 1:
+            inner += ","
+        return "(" + inner + ")"
+    if isinstance(value, list):
+        return "[" + ", ".join(_nt_value_repr(item)
+                               for item in value) + "]"
+    return repr(value)
+
+
+def _nt_annotation_check(value, field, module):
+    """typing._type_check for a NamedTuple field annotation:
+    strings become ForwardRefs, None becomes NoneType, and
+    ClassVar/Final/plain special forms are CPython's TypeError."""
+    if isinstance(value, str):
+        return _host_typing.ForwardRef(value)
+    if value is None:
+        return type(None)
+    form = _annotation_form(value)
+    if form is _host_typing.ClassVar or \
+            form is _host_typing.Final or \
+            form is _host_typing.Generic or \
+            form is _host_typing.Protocol:
+        raise TypeError("%s is not valid as type argument"
+                        % (value,))
+    if isinstance(value, _host_typing._SpecialForm) or \
+            value is _host_typing.Generic or \
+            value is _host_typing.Protocol:
+        raise TypeError("Plain %s is not valid as type argument"
+                        % (value,))
+    if _host_builtins.type(value) is _host_builtins.tuple:
+        raise TypeError(
+            "field %s annotation must be a type Got %s."
+            % (field, _nt_value_repr(value)))
+    return value
+
+
+def _nt_validate_names(typename, fields):
+    """collections.namedtuple's type/field name rules."""
+    for name in [typename] + list(fields):
+        shown = name if isinstance(name, str) else str(name)
+        if not shown.isidentifier():
+            raise ValueError(
+                "Type names and field names must be valid "
+                "identifiers: %r" % shown)
+        if _host_keyword.iskeyword(shown):
+            raise ValueError(
+                "Type names and field names cannot be a "
+                "keyword: %r" % shown)
+    seen = set()
+    for name in fields:
+        if name.startswith("_"):
+            raise ValueError(
+                "Field names cannot start with an underscore: "
+                "%r" % name)
+        if name in seen:
+            raise ValueError(
+                "Encountered duplicate field name: %r" % name)
+        seen.add(name)
+
+
+def _nt_doc(name, fields):
+    return "%s(%s%s)" % (name, ", ".join(fields),
+                         "," if len(fields) == 1 else "")
+
+
+def _nt_bind_values(owner_name, fields, defaults, args, kwargs):
+    """Field values for a NamedTuple call, with CPython's
+    __new__ argument errors (naming the defining class)."""
+    if len(args) > len(fields):
+        required = len(fields) - len(defaults)
+        if required < len(fields):
+            takes = "from %d to %d" % (required + 1,
+                                       len(fields) + 1)
+        else:
+            takes = "%d" % (len(fields) + 1)
+        raise _Raise(TypeError(
+            "%s.__new__() takes %s positional argument%s but "
+            "%d were given"
+            % (owner_name, takes,
+               "" if len(fields) == 0 else "s", len(args) + 1)))
+    values = {}
+    for field, value in zip(fields, args):
+        values[field] = value
+    for key in kwargs:
+        if key in values:
+            raise _Raise(TypeError(
+                "%s.__new__() got multiple values for "
+                "argument %r" % (owner_name, key)))
+        if key not in fields:
+            raise _Raise(TypeError(
+                "%s.__new__() got an unexpected keyword "
+                "argument %r" % (owner_name, key)))
+    values.update(kwargs)
+    missing = []
+    for field in fields:
+        if field in values:
+            continue
+        if field in defaults:
+            values[field] = defaults[field]
+        else:
+            missing.append(field)
+    if missing:
+        quoted = ["%r" % field for field in missing]
+        if len(quoted) == 1:
+            listing = quoted[0]
+        elif len(quoted) == 2:
+            listing = quoted[0] + " and " + quoted[1]
+        else:
+            listing = ", ".join(quoted[:-1]) + ", and " + \
+                quoted[-1]
+        raise _Raise(TypeError(
+            "%s.__new__() missing %d required positional "
+            "argument%s: %s"
+            % (owner_name, len(missing),
+               "" if len(missing) == 1 else "s", listing)))
+    return [values[field] for field in fields]
+
+
+def _namedtuple_generated(owner_name, qualname, fields, defaults,
+                          annotations):
+    """The generated NamedTuple methods for one defining
+    class, as a dict of namespace entries.  The closures
+    capture the fields/defaults, so a subclass inherits them
+    unchanged (error messages name the defining class, like
+    CPython) while construction/repr use the actual class."""
+    fields = tuple(fields)
+    defaults = dict(defaults)
+    annotations = dict(annotations)
+
+    def nt_new(_cls_arg, *args, **kwargs):
+        values = _nt_bind_values(owner_name, fields, defaults,
+                                 args, kwargs)
+        if isinstance(_cls_arg, PyClass):
+            instance = PyInstance(_cls_arg)
+            instance.host_value = tuple(values)
+            return instance
+        if _cls_arg is _host_builtins.tuple:
+            return tuple(values)
+        if isinstance(_cls_arg, type):
+            try:
+                return _cls_arg.__new__(_cls_arg, *values)
+            except _Raise:
+                raise
+            except Exception as exc:
+                raise _Raise(exc)
+        raise _Raise(TypeError(
+            "tuple.__new__(%s): %s is not a subtype of tuple"
+            % (getattr(_cls_arg, "name", _cls_arg),
+               getattr(_cls_arg, "name", _cls_arg))))
+
+    def nt_make(_cls_arg, iterable):
+        interp = _find_interp(_cls_arg) \
+            if isinstance(_cls_arg, PyClass) else None
+        if interp is not None:
+            values = list(interp.iterate(iterable, None))
+        else:
+            values = list(iterable)
+        if len(values) != len(fields):
+            raise _Raise(TypeError(
+                "Expected %d arguments, got %d"
+                % (len(fields), len(values))))
+        if isinstance(_cls_arg, PyClass):
+            # Directly, like CPython's _make (tuple.__new__):
+            # a subclass __new__/__init__ does not run.
+            instance = PyInstance(_cls_arg)
+            instance.host_value = tuple(values)
+            return instance
+        return nt_new(_cls_arg, *values)
+
+    def nt_replace(self_obj, **kwds):
+        values = list(_payload(self_obj))
+        for field in fields:
+            if field in kwds:
+                values[fields.index(field)] = kwds.pop(field)
+        if kwds:
+            raise _Raise(ValueError(
+                "Got unexpected field names: %r"
+                % (list(kwds),)))
+        interp = _find_interp(self_obj.cls)
+        if interp is not None:
+            make = interp.get_attr(self_obj, "_make", None)
+            return interp.call_value(make, [values], {}, None)
+        return nt_make(self_obj.cls, values)
+
+    def nt_asdict(self_obj):
+        return dict(zip(fields, _payload(self_obj)))
+
+    def nt_repr(self_obj):
+        interp = _find_interp(self_obj.cls)
+        values = _payload(self_obj)
+        parts = []
+        for field, value in zip(fields, values):
+            shown = interp.to_repr(value) \
+                if interp is not None else repr(value)
+            parts.append("%s=%s" % (field, shown))
+        return "%s(%s)" % (self_obj.cls.name, ", ".join(parts))
+
+    def nt_getnewargs(self_obj):
+        return tuple(_payload(self_obj))
+
+    new_params = [("_cls", "POSITIONAL_OR_KEYWORD",
+                   _MISSING, _MISSING)]
+    for field in fields:
+        new_params.append((
+            field, "POSITIONAL_OR_KEYWORD",
+            defaults.get(field, _MISSING),
+            annotations.get(field, _MISSING)))
+    generated = {
+        "__new__": _GeneratedMethod(
+            nt_new, "__new__", signature=(new_params, _MISSING)),
+        "_make": _ClassMethod(_GeneratedMethod(
+            nt_make, "_make",
+            signature=([("cls", "POSITIONAL_OR_KEYWORD",
+                         _MISSING, _MISSING),
+                        ("iterable", "POSITIONAL_OR_KEYWORD",
+                         _MISSING, _MISSING)], _MISSING))),
+        "_replace": _GeneratedMethod(
+            nt_replace, "_replace",
+            signature=([("self", "POSITIONAL_ONLY",
+                         _MISSING, _MISSING),
+                        ("kwds", "VAR_KEYWORD",
+                         _MISSING, _MISSING)], _MISSING)),
+        "_asdict": _GeneratedMethod(nt_asdict, "_asdict"),
+        "__repr__": _GeneratedMethod(nt_repr, "__repr__"),
+        "__getnewargs__": _GeneratedMethod(
+            nt_getnewargs, "__getnewargs__"),
+    }
+    docs = {
+        "__new__": "Create new instance of %s"
+                   % _nt_doc(owner_name, fields),
+        "_make": "Make a new %s object from a sequence or "
+                 "iterable" % owner_name,
+        "_replace": "Return a new %s object replacing "
+                    "specified fields with new values"
+                    % owner_name,
+        "_asdict": "Return a new dict which maps field names "
+                   "to their values.",
+        "__repr__": "Return a nicely formatted representation "
+                    "string",
+        "__getnewargs__": "Return self as a plain tuple.  "
+                          "Used by copy and pickle.",
+    }
+    for attr, method in generated.items():
+        target = method.func if isinstance(method, _ClassMethod) \
+            else method
+        target.__qualname__ = "%s.%s" % (qualname, attr)
+        target.func.__qualname__ = target.__qualname__
+        target.func.__name__ = attr
+        target.__doc__ = docs[attr]
+        target.__module__ = "namedtuple_%s" % owner_name \
+            if attr == "__new__" else "collections"
+    generated["__new__"].__defaults__ = tuple(
+        defaults[field] for field in fields
+        if field in defaults)
+    generated["__new__"].__annotations__ = annotations
+    for index, field in enumerate(fields):
+        generated[field] = _tuplegetter(
+            index, "Alias for field number %d" % index)
+    return generated
+
+
+_HOST_NT_GENERATED = weakref.WeakKeyDictionary()
+
+
+def _host_namedtuple_generated(owner):
+    """The generated methods standing in for a host namedtuple
+    class's own, cached per defining class so identity holds
+    (C2.__new__ is C2.__new__)."""
+    generated = _HOST_NT_GENERATED.get(owner)
+    if generated is None:
+        generated = _namedtuple_generated(
+            owner.__name__, owner.__qualname__,
+            owner.__dict__["_fields"],
+            owner.__dict__.get("_field_defaults", {}),
+            owner.__dict__.get("__annotations__", {}))
+        _HOST_NT_GENERATED[owner] = generated
+    return generated
 
 
 def _payload(value):
@@ -9501,6 +9891,8 @@ def _host_get_attr(instance, name):
         if isinstance(class_value, PyFunction):
             return class_value.bind(instance)
         if isinstance(class_value, _GeneratedMethod):
+            if class_value.name == "__new__":
+                return class_value
             return class_value.bind(instance)
         if isinstance(class_value, _StaticMethod):
             return class_value.func
@@ -9975,11 +10367,22 @@ class PyInstance:
                 raise TypeError("__format__ must return a str, "
                                 "not %s" % type(result).__name__)
             return result
+        if not spec:
+            # object.__format__ with an empty spec is str(),
+            # so a NamedTuple formats as Point(x=1), not as
+            # its tuple payload.
+            return str(self)
         payload = _payload(self)
         if payload is not _MISSING:
-            return format(payload, spec)
-        if not spec:
-            return str(self)
+            try:
+                return format(payload, spec)
+            except TypeError as exc:
+                if str(exc).startswith(
+                        "unsupported format string passed to "):
+                    raise TypeError(
+                        "unsupported format string passed to "
+                        "%s.__format__" % self.cls.name)
+                raise
         raise TypeError("unsupported format string passed to "
                         "%s.__format__" % self.cls.name)
 
@@ -10468,11 +10871,11 @@ class _GeneratedMethod:
     def bind(self, instance):
         return _BoundGeneratedMethod(self, instance)
 
-    def __call__(self, *args, **kwargs):
-        return _host_call(self.func, *args, **kwargs)
+    def __call__(_generated_self, *args, **kwargs):
+        return _host_call(_generated_self.func, *args, **kwargs)
 
     def __repr__(self):
-        return "<function %s>" % self.name
+        return "<function %s>" % self.__qualname__
 
 
 class _BoundGeneratedMethod:
@@ -10488,10 +10891,11 @@ class _BoundGeneratedMethod:
         self.__func__ = method
         self.__name__ = method.name
         self.__qualname__ = method.__qualname__
+        self.__doc__ = getattr(method, "__doc__", None)
 
-    def __call__(self, *args, **kwargs):
-        return _host_call(self.method.func, self.__self__,
-                          *args, **kwargs)
+    def __call__(_bound_self, *args, **kwargs):
+        return _host_call(_bound_self.method.func,
+                          _bound_self.__self__, *args, **kwargs)
 
     def __repr__(self):
         return "<bound method %s of %r>" % (
@@ -11625,6 +12029,9 @@ class Interpreter:
     def make_class(self, name, bases, namespace, metaclass=None,
                    keywords=None, node=None):
         keywords = dict(keywords or {})
+        if any(_is_namedtuple_form(base) for base in bases):
+            return self._make_namedtuple_class(
+                name, bases, namespace, metaclass, keywords, node)
         if any(_is_typeddict_form(base) or
                _is_typeddict_class(base) for base in bases):
             return self._make_typeddict_class(
@@ -11670,6 +12077,102 @@ class Interpreter:
             return cls
         return self._make_class_raw(name, bases, namespace, metaclass,
                                     keywords, node)
+
+    def _make_namedtuple_class(self, name, bases, namespace,
+                               metaclass, keywords, node):
+        """class Point(NamedTuple) and friends, following
+        typing._NamedTupleMeta.__new__: the real base is tuple
+        (Generic stays for a generic NamedTuple), the annotated
+        names in order are the fields, namespace values for
+        them are the defaults, and the generated methods and
+        field descriptors replace the defaults in the
+        namespace.  User methods/properties/classmethods in
+        the body stay, like CPython."""
+        if keywords:
+            raise _Raise(TypeError(
+                "NamedTupleMeta.__new__() got an unexpected "
+                "keyword argument %r"
+                % (next(iter(keywords)),)))
+        if metaclass is not None and \
+                metaclass is not self.builtins.get("type") and \
+                metaclass is not type:
+            raise _Raise(TypeError(
+                "metaclass conflict: the metaclass of a derived "
+                "class must be a (non-strict) subclass of the "
+                "metaclasses of all its bases"))
+        for base in bases:
+            if _is_namedtuple_form(base) or \
+                    base is _host_typing.Generic:
+                continue
+            raise _Raise(TypeError(
+                "can only inherit from a NamedTuple type and "
+                "Generic"))
+        namespace = dict(namespace)
+        module = namespace.get("__module__", "__main__")
+        annotations = namespace.get("__annotations__", {})
+        if not isinstance(annotations, dict):
+            raise _Raise(TypeError(
+                "'%s' object is not iterable"
+                % self._type_name(annotations)))
+        fields = list(annotations)
+        defaults = {field: namespace[field] for field in fields
+                    if field in namespace}
+        default_fields = []
+        for field in fields:
+            if field in defaults:
+                default_fields.append(field)
+            elif default_fields:
+                raise _Raise(TypeError(
+                    "Non-default namedtuple field %s cannot "
+                    "follow default field%s %s"
+                    % (field,
+                       "s" if len(default_fields) > 1 else "",
+                       ", ".join(default_fields))))
+        try:
+            checked = {
+                field: _nt_annotation_check(
+                    annotations[field], field, module)
+                for field in fields}
+            _nt_validate_names(name, fields)
+        except (TypeError, ValueError) as exc:
+            raise _Raise(exc)
+        for attr in ("__new__", "__init__", "__slots__",
+                     "__getnewargs__", "_make", "_asdict",
+                     "_replace", "_fields", "_field_defaults"):
+            if attr in namespace:
+                raise _Raise(AttributeError(
+                    "Cannot overwrite NamedTuple attribute %s"
+                    % attr))
+        qualname = namespace.get("__qualname__", name)
+        generated = _namedtuple_generated(
+            name, qualname, fields, defaults, checked)
+        namespace["__annotations__"] = checked
+        namespace["_fields"] = tuple(fields)
+        namespace["_field_defaults"] = dict(defaults)
+        namespace.setdefault("__match_args__", tuple(fields))
+        namespace["__slots__"] = ()
+        if namespace.get("__doc__") is None:
+            namespace["__doc__"] = _nt_doc(name, fields)
+        namespace.setdefault("__orig_bases__", tuple(bases))
+        namespace["_pyroboros_namedtuple"] = True
+        for attr, method in generated.items():
+            if attr == "__repr__" and attr in namespace:
+                continue
+            namespace[attr] = method
+        actual = [_host_builtins.tuple
+                  if _is_namedtuple_form(base) else base
+                  for base in bases]
+        cls = self._make_class_raw(
+            name, actual, namespace, None, {}, node)
+        cls.has_dict = False
+        if cls._hash_implied_none:
+            # typing copies the body methods onto the class
+            # after creation, so an __eq__ in a NamedTuple
+            # body does not make instances unhashable the
+            # way it does in a plain class body.
+            del cls.namespace["__hash__"]
+            cls._hash_implied_none = False
+        return cls
 
     def _make_typeddict_class(self, name, bases, namespace,
                               metaclass, keywords, node):
@@ -11836,6 +12339,19 @@ class Interpreter:
             if hook is None or id(hook) in seen_hooks:
                 continue
             seen_hooks.add(id(hook))
+            if isinstance(hook, PyFunction) and any(
+                    entry.namespace.get(
+                        "_pyroboros_namedtuple") is True and
+                    entry.namespace.get("__init_subclass__")
+                    is hook
+                    for entry in base.mro()):
+                # typing copies a NamedTuple body's methods
+                # onto the class after creation, so a plain
+                # __init_subclass__ there never got the
+                # implicit classmethod conversion: CPython
+                # calls it with only the keywords.
+                self.call_value(hook, [], keywords or {}, node)
+                continue
             self.call_value(self._bind_for_class(hook, cls), [],
                             keywords or {}, node)
         return cls
@@ -15216,7 +15732,15 @@ class Interpreter:
         new = cls.lookup("__new__")
         host_base = cls._host_base
         if new is not None:
-            instance = self.call_value(self._bind_for_class(new, cls),
+            if isinstance(new, _GeneratedMethod):
+                # A generated __new__ (NamedTuple) takes the
+                # class explicitly, like the staticmethod
+                # CPython installs; bind it here, where the
+                # class is implicit.
+                bound_new = new.bind(cls)
+            else:
+                bound_new = self._bind_for_class(new, cls)
+            instance = self.call_value(bound_new,
                                        args, kwargs, node)
             if not (isinstance(instance, PyInstance) and
                     instance.cls.is_subclass_of(cls)):
@@ -15313,6 +15837,11 @@ class Interpreter:
         if isinstance(value, PyFunction):
             return value.bind(instance)
         if isinstance(value, _GeneratedMethod):
+            if value.name == "__new__":
+                # __new__ is implicitly a staticmethod: access
+                # through an instance or super() still expects
+                # the class explicitly, like CPython.
+                return value
             return value.bind(instance)
         if isinstance(value, _StaticMethod):
             return value.func
@@ -17821,6 +18350,17 @@ class Interpreter:
                     # the host entry would reduce the payload.
                     continue
                 raw = entry.__dict__[name]
+                if _is_host_namedtuple(entry) and (
+                        name in ("__new__", "_make", "_replace",
+                                 "_asdict", "__repr__",
+                                 "__getnewargs__") or
+                        name in entry.__dict__["_fields"]):
+                    generated = _host_namedtuple_generated(
+                        entry)[name]
+                    if name in entry.__dict__["_fields"]:
+                        return generated.__get__(
+                            instance, instance.cls)
+                    return self.bind_maybe(generated, instance)
                 if name == "__new__":
                     def host_new(cls_arg, *args, **kwargs):
                         created = PyInstance(cls_arg)
@@ -18377,6 +18917,18 @@ class Interpreter:
                 if isinstance(method, _StaticMethod):
                     return self.call_value(method.func, [key], {},
                                            node)
+                if isinstance(method, PyFunction) and any(
+                        entry.namespace.get(
+                            "_pyroboros_namedtuple") is True and
+                        entry.namespace.get("__class_getitem__")
+                        is method
+                        for entry in obj.mro()):
+                    # Same typing copy-after-creation quirk
+                    # as __init_subclass__: no implicit
+                    # classmethod conversion in a NamedTuple
+                    # body, so only the key is passed.
+                    return self.call_value(method, [key], {},
+                                           node)
                 return self.call_value(
                     self._bind_for_class(method, obj), [key], {},
                     node)
@@ -18689,11 +19241,23 @@ class Interpreter:
                         "TypeError: __format__ must return a str, "
                         "not %s" % type(result).__name__, None)
                 return result
+            if not spec:
+                # object.__format__ with an empty spec is
+                # str(), so a NamedTuple formats as
+                # Point(x=1), not as its tuple payload.
+                return self.to_str(value)
             payload = _payload(value)
             if payload is not _MISSING:
                 try:
                     return format(payload, spec)
                 except Exception as exc:
+                    if isinstance(exc, TypeError) and \
+                            str(exc).startswith(
+                                "unsupported format string "
+                                "passed to "):
+                        exc = TypeError(
+                            "unsupported format string passed "
+                            "to %s.__format__" % value.cls.name)
                     self._note_raised(exc)
                     raise _Raise(exc)
         try:
@@ -19418,6 +19982,46 @@ class Interpreter:
         TypedDict.__qualname__ = "TypedDict"
         TypedDict.__module__ = "typing"
 
+        def NamedTuple(typename, fields=None, **kwargs):
+            # The functional syntax, building the same PyClass
+            # the class syntax builds, so subclassing, pickle
+            # and get_type_hints all see one representation.
+            if fields is not None and kwargs:
+                raise _Raise(TypeError(
+                    "Either list of fields or keywords can be "
+                    "provided to NamedTuple, not both"))
+            if fields is None:
+                fields = kwargs.items()
+            module = interp.current_globals().get(
+                "__name__", "__main__")
+            annotations = {}
+            field_names = []
+            try:
+                for field_name, field_type in fields:
+                    annotations[field_name] = \
+                        _nt_annotation_check(
+                            field_type, field_name, module)
+                    field_names.append(field_name)
+                # Validate with duplicates still present: the
+                # annotations dict alone would collapse them.
+                _nt_validate_names(typename, field_names)
+            except _Raise:
+                raise
+            except Exception as exc:
+                raise _Raise(exc)
+            namespace = {
+                "__annotations__": annotations,
+                "__module__": module,
+                "__qualname__": typename,
+            }
+            return interp.make_class(
+                typename, [NamedTuple], namespace, None, {},
+                None)
+
+        NamedTuple._pyroboros_namedtuple_form = True
+        NamedTuple.__qualname__ = "NamedTuple"
+        NamedTuple.__module__ = "typing"
+
         def is_typeddict(tp):
             return _is_typeddict_class(tp)
 
@@ -19464,6 +20068,7 @@ class Interpreter:
         env.vars["get_args"] = get_args
         env.vars["get_type_hints"] = get_type_hints
         env.vars["TypedDict"] = TypedDict
+        env.vars["NamedTuple"] = NamedTuple
         env.vars["is_typeddict"] = is_typeddict
         env.vars["runtime_checkable"] = runtime_checkable
 
@@ -21074,9 +21679,16 @@ class Interpreter:
             if isinstance(cls, PyClass):
                 instance = PyInstance(cls)
                 if cls._host_base is not None:
-                    instance.host_value = interp._host_new(
-                        cls._host_base, list(args), kwargs or {},
-                        None)
+                    if _is_namedtuple_like_class(cls) and \
+                            not kwargs:
+                        # __getnewargs__ feeds the field
+                        # values, which are the tuple payload
+                        # itself, not tuple() arguments.
+                        instance.host_value = tuple(args)
+                    else:
+                        instance.host_value = interp._host_new(
+                            cls._host_base, list(args),
+                            kwargs or {}, None)
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -21596,9 +22208,16 @@ class Interpreter:
             if isinstance(cls, PyClass):
                 instance = PyInstance(cls)
                 if cls._host_base is not None:
-                    instance.host_value = interp._host_new(
-                        cls._host_base, list(args), kwargs or {},
-                        None)
+                    if _is_namedtuple_like_class(cls) and \
+                            not kwargs:
+                        # __getnewargs__ feeds the field
+                        # values, which are the tuple payload
+                        # itself, not tuple() arguments.
+                        instance.host_value = tuple(args)
+                    else:
+                        instance.host_value = interp._host_new(
+                            cls._host_base, list(args),
+                            kwargs or {}, None)
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -23718,6 +24337,14 @@ class Interpreter:
                                                  _MISSING),
                         eval_str, globals_dict, locals_dict,
                         obj.func.closure.root().vars)
+                if isinstance(obj.func, _GeneratedMethod):
+                    parameters, return_annotation = \
+                        generated_parameters(obj.func)
+                    if skip_bound or force_skip_first:
+                        parameters = bound_adjust(parameters)
+                    return finish_signature(
+                        parameters, return_annotation, eval_str,
+                        globals_dict, locals_dict, {})
                 host_sig = host.signature(obj.func)
                 if skip_bound or force_skip_first:
                     return host._signature_bound_method(host_sig)
@@ -25710,6 +26337,8 @@ class _BoundClassMethod:
         self.__qualname__ = func.qualname \
             if isinstance(func, PyFunction) \
             else getattr(func, "__qualname__", self.__name__)
+        self.__doc__ = func.doc if isinstance(func, PyFunction) \
+            else getattr(func, "__doc__", None)
 
     def __call__(self, *args, **kwargs):
         return _host_call(self.interp.call_value, self.func,

@@ -8356,6 +8356,285 @@ class P:
 p = P()
 print(p.val, p.val, p.n, partial(lambda a, b: a + b, 1)(2))
 """,
+    """
+import typing
+class Point(typing.NamedTuple):
+    x: int
+    y: int = 0
+    kind = "pt"
+    def total(self): return self.x + self.y
+    @property
+    def double(self): return self.x * 2
+    @classmethod
+    def origin(cls): return cls(0, 0)
+    @staticmethod
+    def label(): return "point"
+p = Point(1)
+print(p, Point(1, 2), Point(x=3, y=4), Point(y=5, x=6))
+print(p.x, p.y, p.total(), p.double, Point.origin(), Point.label(),
+      p.kind, Point.kind)
+print(Point._fields, Point._field_defaults, Point.__annotations__,
+      Point.__match_args__, Point.__bases__, Point.__doc__)
+print(p._asdict(), p._replace(y=9), Point._make([3, 4]),
+      Point._make(iter([5, 6])))
+print(tuple(p), list(p), len(p), p[0], p[-1], p[1:], isinstance(p, tuple),
+      isinstance(p, Point), issubclass(Point, tuple))
+a, b = p
+print(a, b, p == (1, 0), p == Point(1), hash(p) == hash((1, 0)),
+      p < Point(1, 1), p + (9,), (9,) + p, p * 2)
+for code in ["Point()", "Point(1, 2, 3)", "Point(1, z=2)",
+             "Point(1, x=2)", "p.x = 9", "p.new = 1", "del p.x",
+             "p._replace(z=1)", "Point._make([1])",
+             "Point._make([1, 2, 3])"]:
+    try:
+        exec(code, {"Point": Point, "p": p})
+    except Exception as e:
+        print(code, type(e).__name__, e)
+print(hasattr(p, "__dict__"), Point.__slots__)
+""",
+    """
+import typing
+P = typing.NamedTuple("P", [("a", int), ("b", str)])
+Q = typing.NamedTuple("Q", a=int, b=str)
+E = typing.NamedTuple("E")
+print(P(1, "s"), Q(2, "t"), E(), P._fields, P.__annotations__,
+      E._fields, bool(E()))
+class Sub(P):
+    def shout(self): return self.b.upper()
+print(Sub(1, "hi"), Sub(1, "hi").shout())
+for code in ["typing.NamedTuple()",
+             "typing.NamedTuple('P', [('x', int)], y=str)",
+             "typing.NamedTuple('P', [('_x', int)])",
+             "typing.NamedTuple('P', [('class', int)])",
+             "typing.NamedTuple('P', [('1x', int)])",
+             "typing.NamedTuple('P', [('x', int), ('x', int)])",
+             "typing.NamedTuple('class', [('x', int)])",
+             "typing.NamedTuple(123, [])",
+             "typing.NamedTuple('P', [(123, int)])",
+             "typing.NamedTuple('P', x=typing.ClassVar[int])"]:
+    try:
+        eval(code, {"typing": typing})
+    except Exception as e:
+        print(code, type(e).__name__, e)
+for code in ["class D(typing.NamedTuple):\\n    x: int = 1\\n    y: int",
+             "class D(typing.NamedTuple):\\n    _x: int",
+             "class D(typing.NamedTuple):\\n    x: typing.ClassVar[int] = 5",
+             "class D(typing.NamedTuple):\\n    x: int\\n    __new__ = 1",
+             "class D(typing.NamedTuple):\\n    x: int\\n    _make = 1",
+             "class D(typing.NamedTuple, dict):\\n    x: int",
+             "class D(typing.NamedTuple, total=False):\\n    x: int"]:
+    try:
+        exec(code, {"typing": typing})
+    except Exception as e:
+        print(type(e).__name__, e)
+""",
+    """
+import typing, collections
+class Point(typing.NamedTuple):
+    x: int
+    y: int = 0
+class Sub(Point):
+    def extra(self): return 99
+print(Sub(1, 2), Sub(1).extra(), Sub._fields, Sub._make([3, 4]),
+      Sub(1)._replace(y=7), type(Sub(1)._replace(y=7)))
+class SubField(Point):
+    z: int = 3
+print(SubField(1, 2), SubField._fields, SubField.z,
+      SubField.__annotations__)
+try:
+    print(SubField(1, 2, 3))
+except Exception as e:
+    print(type(e).__name__, e)
+class SubNew(Point):
+    def __new__(cls, x, y=0): return super().__new__(cls, x + 1, y)
+print(SubNew(1), SubNew._make([1, 2]), SubNew(1)._replace(y=7))
+class SubInit(Point):
+    def __init__(self, x, y=0): self.tag = x * 10
+print(SubInit(2), SubInit(2).tag, SubInit._make([2, 3]).__dict__)
+class SubSlots(Point):
+    __slots__ = ()
+try:
+    SubSlots(1).new = 1
+except Exception as e:
+    print(type(e).__name__, e)
+s = Sub(1, 2)
+s.new = 9
+print(s.__dict__, s._asdict())
+match s:
+    case Sub(x, y): print("match", x, y)
+C = collections.namedtuple("C", ["x", "y"], defaults=[9])
+class C2(C):
+    def m(self): return self.x * self.y
+c = C2(2)
+print(c, c.m(), C2._fields, c._asdict(), c._replace(y=5),
+      C2._make([1, 2]), isinstance(c, C), isinstance(c, tuple))
+class C3(C):
+    z: int = 3
+    def via_super(self):
+        return super()._replace(y=3), super().x, super()._make([7, 8])
+print(C3(1, 2), C3(1, 2).via_super())
+for code in ["C2()", "C2(1, 2, 3)", "C2(z=1)", "c.x = 9"]:
+    try:
+        exec(code, {"C2": C2, "c": c})
+    except Exception as e:
+        print(code, type(e).__name__, e)
+match c:
+    case C2(x, y): print("cmatch", x, y)
+""",
+    """
+import typing
+from typing import Generic, TypeVar, NamedTuple
+T = TypeVar("T")
+class Box(NamedTuple, Generic[T]):
+    val: T
+print(Box(3), Box[int](4), type(Box[int](4)), Box.__parameters__,
+      Box.__bases__)
+class IntBox(Box[int]): pass
+print(IntBox(5), IntBox._fields)
+class G[T](NamedTuple):
+    val: T
+print(G(1), G.__parameters__, G[int](2), type(G[int](2)))
+class Pair(NamedTuple, Generic[T]):
+    first: T
+    second: T = None
+print(Pair("a"), Pair[int](1, 2))
+""",
+    """
+import typing, collections, copy, pickle, json, dataclasses, operator
+class Point(typing.NamedTuple):
+    x: int
+    y: int = 0
+p = Point(1, 2)
+print(copy.copy(p), copy.deepcopy(p),
+      [pickle.loads(pickle.dumps(p, protocol=proto))
+       for proto in range(6)])
+print(json.dumps(p), json.dumps({"p": p}),
+      operator.attrgetter("x")(p), operator.itemgetter(1)(p))
+print(p.__getnewargs__(), p.__reduce_ex__(2)[1])
+class Sub(Point): pass
+s = Sub(3, 4)
+s.new = 9
+print(copy.copy(s).__dict__,
+      pickle.loads(pickle.dumps(s)).__dict__)
+C = collections.namedtuple("C", ["x", "y"], defaults=[9])
+class C2(C): pass
+print(copy.copy(C2(1)), copy.deepcopy(C2(1, 2)),
+      pickle.loads(pickle.dumps(C2(1, 2))))
+@dataclasses.dataclass
+class Holder:
+    point: Point
+    n: int = 1
+h = Holder(p)
+print(h, dataclasses.asdict(h), copy.deepcopy(h),
+      pickle.loads(pickle.dumps(h)))
+print({p: "v"}[Point(1, 2)], len({p, Point(1, 2), (1, 2)}),
+      sorted([Point(2), Point(1, 5), Point(1, 2)]))
+""",
+    """
+import typing, inspect
+class Point(typing.NamedTuple):
+    x: int
+    y: int = 0
+p = Point(1, 2)
+print(inspect.signature(Point), inspect.signature(Point.__new__),
+      inspect.signature(Point._make), inspect.signature(p._make),
+      inspect.signature(Point._replace),
+      inspect.signature(p._replace))
+print(inspect.getfullargspec(Point),
+      inspect.isfunction(Point.__new__),
+      inspect.ismethod(Point._make),
+      inspect.isfunction(Point._replace))
+print(typing.get_type_hints(Point), Point.__new__.__defaults__,
+      Point.__new__.__annotations__)
+print(Point.x, type(Point.x).__name__, Point.x.__doc__,
+      Point.__new__.__doc__, Point._make.__doc__)
+print([name for name, value in inspect.getmembers(p)
+       if not name.startswith("__")])
+print(sorted(name for name in dir(p)
+             if not name.startswith("__")))
+print(format(p), f"{p}", f"{p!r}")
+try:
+    print(format(p, ">20"))
+except Exception as e:
+    print(type(e).__name__, e)
+""",
+    """
+from __future__ import annotations
+import typing, inspect
+class Point(typing.NamedTuple):
+    x: int
+    y: str = "a"
+    def label(self) -> str: return self.y * self.x
+print(Point(2), Point(2).label(), Point.__annotations__)
+print(typing.get_type_hints(Point), inspect.signature(Point))
+""",
+    """
+import typing
+class Weird(typing.NamedTuple):
+    self: int
+    cls: int = 2
+    count: int = 3
+w = Weird(1)
+print(w, Weird(self=4, cls=5, count=6), w.self, w.cls, w.count,
+      w._replace(self=9))
+class M(typing.NamedTuple):
+    x: int
+    def x(self): return 99
+print(M(1), M(1).x, callable(M._field_defaults["x"]))
+class Custom(typing.NamedTuple):
+    x: int
+    def __repr__(self): return "custom(%r)" % self.x
+print(repr(Custom(1)), str(Custom(1)), [Custom(2)])
+class EqOnly(typing.NamedTuple):
+    x: int
+    def __eq__(self, other): return True
+print(EqOnly(1) == EqOnly(2), EqOnly.__hash__ is not None,
+      hash(EqOnly(1)) == hash((1,)))
+class Hook(typing.NamedTuple):
+    x: int
+    def __init_subclass__(**kw): print("hook", kw)
+class HookChild(Hook, tag=1): pass
+print(HookChild(1))
+class Hook2(typing.NamedTuple):
+    x: int
+    @classmethod
+    def __init_subclass__(cls, **kw):
+        print("hook2", cls.__name__, kw)
+class Hook2Child(Hook2, tag=2): pass
+print(Hook2Child(1))
+def make():
+    class Local(typing.NamedTuple):
+        a: int
+        b: str = "z"
+        def shout(self): return self.b.upper()
+    return Local(1)
+print(make(), make().shout(), make()._asdict())
+""",
+    """
+import typing
+from functools import singledispatch
+class Point(typing.NamedTuple):
+    x: int
+    y: int = 0
+@singledispatch
+def describe(value): return "other"
+@describe.register
+def _(value: Point): return "point"
+print(describe(Point(1)), describe((1, 2)), describe("s"))
+match Point(1, 2):
+    case Point(x, y): print("pos", x, y)
+match Point(1, 2):
+    case Point(x=x): print("kw", x)
+match (1, 2):
+    case Point(x, y): print("tuple", x, y)
+    case _: print("no match")
+class Cfg(typing.NamedTuple):
+    point: Point
+    tags: list[int] = []
+    maybe: typing.Optional[str] = None
+print(Cfg(Point(1)), typing.get_type_hints(Cfg))
+print(Cfg(Point(1)).tags is Cfg(Point(2)).tags)
+""",
 ]
 
 

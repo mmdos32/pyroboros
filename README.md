@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.41.0
+## What works in v0.42.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -302,6 +302,33 @@ python3 pyroboros.py examples/demo.py
   `lru_cache`, `wraps`, `cached_property`, ...) keeps its
   host identity and already worked through the host
   protocol slots
+- `typing.NamedTuple`, implemented in Pyroboros itself (the
+  host metaclass cannot see interpreted classes, and
+  subclassing a `collections.namedtuple` class used to fail
+  outright): the class syntax with annotated fields in order,
+  defaults (`_field_defaults`, non-default-after-default is
+  CPython's `TypeError`), methods/properties/classmethods in
+  the body, `_fields`/`_make`/`_asdict`/`_replace`,
+  `__annotations__`, `__match_args__`, `Point(x=1, y=0)` repr,
+  tuple equality/hash/indexing/unpacking, immutability
+  (field assignment is `AttributeError: can't set
+  attribute`), construction by position and keyword with
+  CPython's `__new__` argument errors, and field-name rules
+  (no leading underscore, no keywords, no duplicates;
+  `ClassVar`/`Final` annotations rejected like CPython).
+  The functional syntax (`NamedTuple('Point', [('x', int)])`
+  and `NamedTuple('Point', x=int)`) builds the same class.
+  Generic NamedTuples work (`class Box(NamedTuple,
+  Generic[T])`, PEP 695 parameters, `Box[int](...)`), and so
+  does subclassing a NamedTuple or a `collections.namedtuple`
+  class -- extra methods, an overridden `__new__`/`__init__`,
+  `__slots__`, and CPython's rule that an annotated name in a
+  subclass does not add a field. Instances copy, deepcopy
+  and pickle (protocols 0-5) through `__getnewargs__`, encode
+  as JSON arrays, and `inspect.signature`/`get_type_hints`
+  see the field signature. The field descriptor reprs like
+  `collections._tuplegetter` and pickles as one, though it
+  is not an instance of the host class
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -748,7 +775,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-426 differential tests: every snippet must print exactly what CPython
+435 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
