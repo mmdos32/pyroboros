@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.47.0
+## What works in v0.48.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -466,6 +466,32 @@ python3 pyroboros.py examples/demo.py
   so a `__format__` override runs with the empty spec
   (while `Decimal`'s C `__format__` still formats the
   number, ignoring a `__str__` override)
+- `decimal`/`fractions`/`uuid`/`ipaddress` host-interop
+  edges: subclass `repr`s name the subclass (`MyUUID('...')`,
+  `MyNet('10.0.0.0/8')`, `MyND(mu=0.0, sigma=1.0)`), address/
+  interface +/- `int` and a network's `supernet()`/
+  `subnets()`/`address_exclude()` keep the subclass (hosts
+  and `network_address` stay plain), and a `__str__` override
+  is what `repr`, `format` with an empty/`s` spec,
+  `compressed` and an IPv4 `exploded` show, like CPython.
+  Subclassing `IPv4Network`/`IPv6Network` works at all (its
+  plain-Python methods build `self.__class__(...)`, which
+  leaked the interpreter's wrapper and crashed `subnets()`,
+  `copy` and `pickle`), `collapse_addresses` accepts address
+  and network subclass instances (a merged supernet keeps
+  the subclass), and `get_mixed_type_key` returns the
+  subclass instance itself. `UUID(bytes=MyBytes(...))` and
+  the other keyword forms accept subclass instances, a
+  `Fraction` subclass's `super().__new__(cls, ...)` reaches
+  `Fraction.__new__` (not `ABCMeta.__new__`), zero-argument
+  `super()` works inside `@classmethod`/`@staticmethod`/
+  `property` too, protocol 0/1 pickle of `UUID`/`NormalDist`
+  subclass instances works, `copy.copy` of a `Context`
+  subclass is the plain `Context` CPython answers, and host
+  `TypeError`s name the subclass (`conversion from MyStr to
+  Decimal`, `NormalDist.pdf` naming `MyDec` and a plain
+  interpreted class alike) instead of the payload type or
+  the wrapper
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -912,7 +938,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-481 differential tests: every snippet must print exactly what CPython
+489 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

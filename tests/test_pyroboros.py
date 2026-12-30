@@ -9746,6 +9746,200 @@ print(operator.add(datetime.timedelta(days=1), MyDate(2026, 1, 2)),
       type(operator.add(datetime.timedelta(days=1),
                         MyDate(2026, 1, 2))).__name__)
 """,
+    """
+from decimal import Decimal, Context
+import copy, pickle
+class MyDec(Decimal): pass
+class MyStr(str): pass
+class MyCtx(Context): pass
+try:
+    MyDec("1.5").quantize(MyStr("0.01"))
+except TypeError as exc:
+    print("TypeError", exc)
+mc = MyCtx(prec=3)
+print(type(copy.copy(mc)).__name__,
+      type(copy.deepcopy(mc)).__name__)
+for proto in (0, 4):
+    v = pickle.loads(pickle.dumps(mc, protocol=proto))
+    print(proto, v.prec, type(v).__name__)
+print(mc.create_decimal(MyStr("1.2345")),
+      type(mc.create_decimal("1.5")).__name__)
+""",
+    """
+from fractions import Fraction
+import abc, copy, pickle
+class Tagged(Fraction):
+    def __new__(cls, *args, tag=None):
+        obj = super().__new__(cls, *args)
+        obj.tag = tag
+        return obj
+t = Tagged(1, 2, tag="x")
+print(t, t.tag, type(t).__name__)
+print(copy.copy(t).tag, copy.deepcopy(t).tag)
+v = pickle.loads(pickle.dumps(t))
+print(v, type(v).__name__, v.tag)
+class MyFrac(Fraction):
+    @classmethod
+    def make(cls):
+        return super().from_float(0.5)
+print(MyFrac.make(), type(MyFrac.make()).__name__)
+class Shape(abc.ABC):
+    @classmethod
+    def kind(cls):
+        return "shape"
+class Circle(Shape):
+    @classmethod
+    def kind(cls):
+        return super().kind() + "/circle"
+print(Circle.kind())
+""",
+    """
+class A:
+    def hi(self):
+        return "A"
+    @classmethod
+    def kind(cls):
+        return "A"
+class B(A):
+    @classmethod
+    def kind(cls):
+        return super().kind() + "/B"
+    @staticmethod
+    def make(obj):
+        return super().hi()
+    @property
+    def x(self):
+        return super().hi()
+print(B.kind(), B.make(B()), B().x)
+""",
+    """
+import uuid, copy, pickle
+class MyUUID(uuid.UUID): pass
+class MyStr(str): pass
+class MyInt(int): pass
+class MyBytes(bytes): pass
+u = MyUUID("12345678-1234-5678-1234-567812345678")
+print(u, repr(u), [u], type(u).__name__)
+print(MyUUID(int=MyInt(5)), MyUUID(bytes=MyBytes(b"\\x00" * 16)))
+print(MyUUID(bytes_le=MyBytes(b"\\x00" * 16)),
+      MyUUID(hex=MyStr("12345678123456781234567812345678")))
+class ViaSuper(uuid.UUID):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+print(ViaSuper(bytes=MyBytes(b"\\x00" * 16)))
+ns = MyUUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+print(uuid.uuid3(ns, "example.com"),
+      uuid.uuid5(ns, MyStr("example.com")))
+print(type(copy.copy(u)).__name__,
+      type(copy.deepcopy(u)).__name__)
+for proto in range(6):
+    v = pickle.loads(pickle.dumps(u, protocol=proto))
+    print(proto, v, type(v).__name__)
+""",
+    """
+import ipaddress
+class MyV4(ipaddress.IPv4Address): pass
+class MyV6(ipaddress.IPv6Address): pass
+class MyIface(ipaddress.IPv4Interface): pass
+a = MyV4("192.168.1.1")
+print(a, repr(a), [a], type(a + 1).__name__, type(a - 1).__name__)
+print(MyV6("2001:db8::1"), repr(MyV6("2001:db8::1")),
+      type(MyV6("2001:db8::1") + 1).__name__)
+iface = MyIface("192.168.1.1/24")
+print(iface, repr(iface), type(iface + 1).__name__,
+      type(iface.ip).__name__, type(iface.network).__name__)
+class StrV4(ipaddress.IPv4Address):
+    def __str__(self):
+        return "MYV4"
+s = StrV4("10.0.0.1")
+print(str(s), repr(s), f"{s}", format(s, ">10s"),
+      s.exploded, s.compressed, format(s, "b"))
+try:
+    format(s, "d")
+except TypeError as exc:
+    print("TypeError", exc)
+class StrV6(ipaddress.IPv6Address):
+    def __str__(self):
+        return "::1"
+print(StrV6("2001:db8::1").exploded,
+      StrV6("2001:db8::1").compressed)
+""",
+    """
+import ipaddress, copy, pickle
+class MyNet(ipaddress.IPv4Network): pass
+class MyV4(ipaddress.IPv4Address): pass
+net = MyNet("192.168.1.0/24")
+print(net, repr(net), [net], type(net).__name__)
+print([type(x).__name__ for x in net.subnets(new_prefix=25)],
+      type(net.supernet()).__name__)
+print([type(x).__name__ for x in
+       net.address_exclude(MyNet("192.168.1.0/25"))])
+print([type(x).__name__ for x in list(net.hosts())[:1]],
+      type(net[0]).__name__,
+      type(net.network_address).__name__)
+print(MyV4("192.168.1.5") in net,
+      MyNet("192.168.1.0/25") in net,
+      net.overlaps(MyNet("192.168.1.128/25")))
+print(sorted([MyNet("10.0.0.0/8"),
+              ipaddress.IPv4Network("172.16.0.0/12")]))
+host_route = MyNet("192.168.1.1/32")
+print(list(host_route.subnets())[0] is host_route)
+print(net.__reduce__()[0].__name__)
+print(type(copy.copy(net)).__name__,
+      type(copy.deepcopy(net)).__name__)
+for proto in range(6):
+    v = pickle.loads(pickle.dumps(net, protocol=proto))
+    print(proto, v, type(v).__name__)
+""",
+    """
+import ipaddress
+class MyNet(ipaddress.IPv4Network): pass
+class MyV4(ipaddress.IPv4Address): pass
+print(list(ipaddress.collapse_addresses(
+    [MyV4("192.168.1.0"), MyV4("192.168.1.1")])))
+print(list(ipaddress.collapse_addresses(
+    [MyNet("192.168.1.0/25"),
+     ipaddress.IPv4Network("192.168.1.128/25")])))
+a = MyV4("10.0.0.1")
+print(ipaddress.get_mixed_type_key(a),
+      ipaddress.get_mixed_type_key(a)[1] is a)
+print(ipaddress.get_mixed_type_key(MyNet("10.0.0.0/8")))
+print(sorted([MyNet("10.0.0.0/8"), a],
+             key=ipaddress.get_mixed_type_key))
+print(list(ipaddress.summarize_address_range(
+    MyV4("192.168.1.0"), MyV4("192.168.1.255"))))
+""",
+    """
+import statistics, pickle
+from decimal import Decimal
+from fractions import Fraction
+class MyInt(int): pass
+class MyDec(Decimal): pass
+class MyFrac(Fraction): pass
+class MyND(statistics.NormalDist): pass
+print(statistics.median([MyInt(1), MyInt(3), MyInt(2)]),
+      statistics.median([MyDec(1), MyDec(2)]),
+      type(statistics.median([MyDec(1), MyDec(2)])).__name__)
+print(statistics.median([MyFrac(1, 2), MyFrac(1, 3)]),
+      statistics.mode([MyInt(1), MyInt(1), MyInt(2)]))
+print(statistics.quantiles([MyInt(1), MyInt(2), MyInt(3),
+                            MyInt(4)]))
+nd = MyND(0, 1)
+print(nd, type(nd).__name__, nd.pdf(0))
+for proto in (0, 4):
+    v = pickle.loads(pickle.dumps(nd, protocol=proto))
+    print(proto, v, type(v).__name__)
+class Custom:
+    pass
+try:
+    statistics.NormalDist(0, 1).pdf(MyDec(0))
+except TypeError as exc:
+    print("TypeError", exc)
+try:
+    statistics.NormalDist(0, 1).pdf(Custom())
+except TypeError as exc:
+    print("TypeError", exc)
+""",
 ]
 
 

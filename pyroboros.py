@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.47.0"
+VERSION = "0.48.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -8433,6 +8433,24 @@ def _c3_merge(sequences):
     return result
 
 
+def _set_owner_class(value, cls):
+    """Record the defining class on a namespace function, for
+    zero-argument super() and the implicit __class__ cell.
+    A function wrapped by @classmethod/@staticmethod/property
+    counts too: CPython gives those the same __class__ cell,
+    so super() works inside them."""
+    if isinstance(value, PyFunction):
+        value.owner_class = cls
+        return
+    func = getattr(value, "func", None)
+    if isinstance(func, PyFunction):
+        func.owner_class = cls
+    for attr in ("fget", "fset", "fdel"):
+        func = getattr(value, attr, None)
+        if isinstance(func, PyFunction):
+            func.owner_class = cls
+
+
 class PyClass:
     def __init__(self, name, bases, namespace, metaclass=None,
                  is_metaclass=False):
@@ -8460,8 +8478,7 @@ class PyClass:
         self._full_mro = self._compute_mro()
         self._host_base = self._compute_host_base()
         for value in namespace.values():
-            if isinstance(value, PyFunction):
-                value.owner_class = self
+            _set_owner_class(value, self)
         # __slots__: instances get no __dict__ unless a base (or an
         # explicit '__dict__' slot) provides one, like CPython.
         self.own_slots = []
@@ -8604,7 +8621,13 @@ class PyClass:
         solid library types (OrderedDict, Decimal, datetime).
         Exception and metaclass bases keep their existing
         representation, and plain host classes / ABCs (same
-        instance size as object) carry no payload."""
+        instance size as object) carry no payload -- unless
+        the plain host base defines __reduce__ in Python
+        (ipaddress.IPv4Network/IPv6Network): its methods
+        build self.__class__(...) and name type(self)
+        (subnets, supernet, __repr__, __reduce__), which
+        only a real instance answers correctly; bound to
+        the wrapper they leak PyInstance and crash."""
         for entry in self._full_mro[1:]:
             if not isinstance(entry, type) or entry is object:
                 continue
@@ -8612,6 +8635,10 @@ class PyClass:
                     issubclass(entry, type):
                 return None
             if PyClass._solid_base(entry) is not None:
+                return entry
+            if any(isinstance(klass.__dict__.get("__reduce__"),
+                              types.FunctionType)
+                   for klass in entry.__mro__[:-1]):
                 return entry
         return None
 
@@ -8818,8 +8845,7 @@ class PyClass:
             return
         namespace = object.__getattribute__(self, "namespace")
         namespace[name] = value
-        if isinstance(value, PyFunction):
-            value.owner_class = self
+        _set_owner_class(value, self)
 
     def __delattr__(self, name):
         if name.startswith("_") or name in (
@@ -9478,6 +9504,11 @@ _REPR_TYPE_NAME_BASES = {
     ("pathlib", "PurePath"), ("pathlib", "PurePosixPath"),
     ("pathlib", "PureWindowsPath"), ("pathlib", "Path"),
     ("pathlib", "PosixPath"), ("pathlib", "WindowsPath"),
+    ("uuid", "UUID"), ("statistics", "NormalDist"),
+    ("ipaddress", "IPv4Address"), ("ipaddress", "IPv6Address"),
+    ("ipaddress", "IPv4Interface"),
+    ("ipaddress", "IPv6Interface"),
+    ("ipaddress", "IPv4Network"), ("ipaddress", "IPv6Network"),
 }
 
 
@@ -9604,6 +9635,26 @@ def _is_host_base_function(cls, value):
                     functions.add(id(item))
         _HOST_BASE_FUNCTIONS[host_base] = functions
     return id(value) in functions
+
+
+def _unwrap_ipaddress_args(instance, args):
+    """Arguments for a payload-bound ipaddress method:
+    ipaddress isinstance-checks the other operand against
+    _BaseAddress/_BaseNetwork (__lt__, __contains__,
+    address_exclude), which an interpreted subclass instance
+    is not, so a subclass instance argument arrives as its
+    payload.  Other arguments stay as given."""
+    host_base = instance.cls._host_base
+    if host_base is None or host_base.__module__ != "ipaddress":
+        return args
+    return tuple(
+        arg.host_value
+        if isinstance(arg, PyInstance) and
+        arg.cls._host_base is not None and
+        arg.cls._host_base.__module__ == "ipaddress" and
+        arg.host_value is not _MISSING
+        else arg
+        for arg in args)
 
 
 def _interpreted_overrides(cls, names):
@@ -9736,8 +9787,10 @@ def _call_instance_dunder(instance, method, args,
         # A plain Python method of the solid host base
         # (Counter.__init__/__repr__/most_common, ...): self
         # is the payload, the real host instance it expects.
-        return method(instance.host_value, *args,
-                      **(kwargs or {}))
+        return method(
+            instance.host_value,
+            *_unwrap_ipaddress_args(instance, args),
+            **(kwargs or {}))
     if isinstance(method, _BoundClassMethod):
         return method.interp.call_value(
             method.func, [method.cls] + list(args), kwargs or {},
@@ -10065,6 +10118,26 @@ def _host_get_attr(instance, name):
         return _host_call(_call_bound_dunder, class_value.fget,
                           (instance,))
     if class_value is not _MISSING and \
+            instance.host_value is not _MISSING and \
+            cls._host_base is not None and \
+            type(class_value).__name__ in (
+                "member_descriptor", "getset_descriptor",
+                "method_descriptor", "wrapper_descriptor") and \
+            any(klass.__dict__.get(name) is class_value
+                for klass in cls._host_base.__mro__):
+        # A host slot/getset/method descriptor (an IPv4
+        # address's _ip, int.real, Decimal.quantize) reached
+        # from host code -- ipaddress's __contains__ reading
+        # other._ip, a library calling a C method: the
+        # descriptor rejects the wrapper, so read it off
+        # the payload, as interpreter attribute access does.
+        try:
+            return getattr(instance.host_value, name)
+        except AttributeError:
+            raise AttributeError(
+                "%r object has no attribute %r"
+                % (cls.name, name))
+    if class_value is not _MISSING and \
             _is_host_data_descriptor(class_value):
         result = _descriptor_get(class_value, instance)
         if result is not _MISSING:
@@ -10093,6 +10166,22 @@ def _host_get_attr(instance, name):
                                          cls)
             return class_value.func
         if isinstance(class_value, types.FunctionType):
+            if _is_host_base_function(cls, class_value) and \
+                    instance.host_value is not _MISSING:
+                # A plain Python method of the solid host
+                # base, reached from host code (ipaddress's
+                # collapse_addresses calling net.supernet()):
+                # bind to the payload with the subclass
+                # restored on type(self) results, exactly as
+                # interpreter attribute access does.  Bound
+                # to the wrapper, self.__class__ inside is
+                # PyInstance and construction crashes.
+                interp = _find_interp(cls)
+                if interp is not None:
+                    return interp._host_base_method(
+                        instance, name, class_value)
+                return types.MethodType(
+                    class_value, instance.host_value)
             return types.MethodType(class_value, instance)
         if isinstance(class_value, classmethod):
             return types.MethodType(class_value.__func__, cls)
@@ -10323,6 +10412,14 @@ class PyInstance:
                     _call_instance_dunder, self, most_common,
                     ())
                 return "%s(%r)" % (self.cls.name, dict(pairs))
+            if _is_host_base_function(self.cls, method) and \
+                    self.cls._host_base is not None and \
+                    self.cls._host_base.__module__ == \
+                    "ipaddress" and _interpreted_overrides(
+                        self.cls, ("__str__",)):
+                # ipaddress __repr__ reprs str(self); see
+                # to_repr.
+                return "%s(%r)" % (self.cls.name, str(self))
             result = _host_call(_call_instance_dunder, self,
                                 method, ())
             if not isinstance(result, str):
@@ -10626,7 +10723,25 @@ class PyInstance:
             "number, not %r" % self.cls.name)
 
     def __format__(self, spec=""):
-        result = _host_dunder(self, "__format__", (spec,))
+        host_base = self.cls._host_base
+        if host_base is not None and \
+                host_base.__module__ == "ipaddress" and \
+                _interpreted_overrides(self.cls, ("__str__",)) \
+                and not _interpreted_overrides(
+                    self.cls, ("__format__",)) and \
+                (not spec or spec.endswith("s")):
+            # _BaseAddress.__format__ with an empty or 's'
+            # spec formats str(self); see format_value.
+            return format(str(self), spec)
+        try:
+            result = _host_dunder(self, "__format__", (spec,))
+        except TypeError as exc:
+            if str(exc).startswith(
+                    "unsupported format string passed to "):
+                raise TypeError(
+                    "unsupported format string passed to "
+                    "%s.__format__" % self.cls.name)
+            raise
         if result is not _MISSING:
             if not isinstance(result, str):
                 raise TypeError("__format__ must return a str, "
@@ -12360,8 +12475,7 @@ class Interpreter:
                                   [name, host_bases, namespace],
                                   keywords, node)
             for value in namespace.values():
-                if isinstance(value, PyFunction):
-                    value.owner_class = cls
+                _set_owner_class(value, cls)
             return cls
         return self._make_class_raw(name, bases, namespace, metaclass,
                                     keywords, node)
@@ -15962,6 +16076,56 @@ class Interpreter:
             return list(args)
         return [_unwrap(arg) for arg in args]
 
+    def _rewrite_host_type_error(self, exc, args, kwargs):
+        """A host TypeError naming the payload type or the
+        wrapper class, renamed to the interpreted class
+        CPython would name: Decimal.quantize(MyStr) is
+        "conversion from MyStr to Decimal", a bound method
+        rejecting a Decimal subclass names 'MyDec' not
+        'decimal.Decimal', and host code doing arithmetic on
+        a plain interpreted instance (NormalDist.pdf(custom))
+        names 'Custom', not 'PyInstance'."""
+        if not isinstance(exc, TypeError):
+            return exc
+        message = str(exc)
+        values = list(args) + list(kwargs.values())
+        for value in values:
+            if isinstance(value, PyInstance) and \
+                    value.host_value is not _MISSING:
+                payload_type = type(value.host_value)
+                for payload_name in (
+                        payload_type.__module__ + "." +
+                        payload_type.__qualname__,
+                        payload_type.__name__):
+                    if payload_name == value.cls.name:
+                        continue
+                    message = message.replace(
+                        "'%s'" % payload_name,
+                        "'%s'" % value.cls.name)
+                    message = message.replace(
+                        "from %s to" % payload_name,
+                        "from %s to" % value.cls.name)
+                    message = message.replace(
+                        "not %s" % payload_name,
+                        "not %s" % value.cls.name)
+        for value in values:
+            if isinstance(value, PyInstance):
+                message = message.replace(
+                    "'PyInstance'", "'%s'" % value.cls.name)
+                break
+        for value in values:
+            if isinstance(value, PyClass):
+                message = message.replace(
+                    "'PyClass'", "'%s'" % value.name)
+                break
+        if any(isinstance(value, PyFunction)
+               for value in values):
+            message = message.replace(
+                "'PyFunction'", "'function'")
+        if message == str(exc):
+            return exc
+        return TypeError(message)
+
     def call_value(self, func, args, kwargs, node):
         if isinstance(func, PyFunction):
             return self.call_function(func, args, kwargs, node)
@@ -16123,9 +16287,12 @@ class Interpreter:
                     if profile_record is not None:
                         self._profile_event(
                             profile_record, "c_exception", func)
-                    self._note_raised(exc)
                     original = getattr(
                         exc, "_pyro_original", None)
+                    if original is None:
+                        exc = self._rewrite_host_type_error(
+                            exc, args, kwargs)
+                    self._note_raised(exc)
                     wrapped = _Raise(original
                                      if original is not None
                                      else exc)
@@ -16154,22 +16321,13 @@ class Interpreter:
                     if isinstance(retry_exc, PyroborosError):
                         raise
                     if isinstance(retry_exc, Exception):
-                        self._note_raised(retry_exc)
-                        if isinstance(retry_exc, TypeError):
-                            message = str(retry_exc)
-                            for arg in payload_args:
-                                payload_name = type(
-                                    arg.host_value).__name__
-                                message = message.replace(
-                                    "not %s" % payload_name,
-                                    "not %s" % arg.cls.name)
-                                message = message.replace(
-                                    "not '%s'" % payload_name,
-                                    "not '%s'" % arg.cls.name)
-                            if message != str(retry_exc):
-                                retry_exc = TypeError(message)
                         original = getattr(
                             retry_exc, "_pyro_original", None)
+                        if original is None:
+                            retry_exc = \
+                                self._rewrite_host_type_error(
+                                    retry_exc, args, kwargs)
+                        self._note_raised(retry_exc)
                         wrapped = _Raise(
                             original if original is not None
                             else retry_exc)
@@ -16389,17 +16547,27 @@ class Interpreter:
                 list(args), kwargs, node)
         elif init is not None:
             init_args = args
+            init_kwargs = kwargs
             if _is_host_base_function(cls, init):
                 # The host base's own __init__ (Counter's)
                 # receives constructor arguments the way the
                 # host constructor would: a mapping argument
                 # as its payload, an __iter__ override as
-                # the instance itself.
+                # the instance itself.  Keyword arguments
+                # unwrap too (UUID(bytes=MyBytes(...)) is
+                # asserted isinstance(bytes) inside uuid.py,
+                # which the wrapper fails), except a dict
+                # subclass's, whose values are stored as
+                # given.
                 init_args = self._unwrap_host_call_args(
                     host_base, args)
+                if not issubclass(host_base, dict):
+                    init_kwargs = {
+                        key: _unwrap(value)
+                        for key, value in kwargs.items()}
             result = self.call_value(
                 self.bind_maybe(init, instance), init_args,
-                kwargs, node)
+                init_kwargs, node)
             if result is not None:
                 self.error("TypeError: __init__() should return None", node)
         elif host_base is not None and \
@@ -17452,7 +17620,9 @@ class Interpreter:
             method = right.cls.lookup("__contains__")
             if method is not None:
                 return self.truthy(self.call_value(
-                    self.bind_maybe(method, right), [left], {}, node))
+                    self.bind_maybe(method, right),
+                    list(_unwrap_ipaddress_args(right, (left,))),
+                    {}, node))
             payload = _payload(right)
             if payload is not _MISSING:
                 # The host type's contains slot (list/dict/str/
@@ -17895,6 +18065,32 @@ class Interpreter:
                 return (func, args, state) + tuple(rv[3:])
             return (func, args)
         if protocol < 2:
+            if host_base is not None and \
+                    payload is not _MISSING and \
+                    host_base.__module__ != "builtins":
+                # A library host base without its own
+                # __reduce__ (uuid.UUID, statistics.NormalDist,
+                # both with __getstate__/__setstate__): the
+                # payload's own protocol-0 form is
+                # _reconstructor(cls, object, None) plus state,
+                # not _reconstructor(cls, host_base, payload)
+                # -- the host __init__ would be handed the
+                # payload itself as its first argument.
+                try:
+                    rv = payload.__reduce_ex__(protocol)
+                except _Raise:
+                    raise
+                except Exception as exc:
+                    self._note_raised(exc)
+                    raise _Raise(exc)
+                func, args = rv[0], rv[1]
+                if func is host_base:
+                    func = cls
+                args = tuple(cls if arg is host_base else arg
+                             for arg in args)
+                if len(rv) >= 3:
+                    return (func, args, state) + tuple(rv[3:])
+                return (func, args)
             # The old _reconstructor form: the solid host base
             # (or object) plus the payload value itself.
             if host_base is not None and payload is not _MISSING:
@@ -18720,6 +18916,17 @@ class Interpreter:
             "joinpath", "relative_to", "absolute", "resolve",
             "expanduser", "__truediv__", "__rtruediv__",
         },
+        # _BaseAddress.__add__/__sub__ build self.__class__
+        # (address and interface alike); a network has no
+        # such arithmetic and answers NotImplemented, which
+        # the wrap leaves alone.  A network's supernet is
+        # self.__class__ too, and subnets/address_exclude
+        # yield it (hosts/__iter__ yield the plain address
+        # class and are not here).
+        "ipaddress": {
+            "__add__", "__sub__", "supernet", "subnets",
+            "address_exclude",
+        },
     }
 
     def _preserving_result(self, obj, name, result):
@@ -18736,6 +18943,19 @@ class Interpreter:
             # even for a subclass; only date/datetime +/-
             # timedelta keeps the subclass.
             return result
+        if name in ("subnets", "address_exclude") and \
+                host_base.__module__ == "ipaddress":
+            # A generator of self.__class__(...): wrap each
+            # item as it is yielded, keeping the laziness.
+            # subnets() of a host route yields self itself.
+            def preserving_items(items=result):
+                for item in items:
+                    if item is obj.host_value:
+                        yield obj
+                    else:
+                        yield self._wrap_payload_result(
+                            obj.cls, item)
+            return preserving_items()
         return self._wrap_payload_result(obj.cls, result)
 
     # Host types whose copy() (and, for deque/OrderedDict/
@@ -18821,6 +19041,16 @@ class Interpreter:
                         list(args), kwargs, None)
                 args = tuple(self._unwrap_host_call_args(
                     host_base, list(args)))
+            if name == "__init__" and kwargs:
+                host_base = obj.cls._host_base
+                if host_base is not None and not issubclass(
+                        host_base, dict):
+                    # u.__init__(bytes=MyBytes(...)): keyword
+                    # arguments as payloads, as in instantiate
+                    # and super().__init__.
+                    kwargs = {key: _unwrap(item)
+                              for key, item in kwargs.items()}
+            args = _unwrap_ipaddress_args(obj, args)
             if name == "copy" and self._preserves_subclass(
                     obj.cls):
                 copied = self._subclass_copy(obj)
@@ -18833,6 +19063,21 @@ class Interpreter:
             if name in ("__repr__", "__str__") and \
                     isinstance(result, str):
                 return _payload_text(obj, result)
+            if name == "__reduce__" and \
+                    isinstance(result, tuple) and \
+                    len(result) >= 2:
+                # The payload-bound __reduce__ names the host
+                # type as its callable (ipaddress networks,
+                # random.Random); CPython's subclass reduce
+                # names the subclass, as _instance_reduce_ex
+                # already adapts for copy/pickle.
+                host_base = obj.cls._host_base
+                func = obj.cls if result[0] is host_base \
+                    else result[0]
+                reduce_args = tuple(
+                    obj.cls if arg is host_base else arg
+                    for arg in result[1])
+                return (func, reduce_args) + tuple(result[2:])
             return self._preserving_result(obj, name, result)
         method.__name__ = getattr(function, "__name__", name)
         method.__qualname__ = getattr(
@@ -18976,6 +19221,30 @@ class Interpreter:
                     *self._unwrap_host_call_args(owner, args),
                     **kwargs)
             return init_call
+        if callable(value) and name == "__init__" and \
+                not issubclass(owner, dict):
+            # super().__init__(bytes=MyBytes(...)) in a UUID
+            # subclass: the host __init__ asserts the real
+            # bytes type, which the wrapper is not, so
+            # keyword arguments arrive as payloads the way
+            # the host constructor receives them.  Positional
+            # arguments stay as given (an iterable argument's
+            # __iter__ override still runs through the
+            # wrapper's slots); a dict subclass's keyword
+            # values are stored as given and stay too.
+            bound = value
+
+            def init_call(*args, **kwargs):
+                return bound(
+                    *args,
+                    **{key: _unwrap(item)
+                       for key, item in kwargs.items()})
+            init_call.__name__ = name
+            init_call.__qualname__ = \
+                owner.__qualname__ + "." + name
+            init_call.__module__ = owner.__module__
+            init_call._pyroboros_forward = True
+            return init_call
         if callable(value) and name in ("update", "subtract") \
                 and (owner.__module__,
                      owner.__qualname__) == (
@@ -19066,8 +19335,8 @@ class Interpreter:
             bound = value
 
             def preserving_call(*args, **kwargs):
-                return self._wrap_payload_result(
-                    obj.cls, bound(*args, **kwargs))
+                return self._preserving_result(
+                    obj, name, bound(*args, **kwargs))
             preserving_call.__name__ = name
             preserving_call.__qualname__ = \
                 owner.__qualname__ + "." + name
@@ -19144,6 +19413,38 @@ class Interpreter:
                             [self._wrap_payload_result(
                                 obj.cls, parent)
                              for parent in result])
+                    if owner.__module__ == "ipaddress" and \
+                            _interpreted_overrides(
+                                obj.cls, ("__str__",)) and \
+                            (name == "compressed" or
+                             (name == "exploded" and
+                              getattr(obj.host_value,
+                                      "version", None) == 4)):
+                        # compressed is str(self) and an IPv4
+                        # exploded is too (_BaseV4), so a
+                        # __str__ override is the answer.
+                        return self.to_str(obj)
+                    if owner.__module__ == "ipaddress" and \
+                            name == "exploded" and \
+                            _interpreted_overrides(
+                                obj.cls, ("__str__",)) and \
+                            obj.cls._host_base is not None and \
+                            obj.cls._host_base.__qualname__ == \
+                            "IPv6Address":
+                        # An IPv6 address's exploded expands
+                        # str(self) (an interface/network
+                        # expands its plain ip/network_address
+                        # instead, so the payload's answer
+                        # stands there): expand the override's
+                        # text, AddressValueError and all.
+                        try:
+                            return type(obj.host_value)(
+                                self.to_str(obj)).exploded
+                        except _Raise:
+                            raise
+                        except Exception as exc:
+                            self._note_raised(exc)
+                            raise _Raise(exc)
                     return self._preserving_result(
                         obj, name, result)
                 bound = getattr(owner, name)
@@ -19445,9 +19746,19 @@ class Interpreter:
     def _get_attr_super(self, obj, name, node):
         instance = obj.instance
         if not isinstance(instance, (PyInstance, PyClass)):
-            # super() inside a host-metaclass class (ABC, Enum, ...):
-            # walk the real MRO of the host instance.
-            mro = type(instance).__mro__
+            # super() inside a host-metaclass class (ABC, Enum,
+            # Fraction, ...): walk the real MRO.  When the
+            # instance is itself a class -- __new__, a
+            # classmethod -- CPython walks that class's MRO
+            # after obj.cls (super(Tagged, Tagged).__new__ is
+            # Fraction.__new__), not the metaclass MRO
+            # (ABCMeta.__new__, which builds classes).
+            if isinstance(instance, type) and \
+                    isinstance(obj.cls, type) and \
+                    issubclass(instance, obj.cls):
+                mro = instance.__mro__
+            else:
+                mro = type(instance).__mro__
             start = 0
             for idx, klass in enumerate(mro):
                 if klass is obj.cls:
@@ -19457,9 +19768,19 @@ class Interpreter:
                 if name in klass.__dict__:
                     value = klass.__dict__[name]
                     if isinstance(value, PyFunction):
+                        # super(cls, cls).method is the plain
+                        # function, like CPython; only an
+                        # instance binds it.
+                        if isinstance(instance, type):
+                            return value
                         return value.bind(instance)
                     get = getattr(value, "__get__", None)
                     if get is not None:
+                        if isinstance(instance, type):
+                            # classmethod binds the class,
+                            # property answers itself, a plain
+                            # function stays unbound.
+                            return get(None, instance)
                         return get(instance, type(instance))
                     return value
             special = self._object_special(name)
@@ -19770,8 +20091,7 @@ class Interpreter:
             obj.namespace[name] = value
             if name == "__name__" and isinstance(value, str):
                 obj.name = value
-            if isinstance(value, PyFunction):
-                value.owner_class = obj
+            _set_owner_class(value, obj)
             return
         if isinstance(obj, PyFunction):
             if obj.bound_self is not None:
@@ -20485,6 +20805,17 @@ class Interpreter:
                         _interpreted_overrides(
                             value.cls, ("most_common",)):
                     return self._counter_text(value)
+                if _is_host_base_function(value.cls, method) \
+                        and value.cls._host_base is not None \
+                        and value.cls._host_base.__module__ == \
+                        "ipaddress" and _interpreted_overrides(
+                            value.cls, ("__str__",)):
+                    # _BaseAddress/_BaseNetwork.__repr__ is
+                    # '%s(%r)' % (type(self).__name__,
+                    # str(self)): a __str__ override is what
+                    # reprs, not the payload's address text.
+                    return "%s(%r)" % (
+                        value.cls.name, self.to_str(value))
                 result = self.call_value(
                     self.bind_maybe(method, value), [], {}, None)
                 if _is_host_base_function(value.cls, method) and \
@@ -20540,9 +20871,41 @@ class Interpreter:
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__format__")
             if method is not None:
-                result = self.call_value(
-                    self.bind_maybe(method, value), [spec], {},
-                    None)
+                host_base = value.cls._host_base
+                if host_base is not None and \
+                        host_base.__module__ == "ipaddress" and \
+                        _is_host_base_function(
+                            value.cls, method) and \
+                        _interpreted_overrides(
+                            value.cls, ("__str__",)) and \
+                        not _interpreted_overrides(
+                            value.cls, ("__format__",)) and \
+                        (not spec or spec.endswith("s")):
+                    # _BaseAddress.__format__ with an empty or
+                    # 's' spec is format(str(self), spec), so
+                    # a __str__ override is what formats; the
+                    # payload-bound host method would format
+                    # the plain address instead.  Binary/hex
+                    # specs go through the payload below.
+                    return format(self.to_str(value), spec)
+                try:
+                    result = self.call_value(
+                        self.bind_maybe(method, value), [spec],
+                        {}, None)
+                except _Raise as exc:
+                    if isinstance(exc.value, TypeError) and \
+                            str(exc.value).startswith(
+                                "unsupported format string "
+                                "passed to "):
+                        # The payload-bound host __format__
+                        # names the host type; CPython names
+                        # the subclass.
+                        renamed = TypeError(
+                            "unsupported format string passed "
+                            "to %s.__format__" % value.cls.name)
+                        self._note_raised(renamed)
+                        raise _Raise(renamed)
+                    raise
                 if not isinstance(result, str):
                     self.error(
                         "TypeError: __format__ must return a str, "
@@ -22351,6 +22714,73 @@ class Interpreter:
         env.vars["__name__"] = "operator"
         env.vars["length_hint"] = length_hint
         return PyModule("operator", env)
+
+    def _ipaddress_module(self):
+        # The host get_mixed_type_key isinstance-checks its
+        # argument against _BaseAddress/_BaseNetwork, which
+        # an interpreted subclass instance is not, and the
+        # plain-function argument unwrapping handed it the
+        # payload, so the key tuple held the plain address
+        # where CPython holds the subclass instance itself.
+        # collapse_addresses likewise isinstance-checks each
+        # item: a network subclass instance now works (its
+        # methods bind to the payload), but an address
+        # subclass instance fell into the network branch and
+        # died on _prefixlen.  `import ipaddress` therefore
+        # returns the host module's own namespace with those
+        # two replaced; everything else (the address/network/
+        # interface classes, ip_address/ip_network/
+        # ip_interface, summarize_address_range, the errors)
+        # keeps its host identity.  A local ipaddress.py
+        # still wins (checked in import_module).
+        host = importlib.import_module("ipaddress")
+
+        def get_mixed_type_key(obj):
+            if isinstance(obj, PyInstance):
+                host_base = obj.cls._host_base
+                if host_base is not None and \
+                        host_base.__module__ == "ipaddress" and \
+                        obj.host_value is not _MISSING:
+                    payload = obj.host_value
+                    if isinstance(payload, host._BaseNetwork):
+                        return payload._get_networks_key()
+                    # _get_address_key is (version, self):
+                    # the instance itself, like CPython.
+                    return (payload.version, obj)
+                return NotImplemented
+            return host.get_mixed_type_key(obj)
+
+        def collapse_addresses(addresses):
+            # Address subclass instances go in as payloads
+            # (collapse turns addresses into plain networks,
+            # like CPython); network subclass instances stay
+            # themselves, so a merged supernet keeps the
+            # subclass type CPython gives it.
+            items = []
+            for item in addresses:
+                if isinstance(item, PyInstance) and \
+                        item.cls._host_base is not None and \
+                        item.cls._host_base.__module__ == \
+                        "ipaddress" and \
+                        item.host_value is not _MISSING and \
+                        isinstance(item.host_value,
+                                   host._BaseAddress):
+                    items.append(item.host_value)
+                else:
+                    items.append(item)
+            return host.collapse_addresses(items)
+
+        get_mixed_type_key.__module__ = "ipaddress"
+        get_mixed_type_key.__qualname__ = "get_mixed_type_key"
+        collapse_addresses.__module__ = "ipaddress"
+        collapse_addresses.__qualname__ = "collapse_addresses"
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "ipaddress"
+        env.vars["get_mixed_type_key"] = get_mixed_type_key
+        env.vars["collapse_addresses"] = collapse_addresses
+        return PyModule("ipaddress", env)
 
     def _re_module(self):
         # The host re rejects host-type subclass instances
@@ -25335,9 +25765,23 @@ class Interpreter:
                     # itself); one that builds a new host value
                     # would lose the subclass, so only the
                     # identity result is honoured and anything
-                    # else falls through to the reduce tuple.
-                    if x.host_value.__copy__() is x.host_value:
+                    # else falls through to the reduce tuple --
+                    # unless it is a C __copy__ building the
+                    # plain host type on purpose (decimal
+                    # Context's), where CPython's subclass
+                    # copy really is the plain type.
+                    copied = x.host_value.__copy__()
+                    if copied is x.host_value:
                         return x
+                    host_base = x.cls._host_base
+                    if host_base is not None and \
+                            type(copied) is host_base and \
+                            any(type(klass.__dict__.get(
+                                    "__copy__")).__name__ in (
+                                        "method_descriptor",
+                                        "wrapper_descriptor")
+                                for klass in host_base.__mro__):
+                        return copied
                 rv = reduce_value(x, "shallow")
                 if isinstance(rv, str):
                     return x
@@ -25787,7 +26231,7 @@ class Interpreter:
                      "json.encoder",
                      "json.decoder", "json.scanner", "copy",
                      "pickle", "traceback", "contextlib",
-                     "operator")
+                     "operator", "ipaddress")
             for module_name, module in list(
                     interp.modules.items()):
                 if only_shims and module_name not in shims:
@@ -29682,6 +30126,15 @@ class Interpreter:
             # an interpreted __length_hint__.  A local
             # operator.py (checked just above) still wins.
             module = self._operator_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "ipaddress":
+            # Same reason: the host get_mixed_type_key and
+            # collapse_addresses isinstance-check against
+            # _BaseAddress/_BaseNetwork, which interpreted
+            # subclass instances are not.  A local
+            # ipaddress.py (checked just above) still wins.
+            module = self._ipaddress_module()
             self.modules[dotted] = module
             return module
         if dotted == "re":
