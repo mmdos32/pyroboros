@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.46.0"
+VERSION = "0.47.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -9457,6 +9457,13 @@ def _payload(value):
     return _MISSING
 
 
+def _is_decimal_payload(value):
+    payload = _payload(value)
+    return payload is not _MISSING and \
+        type(payload).__name__ == "Decimal" and \
+        type(payload).__module__ in ("decimal", "_decimal")
+
+
 # Host types whose __repr__ is built from type(self).__name__,
 # so a subclass reprs with the subclass name (OrderedDict,
 # datetime, bytearray, frozenset, ...), unlike Decimal or
@@ -9468,6 +9475,9 @@ _REPR_TYPE_NAME_BASES = {
     ("datetime", "date"), ("datetime", "datetime"),
     ("datetime", "time"), ("datetime", "timedelta"),
     ("fractions", "Fraction"), ("array", "array"),
+    ("pathlib", "PurePath"), ("pathlib", "PurePosixPath"),
+    ("pathlib", "PureWindowsPath"), ("pathlib", "Path"),
+    ("pathlib", "PosixPath"), ("pathlib", "WindowsPath"),
 }
 
 
@@ -9491,9 +9501,15 @@ def _payload_text(instance, text):
         return "%s(%s)" % (instance.cls.name, text)
     if host_base is None or not _repr_uses_type_name(host_base):
         return text
-    for prefix in (host_base.__module__ + "." +
-                   host_base.__qualname__ + "(",
-                   host_base.__name__ + "("):
+    prefixes = [host_base.__module__ + "." +
+                host_base.__qualname__ + "(",
+                host_base.__name__ + "("]
+    payload = instance.host_value
+    if payload is not _MISSING:
+        # pathlib's concrete payload type (PosixPath for a
+        # Path subclass) is the name in the text.
+        prefixes.append(type(payload).__name__ + "(")
+    for prefix in prefixes:
         if text.startswith(prefix):
             return instance.cls.name + "(" + text[len(prefix):]
     return text
@@ -9533,13 +9549,24 @@ def _adopt_payload(instance, payload):
     missed it, and __dict__ missed custom attributes.)
     """
     instance.host_value = payload
-    payload_dict = getattr(payload, "__dict__", None)
+    try:
+        # A not-yet-initialised pathlib payload raises
+        # AttributeError naming _raw_paths here (its
+        # __getattr__), not the plain missing-__dict__ one.
+        payload_dict = getattr(payload, "__dict__", None)
+    except AttributeError:
+        payload_dict = None
     if isinstance(payload_dict, dict):
         if instance.dict is not payload_dict:
             for key, value in instance.dict.items():
                 payload_dict[key] = value
             instance.dict = payload_dict
-    if getattr(type(payload), "_pyroboros_random_shim", False):
+    try:
+        is_random_shim = getattr(
+            type(payload), "_pyroboros_random_shim", False)
+    except AttributeError:
+        is_random_shim = False
+    if is_random_shim:
         try:
             _RANDOM_OWNERS[payload] = weakref.ref(instance)
         except TypeError:
@@ -10122,9 +10149,22 @@ def _host_binary(instance, name, other):
     payload = _payload(instance)
     if payload is not _MISSING:
         try:
-            return _BINARY_OPS[name](payload, _unwrap(other))
+            if name.startswith("__r"):
+                # Reflected: the other operand is on the
+                # left (host code doing 'a' + MyStr('b') or
+                # stem + suffix inside pathlib).
+                result = _BINARY_OPS["__" + name[3:]](
+                    _unwrap(other), payload)
+            else:
+                result = _BINARY_OPS[name](
+                    payload, _unwrap(other))
         except TypeError:
             return NotImplemented
+        interp = _find_interp(instance.cls)
+        if interp is not None:
+            result = interp._preserving_result(
+                instance, name, result)
+        return result
     return NotImplemented
 
 
@@ -10592,10 +10632,12 @@ class PyInstance:
                 raise TypeError("__format__ must return a str, "
                                 "not %s" % type(result).__name__)
             return result
-        if not spec:
+        if not spec and not _is_decimal_payload(self):
             # object.__format__ with an empty spec is str(),
             # so a NamedTuple formats as Point(x=1), not as
-            # its tuple payload.
+            # its tuple payload.  Decimal's C __format__ is
+            # the exception: it formats the number even with
+            # an empty spec, ignoring a __str__ override.
             return str(self)
         payload = _payload(self)
         if payload is not _MISSING:
@@ -11006,6 +11048,27 @@ class PyModule:
 
     def __repr__(self):
         return "<module '%s' (pyroboros)>" % self.name
+
+
+class _PathParentsView(collections.abc.Sequence):
+    """pathlib's parents sequence for a subclass instance:
+    the payload's parents, each restored to the interpreted
+    subclass, with CPython's repr and slice-to-tuple."""
+
+    def __init__(self, class_name, parents):
+        self._class_name = class_name
+        self._parents = parents
+
+    def __len__(self):
+        return len(self._parents)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self._parents[index])
+        return self._parents[index]
+
+    def __repr__(self):
+        return "<%s.parents>" % self._class_name
 
 
 class PySuper:
@@ -15178,10 +15241,9 @@ class Interpreter:
                     value = ascii(self.to_repr(value))
                 elif arg == "s":
                     value = self.to_str(value)
-                if spec:
-                    push(self.format_value(value, spec))
-                else:
-                    push(self.to_str(value))
+                # format(value, "") even with no spec, so a
+                # __format__ override runs with "".
+                push(self.format_value(value, spec))
             elif op == _OP_RAISE_VALUE:
                 value = self._instantiate_exception(pop(), None)
                 self._trace_clear_exc(frame, value)
@@ -15629,7 +15691,7 @@ class Interpreter:
         bound = {}
         if len(args) > len(positional) and params["vararg"] is None:
             self.error("TypeError: %s() takes %d positional arguments but "
-                       "%d were given" % (func.name, len(positional),
+                       "%d were given" % (func.qualname, len(positional),
                                           len(args)), node)
         for name, value in zip(positional, args):
             bound[name] = value
@@ -15641,7 +15703,7 @@ class Interpreter:
             if name in remaining_kwargs:
                 if name in bound:
                     self.error("TypeError: %s() got multiple values for "
-                               "argument %r" % (func.name, name), node)
+                               "argument %r" % (func.qualname, name), node)
                 bound[name] = remaining_kwargs.pop(name)
         for name in positional:
             if name not in bound:
@@ -15649,7 +15711,7 @@ class Interpreter:
                     bound[name] = func.defaults[name]
                 else:
                     self.error("TypeError: %s() missing required argument "
-                               "%r" % (func.name, name), node)
+                               "%r" % (func.qualname, name), node)
         for name in params["kwonly"]:
             if name in remaining_kwargs:
                 bound[name] = remaining_kwargs.pop(name)
@@ -15657,12 +15719,12 @@ class Interpreter:
                 bound[name] = func.kwdefaults[name]
             else:
                 self.error("TypeError: %s() missing keyword-only argument "
-                           "%r" % (func.name, name), node)
+                           "%r" % (func.qualname, name), node)
         if params["kwarg"]:
             bound[params["kwarg"]] = remaining_kwargs
         elif remaining_kwargs:
             self.error("TypeError: %s() got an unexpected keyword argument "
-                       "%r" % (func.name, next(iter(remaining_kwargs))), node)
+                       "%r" % (func.qualname, next(iter(remaining_kwargs))), node)
         local.vars.update(bound)
         if func.owner_class is not None and args:
             owner = func.owner_class
@@ -15819,6 +15881,10 @@ class Interpreter:
         stores the MyInt, not a plain int)."""
         if isinstance(func, type):
             key = (func.__module__, func.__qualname__)
+            if key == ("itertools", "repeat"):
+                # repeat(MyInt(7)) yields the MyInt itself.
+                return [arg if index == 0 else _unwrap(arg)
+                        for index, arg in enumerate(args)]
             positions = self._ITERABLE_CTOR_ARGS.get(key, ())
             result = []
             for index, arg in enumerate(args):
@@ -15879,6 +15945,21 @@ class Interpreter:
                     "insort", "insort_left", "insort_right"):
             return [_unwrap(arg) if index != 1 else arg
                     for index, arg in enumerate(args)]
+        if module in ("operator", "_operator") and name in (
+                "add", "sub", "mul", "matmul", "truediv",
+                "floordiv", "mod", "pow", "lshift", "rshift",
+                "and_", "or_", "xor", "iadd", "isub", "imul",
+                "imatmul", "itruediv", "ifloordiv", "imod",
+                "ipow", "ilshift", "irshift", "iand", "ior",
+                "ixor", "neg", "pos", "invert", "not_",
+                "truth", "eq", "ne", "lt", "le", "gt", "ge",
+                "is_", "is_not", "contains", "index",
+                "getitem", "setitem", "delitem"):
+            # operator.add(timedelta, MyDate) is the binary
+            # operation itself: the wrapper's slots dispatch
+            # (and restore the subclass) like CPython, where
+            # unwrapping first would answer a plain date.
+            return list(args)
         return [_unwrap(arg) for arg in args]
 
     def call_value(self, func, args, kwargs, node):
@@ -16008,6 +16089,98 @@ class Interpreter:
                                         func)
             try:
                 result = func(*args, **kwargs)
+            except TypeError as exc:
+                # A bound host method (date.strftime(MyStr),
+                # 'a,b'.split(MyStr), Formatter().format(
+                # MyStr), PurePath.match(MyStr)) type-checks
+                # its arguments against the real str/int/...
+                # and rejects the wrapper where CPython
+                # accepts the subclass instance.  Bound
+                # methods are not unwrapped up front --
+                # list.append(MyInt) must store the instance
+                # itself -- but a TypeError means the call
+                # did not take the argument, so retry once
+                # with payloads.  A genuine TypeError still
+                # surfaces, with the subclass named where the
+                # retry's message names the payload type.
+                payload_args = [
+                    arg for arg in list(args) +
+                    list(kwargs.values())
+                    if isinstance(arg, PyInstance) and
+                    arg.host_value is not _MISSING]
+                if isinstance(func, type) or not payload_args or \
+                        (isinstance(func, types.FunctionType)
+                         and os.path.abspath(
+                             func.__code__.co_filename) ==
+                         _PYROBOROS_FILE and not getattr(
+                             func, "_pyroboros_forward", False)):
+                    # Shim and builtin-wrapper functions defined
+                    # in this file unwrap for themselves (and
+                    # name the subclass in their errors);
+                    # retrying one could repeat a partial
+                    # write.  The per-attribute closures that
+                    # forward to a host method are marked.
+                    if profile_record is not None:
+                        self._profile_event(
+                            profile_record, "c_exception", func)
+                    self._note_raised(exc)
+                    original = getattr(
+                        exc, "_pyro_original", None)
+                    wrapped = _Raise(original
+                                     if original is not None
+                                     else exc)
+                    wrapped.pyro_frames = getattr(
+                        exc, "pyro_frames", None)
+                    raise wrapped
+                try:
+                    result = func(
+                        *[_unwrap(arg) for arg in args],
+                        **{key: value if key == "key" else
+                           _unwrap(value)
+                           for key, value in kwargs.items()})
+                except BaseException as retry_exc:
+                    if profile_record is not None:
+                        self._profile_event(
+                            profile_record, "c_exception", func)
+                    if isinstance(retry_exc, _Raise):
+                        self._note_raised(retry_exc)
+                        raise
+                    if isinstance(retry_exc, _PyroRaised):
+                        self._note_raised(retry_exc)
+                        wrapped = _Raise(retry_exc.value)
+                        wrapped.pyro_frames = \
+                            retry_exc.pyro_frames
+                        raise wrapped
+                    if isinstance(retry_exc, PyroborosError):
+                        raise
+                    if isinstance(retry_exc, Exception):
+                        self._note_raised(retry_exc)
+                        if isinstance(retry_exc, TypeError):
+                            message = str(retry_exc)
+                            for arg in payload_args:
+                                payload_name = type(
+                                    arg.host_value).__name__
+                                message = message.replace(
+                                    "not %s" % payload_name,
+                                    "not %s" % arg.cls.name)
+                                message = message.replace(
+                                    "not '%s'" % payload_name,
+                                    "not '%s'" % arg.cls.name)
+                            if message != str(retry_exc):
+                                retry_exc = TypeError(message)
+                        original = getattr(
+                            retry_exc, "_pyro_original", None)
+                        wrapped = _Raise(
+                            original if original is not None
+                            else retry_exc)
+                        wrapped.pyro_frames = getattr(
+                            retry_exc, "pyro_frames", None)
+                        raise wrapped
+                    raise
+                if profile_record is not None:
+                    self._profile_event(profile_record,
+                                        "c_return", func)
+                return result
             except BaseException as exc:
                 if profile_record is not None:
                     self._profile_event(profile_record,
@@ -16124,17 +16297,46 @@ class Interpreter:
                        % (cls.name, detail), node)
         new = cls.lookup("__new__")
         host_base = cls._host_base
+        if new is not None and host_base is not None:
+            # A __new__ inherited from the solid host base
+            # itself (pathlib's @staticmethod PurePath.__new__
+            # is the visible case) is not a user __new__: the
+            # payload path below runs host_base.__new__ with
+            # the host type, exactly like CPython building the
+            # subclass instance, and the host __init__ then
+            # fills it.  Calling it as a user __new__ handed
+            # it the first constructor argument as cls.
+            for entry in cls._full_mro:
+                if isinstance(entry, PyClass):
+                    if "__new__" in entry.namespace:
+                        break
+                elif isinstance(entry, type) and \
+                        "__new__" in entry.__dict__:
+                    if entry in host_base.__mro__:
+                        new = None
+                    break
         if new is not None:
+            new_args = args
             if isinstance(new, _GeneratedMethod):
                 # A generated __new__ (NamedTuple) takes the
                 # class explicitly, like the staticmethod
                 # CPython installs; bind it here, where the
                 # class is implicit.
                 bound_new = new.bind(cls)
+            elif isinstance(new, (_StaticMethod, _ClassMethod,
+                                  staticmethod, classmethod)):
+                # type_call passes cls explicitly to whatever
+                # the __new__ descriptor binds to: a
+                # @staticmethod __new__(cls, ...) receives it
+                # as its first argument, and a @classmethod
+                # __new__ receives it twice (CPython's
+                # argument-count TypeError).
+                bound_new = self._bind_for_class(new, cls)
+                new_args = [cls] + list(args)
             else:
                 bound_new = self._bind_for_class(new, cls)
             instance = self.call_value(bound_new,
-                                       args, kwargs, node)
+                                       new_args, kwargs, node)
             if not (isinstance(instance, PyInstance) and
                     instance.cls.is_subclass_of(cls)):
                 return instance
@@ -16232,6 +16434,16 @@ class Interpreter:
         host_args, host_kwargs = self._host_call_args(
             host_base, args, kwargs)
         try:
+            if host_base.__module__ == "pathlib":
+                # PurePath.__new__ alone leaves an unusable
+                # path (no _raw_paths until __init__): any
+                # attribute access on it raises AttributeError
+                # naming _raw_paths, which breaks the nested
+                # self-hosting level before __init__ runs.
+                # Build the payload fully; the host __init__
+                # that follows re-runs with the same
+                # arguments, which pathlib tolerates.
+                return host_base(*host_args, **host_kwargs)
             return host_base.__new__(host_base, *host_args,
                                      **host_kwargs)
         except _Raise:
@@ -16547,9 +16759,11 @@ class Interpreter:
             spec = ""
             if node.spec is not None:
                 spec = self.to_str(self.evaluate(node.spec, env))
-            if spec:
-                return self.format_value(value, spec)
-            return self.to_str(value)
+            # Even with no spec, an f-string field is
+            # format(value, ""): a __format__ override runs
+            # with the empty spec (object.__format__ is what
+            # falls back to str()).
+            return self.format_value(value, spec)
         if kind == "boolop":
             left = self.evaluate(node.left, env)
             if node.op == "or":
@@ -16927,7 +17141,12 @@ class Interpreter:
                 result = self.call_value(self.bind_maybe(method, left),
                                          [right], {}, node)
                 if result is not NotImplemented:
-                    return result
+                    # A host base's plain-Python dunder
+                    # (pathlib.__truediv__) ran on the
+                    # payload; restore the subclass where
+                    # CPython builds type(self).
+                    return self._preserving_result(
+                        left, dunder, result)
         if isinstance(right, PyInstance):
             reflected = "__r" + dunder[2:]
             method = right.cls.lookup(reflected)
@@ -16935,7 +17154,8 @@ class Interpreter:
                 result = self.call_value(self.bind_maybe(method, right),
                                          [left], {}, node)
                 if result is not NotImplemented:
-                    return result
+                    return self._preserving_result(
+                        right, reflected, result)
         if op == "|":
             # A metaclass __or__/__ror__ wins over the union a
             # plain type would build, like CPython (the reflected
@@ -17042,6 +17262,31 @@ class Interpreter:
                             operand.cls, binary=True) and \
                         type(result) is \
                         operand.cls._host_base:
+                    return self._wrap_payload_result(
+                        operand.cls, result)
+        if op in ("+", "-", "/"):
+            # date/datetime +/- timedelta and pathlib's /
+            # answer type(self) in CPython, from either side
+            # (timedelta + MyDate is a MyDate, 'x' / MyPath a
+            # MyPath); date - date answers a plain timedelta,
+            # whose type is not the operand's host base, so
+            # it stays plain.
+            for operand in (orig_left, orig_right):
+                if not isinstance(operand, PyInstance):
+                    continue
+                host_base = operand.cls._host_base
+                if host_base is None:
+                    continue
+                if host_base.__module__ == "datetime" and \
+                        host_base.__qualname__ in (
+                            "date", "datetime") and \
+                        op in ("+", "-") and \
+                        type(result) is host_base:
+                    return self._wrap_payload_result(
+                        operand.cls, result)
+                if host_base.__module__ == "pathlib" and \
+                        op == "/" and \
+                        isinstance(result, host_base):
                     return self._wrap_payload_result(
                         operand.cls, result)
         return result
@@ -18444,12 +18689,54 @@ class Interpreter:
         """A host classmethod result (dict.fromkeys,
         int.from_bytes, datetime.now, ...) as an instance of
         the interpreted subclass, like CPython."""
-        if cls._host_base is not None and \
-                type(result) is cls._host_base:
+        host_base = cls._host_base
+        if host_base is not None and (
+                type(result) is host_base or
+                # pathlib's concrete classes: Path.__new__
+                # answers a PosixPath, PurePath a
+                # PurePosixPath, and type(self)-preserving
+                # methods answer that concrete type, which
+                # the subclass instance carries as payload.
+                (host_base.__module__ == "pathlib" and
+                 isinstance(result, host_base))):
             instance = PyInstance(cls)
             _adopt_payload(instance, result)
             return instance
         return result
+
+    # Host methods that build type(self)(...) in CPython, so
+    # a subclass instance's result is a subclass instance:
+    # datetime's replace and pathlib's path-building
+    # methods/properties.  (MyStr.upper, Decimal.quantize,
+    # MyList.copy and friends answer the plain host type and
+    # are not here.)
+    _TYPE_PRESERVING_METHODS = {
+        "datetime": {
+            "replace", "__add__", "__radd__", "__sub__",
+            "__rsub__",
+        },
+        "pathlib": {
+            "parent", "with_suffix", "with_name", "with_stem",
+            "joinpath", "relative_to", "absolute", "resolve",
+            "expanduser", "__truediv__", "__rtruediv__",
+        },
+    }
+
+    def _preserving_result(self, obj, name, result):
+        host_base = obj.cls._host_base
+        if host_base is None or name not in \
+                self._TYPE_PRESERVING_METHODS.get(
+                    host_base.__module__, ()):
+            return result
+        if host_base.__module__ == "datetime" and \
+                name.startswith("__") and \
+                host_base.__qualname__ not in (
+                    "date", "datetime"):
+            # timedelta arithmetic answers a plain timedelta
+            # even for a subclass; only date/datetime +/-
+            # timedelta keeps the subclass.
+            return result
+        return self._wrap_payload_result(obj.cls, result)
 
     # Host types whose copy() (and, for deque/OrderedDict/
     # defaultdict, +/*/|) builds type(self)(...), so a
@@ -18546,12 +18833,13 @@ class Interpreter:
             if name in ("__repr__", "__str__") and \
                     isinstance(result, str):
                 return _payload_text(obj, result)
-            return result
+            return self._preserving_result(obj, name, result)
         method.__name__ = getattr(function, "__name__", name)
         method.__qualname__ = getattr(
             function, "__qualname__", method.__name__)
         method.__module__ = getattr(function, "__module__",
                                     method.__module__)
+        method._pyroboros_forward = True
         method.__doc__ = getattr(function, "__doc__", None)
         return method
 
@@ -18582,13 +18870,15 @@ class Interpreter:
                 if name in ("__repr__", "__str__") and \
                         isinstance(result, str):
                     return _payload_text(obj, result)
-                return result
+                return self._preserving_result(
+                    obj, name, result)
             return function(*args, **kwargs)
         unbound.__name__ = getattr(function, "__name__", name)
         unbound.__qualname__ = getattr(
             function, "__qualname__", unbound.__name__)
         unbound.__module__ = getattr(function, "__module__",
                                      unbound.__module__)
+        unbound._pyroboros_forward = True
         unbound.__doc__ = getattr(function, "__doc__", None)
         return unbound
 
@@ -18648,6 +18938,11 @@ class Interpreter:
             def classmethod_call(*args, **kwargs):
                 return self._wrap_payload_result(
                     obj.cls, bound(*args, **kwargs))
+            classmethod_call.__name__ = name
+            classmethod_call.__qualname__ = \
+                owner.__qualname__ + "." + name
+            classmethod_call.__module__ = owner.__module__
+            classmethod_call._pyroboros_forward = True
             return classmethod_call
         if name == "join" and isinstance(
                 payload, (str, bytes, bytearray)):
@@ -18742,8 +19037,17 @@ class Interpreter:
                             *[_unwrap(arg) for arg in args],
                             **kwargs))
                 return preserving_call
-            return lambda *args, **kwargs: bound(
-                *[_unwrap(arg) for arg in args], **kwargs)
+            def arithmetic_call(*args, **kwargs):
+                return self._preserving_result(
+                    obj, name, bound(
+                        *[_unwrap(arg) for arg in args],
+                        **kwargs))
+            arithmetic_call.__name__ = name
+            arithmetic_call.__qualname__ = \
+                owner.__qualname__ + "." + name
+            arithmetic_call.__module__ = owner.__module__
+            arithmetic_call._pyroboros_forward = True
+            return arithmetic_call
         if callable(value) and name in ("__getitem__",
                                         "__delitem__"):
             bound = value
@@ -18753,6 +19057,23 @@ class Interpreter:
             bound = value
             return lambda key, item: bound(
                 self._index_key(payload, key, node), item)
+        if callable(value) and obj.cls._host_base is not None \
+                and name in self._TYPE_PRESERVING_METHODS.get(
+                    obj.cls._host_base.__module__, ()):
+            # datetime.replace: a C method bound to the
+            # payload answers the plain host type; CPython
+            # answers the subclass.
+            bound = value
+
+            def preserving_call(*args, **kwargs):
+                return self._wrap_payload_result(
+                    obj.cls, bound(*args, **kwargs))
+            preserving_call.__name__ = name
+            preserving_call.__qualname__ = \
+                owner.__qualname__ + "." + name
+            preserving_call.__module__ = owner.__module__
+            preserving_call._pyroboros_forward = True
+            return preserving_call
         return value
 
     def _payload_attr(self, obj, name, node):
@@ -18778,12 +19099,64 @@ class Interpreter:
                     return _MISSING
         return _MISSING
 
+    def _host_base_owner(self, cls, name, value):
+        """The solid host base class whose __dict__ holds
+        value under name, or None: a host property/classmethod
+        inherited from there must run against the payload /
+        host type, not the wrapper / interpreted class, whose
+        type(self) the host code cannot build."""
+        host_base = cls._host_base
+        if host_base is None:
+            return None
+        for owner in host_base.__mro__:
+            if owner.__dict__.get(name, _MISSING) is value:
+                return owner
+        return None
+
     def _get_attr_instance(self, obj, name, node):
         class_value = obj.cls.find(name)
         if isinstance(class_value, _Property):
             if class_value.fget is None:
                 self.error("AttributeError: unreadable attribute", node)
             return self.call_value(class_value.fget, [obj], {}, node)
+        if isinstance(class_value, (property, classmethod)) \
+                and obj.host_value is not _MISSING:
+            owner = self._host_base_owner(
+                obj.cls, name, class_value)
+            if owner is not None:
+                if isinstance(class_value, property):
+                    # pathlib's parent/name/suffix/...: run
+                    # the getter on the payload (it builds
+                    # type(self)(...) for parent), then
+                    # restore the subclass where CPython
+                    # would.
+                    try:
+                        result = getattr(obj.host_value, name)
+                    except AttributeError:
+                        self.error(
+                            "AttributeError: %r object has no "
+                            "attribute %r"
+                            % (obj.cls.name, name), node)
+                    if name == "parents" and \
+                            owner.__module__ == "pathlib":
+                        return _PathParentsView(
+                            obj.cls.name,
+                            [self._wrap_payload_result(
+                                obj.cls, parent)
+                             for parent in result])
+                    return self._preserving_result(
+                        obj, name, result)
+                bound = getattr(owner, name)
+
+                def classmethod_call(*args, **kwargs):
+                    return self._wrap_payload_result(
+                        obj.cls, bound(*args, **kwargs))
+                classmethod_call.__name__ = name
+                classmethod_call.__qualname__ = \
+                    owner.__qualname__ + "." + name
+                classmethod_call.__module__ = owner.__module__
+                classmethod_call._pyroboros_forward = True
+                return classmethod_call
         if class_value is not _MISSING and \
                 self._is_data_descriptor(class_value):
             get = self._descriptor_method(class_value, "__get__")
@@ -18949,6 +19322,25 @@ class Interpreter:
                 return value.func
             if isinstance(value, _ClassMethod):
                 return _BoundClassMethod(self, value.func, obj)
+            if isinstance(value, classmethod):
+                owner = self._host_base_owner(obj, name, value)
+                if owner is not None:
+                    # Path.cwd/home: bind to the host type
+                    # (the classmethod builds cls(), which
+                    # the interpreted class cannot be for
+                    # host code), wrap the result back.
+                    bound = getattr(owner, name)
+
+                    def classmethod_call(*args, **kwargs):
+                        return self._wrap_payload_result(
+                            obj, bound(*args, **kwargs))
+                    classmethod_call.__name__ = name
+                    classmethod_call.__qualname__ = \
+                        owner.__qualname__ + "." + name
+                    classmethod_call.__module__ = \
+                        owner.__module__
+                    classmethod_call._pyroboros_forward = True
+                    return classmethod_call
             if isinstance(value, _Property):
                 return value
             if _is_host_base_function(obj, value):
@@ -18992,6 +19384,12 @@ class Interpreter:
                                          **kwargs):
                         return self._wrap_payload_result(
                             obj, _bound(*args, **kwargs))
+                    classmethod_call.__name__ = name
+                    classmethod_call.__qualname__ = \
+                        owner.__qualname__ + "." + name
+                    classmethod_call.__module__ = \
+                        owner.__module__
+                    classmethod_call._pyroboros_forward = True
                     return classmethod_call
                 if isinstance(raw, staticmethod):
                     return raw.__func__
@@ -20150,10 +20548,13 @@ class Interpreter:
                         "TypeError: __format__ must return a str, "
                         "not %s" % type(result).__name__, None)
                 return result
-            if not spec:
+            if not spec and not _is_decimal_payload(value):
                 # object.__format__ with an empty spec is
                 # str(), so a NamedTuple formats as
                 # Point(x=1), not as its tuple payload.
+                # Decimal's C __format__ formats the number
+                # even with an empty spec, ignoring a
+                # __str__ override.
                 return self.to_str(value)
             payload = _payload(value)
             if payload is not _MISSING:
@@ -20172,6 +20573,31 @@ class Interpreter:
         if not spec and isinstance(
                 value, collections.defaultdict):
             return self.to_str(value)
+        if isinstance(value, (PyClass, PyFunction, PyModule)) \
+                or _resolve_type(value) is not value or \
+                (not spec and type(value) in
+                 (list, tuple, dict, set, frozenset)):
+            # Internal representations (a class, a function, a
+            # builtin wrapper, a container of interpreted
+            # objects): object.__format__ with an empty spec
+            # is str(); a non-empty spec is CPython's
+            # TypeError, naming the real type.
+            if not spec:
+                return self.to_str(value)
+            if isinstance(value, PyClass) and \
+                    value.metaclass is not None:
+                method = value.metaclass.lookup("__format__")
+                if method is not None:
+                    return self.call_value(
+                        self._bind_for_class(method, value),
+                        [spec], {}, None)
+            type_name = "type" if isinstance(value, PyClass) or \
+                _resolve_type(value) is not value else \
+                "function" if isinstance(value, PyFunction) \
+                else "module"
+            self.error(
+                "TypeError: unsupported format string passed "
+                "to %s.__format__" % type_name, None)
         try:
             return format(value, spec)
         except _Raise:

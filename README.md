@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.46.0
+## What works in v0.47.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -441,6 +441,31 @@ python3 pyroboros.py examples/demo.py
   shares its payload's `__dict__` when it has one, so
   `gauss_next`, custom attributes, `__dict__` and `vars()`
   agree like CPython
+- `pathlib`/`datetime`/`string` host-interop edges:
+  subclassing `pathlib.PurePosixPath`/`PurePath`/
+  `PureWindowsPath`/`Path` works at all (its
+  `@staticmethod __new__` was called with the first
+  constructor argument as `cls`), with `parent`/`parents`,
+  `with_suffix`/`with_name`/`with_stem`, `joinpath`, `/`
+  from either side, `relative_to`, `absolute`, `cwd`/
+  `home` and `repr` all keeping the subclass like
+  CPython; `date`/`datetime` +/- `timedelta` and
+  `replace()` keep the subclass too (`timedelta`
+  arithmetic stays plain), and bound host methods accept
+  subclass arguments (`strftime(MyStr)`,
+  `date.fromisoformat(MyStr)`, `datetime.combine(MyDate,
+  ...)`, `Formatter().format(MyStr)`, `'a,b'.split(MyStr)`)
+  without losing stored-item identity
+  (`list.append(MyInt)` still stores the `MyInt`).
+  A `@staticmethod __new__(cls, ...)` receives `cls`
+  like CPython (a `@classmethod __new__` gets it twice
+  and raises CPython's `TypeError`), reflected payload
+  operations work in host code (`'a' + MyStr('b')` inside
+  library code, `operator.add(timedelta, MyDate)`), and
+  an f-string field with no spec is `format(value, "")`,
+  so a `__format__` override runs with the empty spec
+  (while `Decimal`'s C `__format__` still formats the
+  number, ignoring a `__str__` override)
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -887,7 +912,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-473 differential tests: every snippet must print exactly what CPython
+481 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

@@ -9589,6 +9589,163 @@ print(od.most_common if hasattr(od, "most_common") else "no")
 print(counter.most_common.__qualname__,
       counter.most_common.__module__)
 """,
+    """
+import pathlib, os
+class MyPure(pathlib.PurePosixPath): pass
+class MyStr(str): pass
+p = MyPure("a/b.txt")
+print(p, type(p).__name__, p.name, p.suffix, p.stem, p.parts)
+print(p.parent, type(p.parent).__name__, repr(p))
+print(p.with_suffix(MyStr(".md")), type(p.with_suffix(".md")).__name__)
+print(p.with_name("c"), p.with_stem("c"))
+print(p / "c", type(p / "c").__name__, "x" / p, type("x" / p).__name__)
+print(p.joinpath(MyStr("c")), type(p.joinpath("c")).__name__)
+print(MyPure(MyStr("a"), MyStr("b")), MyPure(), MyPure(p))
+print(list(p.parents), [type(x).__name__ for x in p.parents],
+      repr(p.parents), len(p.parents), p.parents[0])
+print(p.match(MyStr("*.txt")), p.is_relative_to(MyStr("a")))
+print(p.relative_to(MyStr("a")), type(p.relative_to("a")).__name__)
+print(os.fspath(p), isinstance(p, os.PathLike))
+print(hash(p) == hash(pathlib.PurePosixPath("a/b.txt")))
+""",
+    """
+import pathlib
+class MyPath(pathlib.Path): pass
+class MyPure(pathlib.PurePath): pass
+class MyWin(pathlib.PureWindowsPath): pass
+print(type(MyPath(".")).__name__, MyPath(".").exists(),
+      MyPath(".").is_dir())
+print(type(MyPath("a") / "b").__name__,
+      type(MyPath("a").absolute()).__name__)
+print(type(MyPath.cwd()).__name__, type(MyPath.home()).__name__)
+print(MyPure("a/b"), type(MyPure("a/b")).__name__,
+      type(MyPure("a/b").parent).__name__)
+print(MyWin("a\\\\b"), type(MyWin("a\\\\b")).__name__)
+class Tagged(pathlib.Path):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.tag = "t"
+tagged = Tagged(".")
+print(tagged.tag, tagged.exists(), type(tagged / "x").__name__)
+""",
+    """
+import datetime
+class MyStr(str): pass
+class MyInt(int): pass
+class MyDate(datetime.date): pass
+class MyDT(datetime.datetime): pass
+class MyTime(datetime.time): pass
+class MyTD(datetime.timedelta): pass
+print(MyDate(2026, 1, 2) + datetime.timedelta(days=1),
+      type(MyDate(2026, 1, 2) + datetime.timedelta(days=1)).__name__)
+print(type(datetime.timedelta(days=1) + MyDate(2026, 1, 2)).__name__)
+print(type(MyDate(2026, 1, 2) - datetime.timedelta(days=1)).__name__)
+print(type(MyDate(2026, 1, 2) - MyDate(2026, 1, 1)).__name__)
+print(type(MyDT(2026, 1, 2) + datetime.timedelta(days=1)).__name__)
+print(type(MyTD(days=1) + MyTD(days=2)).__name__,
+      type(MyTD(days=1) * 2).__name__)
+print(MyDate(2026, 1, 2).replace(year=MyInt(2027)),
+      type(MyDate(2026, 1, 2).replace(year=2027)).__name__)
+print(type(MyDT(2026, 1, 2).replace(year=2027)).__name__,
+      type(MyTime(1, 2).replace(hour=3)).__name__)
+print(type(MyDT(2026, 1, 2).date()).__name__)
+""",
+    """
+import datetime
+class MyStr(str): pass
+class MyInt(int): pass
+class MyDate(datetime.date): pass
+class MyDT(datetime.datetime): pass
+print(datetime.date(2026, 1, 2).strftime(MyStr("%Y-%m-%d")))
+print(MyDate(2026, 1, 2).strftime(MyStr("%Y")))
+print(datetime.date.fromisoformat(MyStr("2026-01-02")))
+print(type(MyDate.fromisoformat("2026-01-02")).__name__)
+print(datetime.datetime.strptime(MyStr("2026-01-02"),
+                                 MyStr("%Y-%m-%d")))
+print(type(MyDT.strptime("2026-01-02", "%Y-%m-%d")).__name__)
+print(datetime.time.fromisoformat(MyStr("01:02")))
+print(MyDT.combine(MyDate(2026, 1, 2), datetime.time(1, 2)),
+      type(MyDT.combine(datetime.date(2026, 1, 2),
+                        datetime.time(1, 2))).__name__)
+try:
+    datetime.date(2026, 1, 2).strftime(MyInt(1))
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+import string
+class MyStr(str): pass
+class MyInt(int): pass
+print(string.Formatter().format(MyStr("{0} and {1}"), 1, 2))
+print(string.Formatter().vformat(MyStr("{0}"), (1,), {}))
+print(list(string.Formatter().parse(MyStr("a{0}b"))))
+print(string.Formatter().get_field(MyStr("0"), (1,), {}))
+print("a,b,c".split(MyStr(",")))
+try:
+    "a,b".split(MyInt(1))
+except TypeError as exc:
+    print("TypeError", exc)
+xs = []
+xs.append(MyInt(3))
+print([type(x).__name__ for x in xs])
+""",
+    """
+class C:
+    def __str__(self): return "STR"
+    def __format__(self, spec): return "FMT:" + spec
+class D:
+    def __str__(self): return "STRD"
+print(f"{C()}", f"{C()!s}", f"{C():}", f"{C():>5}", f"{D()}")
+def show():
+    c = C()
+    return f"{c} {c!s}"
+print(show())
+print(format(C()), "{}".format(C()), "{:>5}".format(C()))
+from decimal import Decimal
+class MyDec(Decimal):
+    def __str__(self): return "MYDEC"
+print(f"{MyDec('1.5')}", format(MyDec("1.5")), str(MyDec("1.5")))
+class MyInt(int):
+    def __str__(self): return "MYINT"
+print(f"{MyInt(5)}", f"{MyInt(5):03d}")
+""",
+    """
+class C:
+    @staticmethod
+    def __new__(cls, x):
+        obj = object.__new__(cls)
+        obj.x = x
+        return obj
+print(C(5).x, type(C(5)).__name__, C.__new__(C, 6).x)
+class D:
+    @classmethod
+    def __new__(cls, x):
+        return object.__new__(cls)
+try:
+    D(5)
+except TypeError as exc:
+    print("TypeError", exc)
+import pathlib
+class P(pathlib.PurePosixPath):
+    def __new__(cls, *args):
+        return super().__new__(cls, *args)
+print(P("a/b"), type(P("a/b")).__name__)
+""",
+    """
+import operator, itertools
+class MyStr(str): pass
+class MyInt(int): pass
+print(operator.add(1, MyInt(2)), operator.add("a", MyStr("b")))
+print(operator.mul(3, MyStr("x")), sum([1, 2], MyInt(10)))
+print(list(itertools.repeat(MyInt(7), 2)),
+      [type(x).__name__ for x in itertools.repeat(MyInt(7), 2)])
+print("".join([MyStr("a"), MyStr("b")]))
+import datetime
+class MyDate(datetime.date): pass
+print(operator.add(datetime.timedelta(days=1), MyDate(2026, 1, 2)),
+      type(operator.add(datetime.timedelta(days=1),
+                        MyDate(2026, 1, 2))).__name__)
+""",
 ]
 
 
