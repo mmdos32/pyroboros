@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.45.0
+## What works in v0.46.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -415,6 +415,32 @@ python3 pyroboros.py examples/demo.py
   instances; an unbound host method (`UserDict.get(d, k)`,
   `Mapping.get(d, k)`) still keeps its `self`, so its
   interpreted overrides dispatch like CPython
+- `random`/`statistics` host-interop edges: `random` is
+  implemented in Pyroboros itself as an import shim over
+  the real `_random` core (the host module-level functions
+  are bound to a host `_inst`, so `seed`/`sample` rejected
+  subclass instances, and a `Random` subclass overriding
+  `random()`/`getrandbits()`/`seed()` was ignored by every
+  inherited method): `seed` accepts `str`/`bytes`/
+  `bytearray`/`int`/`float` subclass instances,
+  `sample`/`choice`/`choices`/`shuffle` accept subclass
+  and registered sequences (overrides honoured, `shuffle`
+  in place), subclass overrides drive `uniform`/`randint`/
+  `sample`/`gauss`/every distribution and `seed()` during
+  `__init__`, the `_randbelow` variant follows
+  `__init_subclass__` like CPython, and subclass instances
+  copy/pickle as the subclass with their state.
+  `statistics` mean/harmonic_mean/pvariance/variance/
+  pstdev/stdev/fmean/geometric_mean/correlation/
+  covariance/linear_regression are implemented in
+  Pyroboros itself too: `int`/`float`/`Decimal`/`Fraction`
+  subclass data works with CPython's result types (a
+  `MyInt` mean is a `MyInt` when integral, a `MyDec` mean
+  a plain `Decimal`), where the host module died on
+  subclass instances. A host-type subclass instance now
+  shares its payload's `__dict__` when it has one, so
+  `gauss_next`, custom attributes, `__dict__` and `vars()`
+  agree like CPython
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -861,7 +887,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-463 differential tests: every snippet must print exactly what CPython
+473 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

@@ -9370,6 +9370,225 @@ print(p.findall("a12b3", I(1)), p.search("a42", I(1)).group(0))
 print(re.findall(r"a", "Aa", flags=re.IGNORECASE))
 print(re.match("a", "a").group(I(0)))
 """,
+    """
+import random
+class MyStr(str): pass
+class MyInt(int): pass
+class MyFloat(float): pass
+class MyBytes(bytes): pass
+print((random.seed(MyStr("x")), random.random())[1])
+print((random.seed(MyInt(42)), random.random())[1])
+print((random.seed(MyFloat(1.5)), random.random())[1])
+print((random.seed(MyBytes(b"x")), random.random())[1])
+print((random.seed("abc", version=MyInt(1)), random.random())[1])
+random.seed(42)
+print(random.randint(MyInt(1), MyInt(6)), random.randrange(MyInt(10)))
+print(random.uniform(MyFloat(0), MyFloat(1)))
+random.seed(42)
+print(random.getrandbits(MyInt(8)), random.randbytes(MyInt(4)))
+print(random.Random(MyStr("x")).random())
+try:
+    random.seed([1])
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+import random
+from collections.abc import Sequence
+class MyList(list): pass
+class MyStr(str): pass
+class Seq:
+    def __init__(self, xs): self.xs = list(xs)
+    def __len__(self): return len(self.xs)
+    def __getitem__(self, i): return self.xs[i]
+    def __setitem__(self, i, v): self.xs[i] = v
+Sequence.register(Seq)
+random.seed(42)
+print(random.sample(MyList([1, 2, 3, 4]), 2),
+      random.sample(MyStr("abcd"), 2))
+random.seed(42)
+print(random.choice(MyList([10, 20, 30])),
+      random.choices(MyList([1, 2, 3]), k=2))
+random.seed(42)
+xs = MyList([1, 2, 3, 4])
+random.shuffle(xs)
+print(xs, type(xs).__name__)
+random.seed(7)
+print(random.sample(Seq([1, 2, 3, 4]), 2))
+random.seed(7)
+seq = Seq([1, 2, 3, 4])
+random.shuffle(seq)
+print(seq.xs, random.choice(Seq([10, 20, 30])))
+random.seed(42)
+print(random.sample([1, 2], counts=MyList([2, 1]), k=2),
+      random.choices([1, 2], weights=MyList([1, 1]), k=2))
+try:
+    random.sample({1, 2, 3}, 2)
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+import random
+class MyRandom(random.Random):
+    def random(self): return 0.5
+    def getrandbits(self, k): return 1
+r = MyRandom(1)
+print(r.random(), r.uniform(0, 10), r.randint(1, 6),
+      r.choice([10, 20, 30]), r.getrandbits(4),
+      r.randrange(10))
+xs = [1, 2, 3]
+r.shuffle(xs)
+print(xs, r.sample([1, 2, 3, 4], 2), r.choices([1, 2, 3], k=2))
+print(r.gauss(0, 1), r.triangular(0, 10), r.expovariate(1))
+print(r.betavariate(2, 2), r.gammavariate(2, 1),
+      r.normalvariate(0, 1), r.lognormvariate(0, 1))
+print(r.vonmisesvariate(0, 1), r.paretovariate(1),
+      r.weibullvariate(1, 1), r.randbytes(2),
+      r.binomialvariate(10, 0.5))
+""",
+    """
+import random
+class OnlyRandom(random.Random):
+    def random(self): return 0.5
+class OnlyBits(random.Random):
+    def getrandbits(self, k): return 1
+for cls in (OnlyRandom, OnlyBits):
+    r = cls(1)
+    print(cls.__name__, r._randbelow.__name__,
+          r.randint(1, 6), r.randrange(10),
+          r.choice([10, 20, 30]))
+print(random.Random._randbelow.__qualname__,
+      random.Random.__module__, random.Random.__bases__)
+class SeedOverride(random.Random):
+    def seed(self, a=None, version=2):
+        self.seeded_with = a
+        super().seed(123)
+so = SeedOverride(999)
+print(so.seeded_with, so.random(), so.__dict__)
+""",
+    """
+import random, pickle, copy
+class MR(random.Random):
+    def random(self): return 0.5
+    def tag(self): return "mr"
+mr = MR(42)
+print(mr.__dict__, vars(mr), mr.gauss_next)
+mr.x = 6
+print(mr.__dict__)
+mr.gauss_next = 7.0
+print(mr.gauss(0, 1), mr.__dict__)
+print(copy.copy(MR(42)).tag(), copy.deepcopy(MR(42)).random())
+print(pickle.loads(pickle.dumps(MR(42))).tag(),
+      type(pickle.loads(pickle.dumps(MR(42)))).__name__)
+r = random.Random(42)
+state = r.getstate()
+print(r.random())
+r.setstate(state)
+print(r.random(), r.__dict__)
+print(pickle.loads(pickle.dumps(random.Random(42))).random())
+print(type(random.seed).__name__, random.seed.__qualname__,
+      type(random._inst).__name__)
+""",
+    """
+import random
+class MySR(random.SystemRandom):
+    def random(self): return 0.25
+print(MySR().uniform(0, 8), MySR().choices([1, 2], k=2))
+sr = random.SystemRandom(1)
+print(sr.seed(2), len(sr.randbytes(5)))
+try:
+    sr.getstate()
+except NotImplementedError as exc:
+    print("NotImplementedError", exc)
+print(random.SystemRandom.__bases__[0].__name__)
+""",
+    """
+import statistics
+from decimal import Decimal
+from fractions import Fraction
+class MyInt(int): pass
+class MyFloat(float): pass
+class MyDec(Decimal): pass
+class MyFrac(Fraction): pass
+for cls, vals in ((MyInt, [1, 3]), (MyFloat, [1.0, 3.0]),
+                  (MyDec, ["1", "3"]),
+                  (MyFrac, [(1, 2), (1, 3)])):
+    data = [cls(*v) if isinstance(v, tuple) else cls(v)
+            for v in vals]
+    print(cls.__name__, statistics.mean(data),
+          type(statistics.mean(data)).__name__,
+          statistics.pvariance(data), statistics.variance(data),
+          statistics.pstdev(data), statistics.stdev(data))
+print(statistics.mean([MyInt(1), 2.0]),
+      type(statistics.mean([MyFloat(1.0), 2])).__name__)
+print(statistics.mean(MyInt(x) for x in [1, 3]))
+try:
+    statistics.mean([Decimal(1), 2.0])
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+import statistics
+from decimal import Decimal
+class MyInt(int): pass
+class MyDec(Decimal): pass
+print(statistics.harmonic_mean([MyInt(2), MyInt(2)]),
+      statistics.harmonic_mean([40, 60], weights=[5, 30]))
+print(statistics.harmonic_mean([MyDec(1), MyDec(3)]),
+      statistics.harmonic_mean([MyInt(5)]))
+print(statistics.fmean([MyDec("1.5"), MyDec("2.5")]),
+      statistics.fmean([1, 2], weights=[MyInt(1), MyInt(1)]))
+print(statistics.geometric_mean([MyInt(2), MyInt(8)]),
+      statistics.geometric_mean([MyDec(2), MyDec(8)]))
+for fn in (lambda: statistics.mean([]),
+           lambda: statistics.geometric_mean([0, 1]),
+           lambda: statistics.fmean([1, 2], weights=[1])):
+    try:
+        fn()
+    except statistics.StatisticsError as exc:
+        print("StatisticsError", exc)
+""",
+    """
+import statistics
+from decimal import Decimal
+class MyInt(int): pass
+class MyDec(Decimal): pass
+print(statistics.correlation([MyInt(1), MyInt(2)],
+                             [MyInt(2), MyInt(4)]))
+print(statistics.covariance([1, 2, 3], [1, 2, 3]),
+      statistics.linear_regression([1, 2, 3], [2, 4, 6]))
+print(statistics.correlation([1, 2, 3], [3, 2, 1],
+                             method="ranked"))
+print(statistics.linear_regression([1, 2, 3], [2, 4, 6],
+                                   proportional=True))
+try:
+    statistics.correlation([MyDec(1), MyDec(2)],
+                           [MyDec(2), MyDec(4)])
+except TypeError as exc:
+    print("TypeError", exc)
+try:
+    statistics.correlation([1, 1], [1, 2])
+except statistics.StatisticsError as exc:
+    print("StatisticsError", exc)
+""",
+    """
+from collections import OrderedDict, Counter, UserDict
+class MyOD(OrderedDict): pass
+od = MyOD(a=1)
+od.x = 2
+print(od.__dict__, vars(od), od.x)
+class MyCounter(Counter): pass
+counter = MyCounter([1, 1])
+counter.tag = "c"
+print(counter.__dict__, counter.most_common())
+class MyUD(UserDict): pass
+ud = MyUD({"a": 1})
+ud.y = 3
+print(ud.__dict__, ud["a"])
+print(od.most_common if hasattr(od, "most_common") else "no")
+print(counter.most_common.__qualname__,
+      counter.most_common.__module__)
+""",
 ]
 
 

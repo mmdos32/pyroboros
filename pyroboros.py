@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.45.0"
+VERSION = "0.46.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -8380,7 +8380,7 @@ class _HostUnboundMethod:
                         self.name != "copy" and
                         host_base.__qualname__ == "Counter"):
                 wrapped = PyInstance(instance.cls)
-                wrapped.host_value = result
+                _adopt_payload(wrapped, result)
                 return wrapped
             if self.name in ("__repr__", "__str__") and \
                     isinstance(result, str):
@@ -9303,7 +9303,7 @@ def _namedtuple_generated(owner_name, qualname, fields, defaults,
                                  args, kwargs)
         if isinstance(_cls_arg, PyClass):
             instance = PyInstance(_cls_arg)
-            instance.host_value = tuple(values)
+            _adopt_payload(instance, tuple(values))
             return instance
         if _cls_arg is _host_builtins.tuple:
             return tuple(values)
@@ -9334,7 +9334,7 @@ def _namedtuple_generated(owner_name, qualname, fields, defaults,
             # Directly, like CPython's _make (tuple.__new__):
             # a subclass __new__/__init__ does not run.
             instance = PyInstance(_cls_arg)
-            instance.host_value = tuple(values)
+            _adopt_payload(instance, tuple(values))
             return instance
         return nt_new(_cls_arg, *values)
 
@@ -9507,6 +9507,44 @@ def _unwrap(value):
     that are really the host type's see the payload."""
     payload = _payload(value)
     return value if payload is _MISSING else payload
+
+
+# Payloads of the random shim's Random/SystemRandom, keyed
+# weakly to the interpreted subclass instance that owns them:
+# the shim's methods run bound to the payload (a plain Python
+# method of the solid host base), so this is how they find
+# the subclass instance whose random()/getrandbits()/seed()
+# overrides CPython would dispatch to.  Weak keys and weak
+# values, so neither side keeps the other alive.
+_RANDOM_OWNERS = weakref.WeakKeyDictionary()
+
+
+def _adopt_payload(instance, payload):
+    """Attach a host payload to an interpreted instance.
+
+    When the payload carries a real __dict__ (random.Random's
+    gauss_next, OrderedDict/Counter/UserDict attributes a
+    host __init__ sets on self, ...), the instance shares
+    that very dict: host methods bound to the payload and
+    interpreted attribute access then read and write the
+    same attributes, and __dict__/vars() agree with both,
+    like CPython.  (Before this, a Random subclass's
+    gauss_next was invisible to attribute access, vars()
+    missed it, and __dict__ missed custom attributes.)
+    """
+    instance.host_value = payload
+    payload_dict = getattr(payload, "__dict__", None)
+    if isinstance(payload_dict, dict):
+        if instance.dict is not payload_dict:
+            for key, value in instance.dict.items():
+                payload_dict[key] = value
+            instance.dict = payload_dict
+    if getattr(type(payload), "_pyroboros_random_shim", False):
+        try:
+            _RANDOM_OWNERS[payload] = weakref.ref(instance)
+        except TypeError:
+            pass
+    return payload
 
 
 # The plain Python functions a solid host base carries in its
@@ -12521,6 +12559,26 @@ class Interpreter:
         seen_hooks = set()
         for base in bases:
             if not isinstance(base, PyClass):
+                # A host base's __init_subclass__ generally
+                # expects a real class and stays uncalled;
+                # the random shim's opts in with a marker,
+                # because it only records _randbelow on the
+                # new class's namespace, which CPython does
+                # for every Random subclass.
+                if isinstance(base, type) and getattr(
+                        base, "_pyroboros_init_subclass", False):
+                    hook = None
+                    for entry in base.__mro__:
+                        if "__init_subclass__" in entry.__dict__:
+                            hook = entry.__dict__[
+                                "__init_subclass__"]
+                            break
+                    if hook is not None and \
+                            id(hook) not in seen_hooks:
+                        seen_hooks.add(id(hook))
+                        self.call_value(
+                            self._bind_for_class(hook, cls), [],
+                            keywords or {}, node)
                 continue
             hook = base.lookup("__init_subclass__")
             if hook is None or id(hook) in seen_hooks:
@@ -16086,8 +16144,8 @@ class Interpreter:
                 # host type's __new__ (super().__new__ sets the
                 # payload itself) still gets a default payload,
                 # so the instance always carries its value.
-                instance.host_value = self._host_new(
-                    host_base, [], {}, node)
+                _adopt_payload(instance, self._host_new(
+                    host_base, [], {}, node))
         else:
             instance = PyInstance(cls)
             if host_base is not None:
@@ -16096,8 +16154,8 @@ class Interpreter:
                 # __new__ only allocate, their __init__ below
                 # fills.  Both receive the original arguments,
                 # exactly like CPython's type_call.
-                instance.host_value = self._host_new(
-                    host_base, args, kwargs, node)
+                _adopt_payload(instance, self._host_new(
+                    host_base, args, kwargs, node))
         # Exception subclasses keep their args like real
         # exceptions, indirect subclasses included; a
         # StopIteration subclass also keeps .value.
@@ -17524,8 +17582,22 @@ class Interpreter:
         cls = obj.cls
         reduce_method = cls.find("__reduce__")
         if reduce_method is not _MISSING:
-            return self.call_value(
+            result = self.call_value(
                 self.bind_maybe(reduce_method, obj), [], {}, None)
+            if _is_host_base_function(cls, reduce_method) and \
+                    isinstance(result, tuple) and len(result) >= 2:
+                # A plain Python __reduce__ of the solid host
+                # base (random.Random's) ran bound to the
+                # payload, so its self.__class__ is the host
+                # type; CPython's subclass copy/pickle keeps
+                # the subclass, like the payload-tuple
+                # adaptation below.
+                host_base = cls._host_base
+                func = cls if result[0] is host_base else result[0]
+                args = tuple(cls if arg is host_base else arg
+                             for arg in result[1])
+                result = (func, args) + tuple(result[2:])
+            return result
         getstate = cls.find("__getstate__")
         if getstate is not _MISSING:
             state = self.call_value(
@@ -18375,7 +18447,7 @@ class Interpreter:
         if cls._host_base is not None and \
                 type(result) is cls._host_base:
             instance = PyInstance(cls)
-            instance.host_value = result
+            _adopt_payload(instance, result)
             return instance
         return result
 
@@ -18428,9 +18500,9 @@ class Interpreter:
         if key == ("collections", "deque"):
             copied = self.instantiate(obj.cls, [obj], {}, None)
             if copied.host_value.maxlen != payload.maxlen:
-                copied.host_value = collections.deque(
+                _adopt_payload(copied, collections.deque(
                     copied.host_value,
-                    maxlen=payload.maxlen)
+                    maxlen=payload.maxlen))
             return copied
         if key == ("collections", "Counter"):
             return self.instantiate(obj.cls, [obj], {}, None)
@@ -18475,7 +18547,12 @@ class Interpreter:
                     isinstance(result, str):
                 return _payload_text(obj, result)
             return result
-        method.__name__ = name
+        method.__name__ = getattr(function, "__name__", name)
+        method.__qualname__ = getattr(
+            function, "__qualname__", method.__name__)
+        method.__module__ = getattr(function, "__module__",
+                                    method.__module__)
+        method.__doc__ = getattr(function, "__doc__", None)
         return method
 
     def _host_base_unbound(self, name, function):
@@ -18507,7 +18584,12 @@ class Interpreter:
                     return _payload_text(obj, result)
                 return result
             return function(*args, **kwargs)
-        unbound.__name__ = name
+        unbound.__name__ = getattr(function, "__name__", name)
+        unbound.__qualname__ = getattr(
+            function, "__qualname__", unbound.__name__)
+        unbound.__module__ = getattr(function, "__module__",
+                                     unbound.__module__)
+        unbound.__doc__ = getattr(function, "__doc__", None)
         return unbound
 
     def _host_bound_attr(self, obj, owner, raw, name, node):
@@ -18892,9 +18974,9 @@ class Interpreter:
                     instance = PyInstance(cls_arg)
                     if isinstance(cls_arg, PyClass) and \
                             cls_arg._host_base is not None:
-                        instance.host_value = self._host_new(
+                        _adopt_payload(instance, self._host_new(
                             cls_arg._host_base, list(args),
-                            kwargs, node)
+                            kwargs, node))
                     return instance
                 return host_new
             for owner in obj._host_base.__mro__:
@@ -19057,9 +19139,9 @@ class Interpreter:
                         created = PyInstance(cls_arg)
                         if isinstance(cls_arg, PyClass) and \
                                 cls_arg._host_base is not None:
-                            created.host_value = self._host_new(
+                            _adopt_payload(created, self._host_new(
                                 cls_arg._host_base, list(args),
-                                kwargs, node)
+                                kwargs, node))
                         return created
                     return host_new
                 if instance.host_value is not _MISSING:
@@ -19159,10 +19241,10 @@ class Interpreter:
                             created = PyInstance(cls_arg)
                             if isinstance(cls_arg, PyClass) and \
                                     cls_arg._host_base is not None:
-                                created.host_value = \
+                                _adopt_payload(created, \
                                     self._host_new(
                                         cls_arg._host_base,
-                                        list(a), k, node)
+                                        list(a), k, node))
                             return created
                         return host_new
                     host_value = getattr(base, name)
@@ -19415,6 +19497,14 @@ class Interpreter:
         if name == "__dict__":
             if obj.cls.has_dict and isinstance(value, dict):
                 obj.dict = value
+                if obj.host_value is not _MISSING and \
+                        isinstance(getattr(obj.host_value,
+                                           "__dict__", None),
+                                   dict):
+                    # The payload shares this dict (see
+                    # _adopt_payload); replacing it replaces
+                    # the payload's too, like CPython.
+                    obj.host_value.__dict__ = value
                 return
             self.error("AttributeError: %r object has no attribute "
                        "'__dict__'" % obj.cls.name, node)
@@ -22268,6 +22358,1348 @@ class Interpreter:
         })
         return PyModule("re", env)
 
+    def _random_module(self):
+        # The host random cannot see interpreted objects: its
+        # module-level functions are bound methods of a host
+        # _inst, so seed(MyStr('x')) / seed(MyInt(42)) raised
+        # "only supported seed types" and sample(MyList(...))
+        # raised "Population must be a sequence", where
+        # CPython accepts the subclasses; and a Random
+        # subclass overriding random()/getrandbits()/seed()
+        # was ignored by every inherited method (uniform,
+        # randint, sample, gauss, ... ran bound to the
+        # payload and used the host generator), including
+        # seed() during __init__ and the _randbelow variant
+        # __init_subclass__ picks.  `import random` therefore
+        # returns the host module's own namespace with
+        # Random/SystemRandom replaced by the implementations
+        # below (following CPython's random.py, over the real
+        # _random core) and the module-level functions bound
+        # to a shim _inst.  The methods dispatch random() /
+        # getrandbits() / seed() / _randbelow() and the
+        # recursive distribution calls back through the
+        # interpreted subclass instance that owns the payload
+        # (see _RANDOM_OWNERS), unwrap host-type subclass
+        # arguments, and read sequences through the
+        # interpreter so __getitem__/__len__/__setitem__
+        # overrides count.  A local random.py still wins
+        # (checked in import_module).
+        host = importlib.import_module("random")
+        _random = importlib.import_module("_random")
+        math = importlib.import_module("math")
+        hashlib = importlib.import_module("hashlib")
+        os_module = importlib.import_module("os")
+        bisect_module = importlib.import_module("bisect")
+        itertools_module = importlib.import_module("itertools")
+        operator_module = importlib.import_module("operator")
+        warnings_module = importlib.import_module("warnings")
+        abc_module = importlib.import_module("collections.abc")
+        interp = self
+        NV_MAGICCONST = host.NV_MAGICCONST
+        LOG4 = host.LOG4
+        SG_MAGICCONST = host.SG_MAGICCONST
+        BPF = host.BPF
+        RECIP_BPF = host.RECIP_BPF
+        TWOPI = host.TWOPI
+        _ONE = host._ONE
+
+        def owner_of(self_):
+            # The interpreted instance whose overrides count:
+            # self_ itself at the nested level (the shim's
+            # methods are then interpreted functions bound to
+            # the instance), the registered owner of the
+            # payload otherwise, None for a plain shim
+            # instance.
+            if isinstance(self_, PyInstance):
+                return self_
+            ref = _RANDOM_OWNERS.get(self_)
+            return ref() if ref is not None else None
+
+        def payload_of(self_):
+            if isinstance(self_, PyInstance):
+                return self_.host_value
+            return self_
+
+        def has_override(owner, name):
+            return owner is not None and (
+                name in owner.dict or
+                _interpreted_overrides(owner.cls, (name,)))
+
+        def call_method(self_, name, args=(), kwargs=None):
+            # self.<name>(...) the way CPython dispatches it:
+            # an interpreted subclass override (or instance
+            # attribute) wins over the shim method bound to
+            # the payload.
+            if isinstance(self_, PyInstance):
+                return interp.call_value(
+                    interp.get_attr(self_, name, None),
+                    list(args), kwargs or {}, None)
+            owner = owner_of(self_)
+            if has_override(owner, name):
+                return interp.call_value(
+                    interp.get_attr(owner, name, None),
+                    list(args), kwargs or {}, None)
+            return getattr(self_, name)(*args, **(kwargs or {}))
+
+        def random_of(self_):
+            return _unwrap(call_method(self_, "random"))
+
+        def getrandbits_of(self_, k):
+            return _unwrap(call_method(self_, "getrandbits", (k,)))
+
+        def randbelow_of(self_, n):
+            return _unwrap(call_method(self_, "_randbelow", (n,)))
+
+        def gauss_next_of(self_):
+            owner = owner_of(self_)
+            if owner is not None and "gauss_next" in owner.dict:
+                return owner.dict["gauss_next"]
+            return getattr(payload_of(self_), "gauss_next", None)
+
+        def set_gauss_next(self_, value):
+            owner = owner_of(self_)
+            if owner is not None:
+                owner.dict["gauss_next"] = value
+            payload = payload_of(self_)
+            if payload is not _MISSING:
+                try:
+                    payload.gauss_next = value
+                except Exception:
+                    pass
+
+        def index_of(value):
+            if isinstance(value, PyInstance):
+                method = value.cls.find("__index__")
+                if method is not _MISSING:
+                    return _unwrap(interp.call_value(
+                        interp.bind_maybe(method, value), [], {},
+                        None))
+                value = _unwrap(value)
+            return operator_module.index(value)
+
+        def seq_len(seq):
+            if isinstance(seq, PyInstance):
+                return interp.builtins["len"](seq)
+            return len(seq)
+
+        def seq_get(seq, index):
+            if isinstance(seq, PyInstance):
+                return interp.get_item(seq, index, None)
+            return seq[index]
+
+        def seq_set(seq, index, value):
+            if isinstance(seq, PyInstance):
+                interp.set_item(seq, index, value, None)
+            else:
+                seq[index] = value
+
+        def population_items(population):
+            # The sequence sample/choices index into: a host
+            # sequence as itself (range stays lazy), a
+            # host-type subclass instance as its payload when
+            # no override intervenes, any other interpreted
+            # sequence materialised through __getitem__.
+            if isinstance(population, PyInstance):
+                payload = _payload(population)
+                if payload is not _MISSING and isinstance(
+                        payload, (list, tuple, str, bytes,
+                                  bytearray, range)) and not \
+                        _interpreted_overrides(
+                            population.cls,
+                            ("__getitem__", "__len__",
+                             "__iter__")):
+                    return payload
+                return [seq_get(population, index)
+                        for index in range(seq_len(population))]
+            return population
+
+        def iterable_items(values):
+            if isinstance(values, PyInstance):
+                return list(interp.iterate(values, None))
+            return list(values)
+
+        class Random(_random.Random):
+            """Random number generator base class used by bound
+            module functions.
+
+            Used to instantiate instances of Random to get
+            generators that don't share state.
+
+            Class Random can also be subclassed if you want to
+            use a different basic generator of your own
+            devising: in that case, override the following
+            methods:  random(), seed(), getstate(), and
+            setstate().  Optionally, implement a getrandbits()
+            method so that randrange() can cover arbitrarily
+            large ranges.
+            """
+
+            VERSION = 3     # used by getstate/setstate
+            _pyroboros_random_shim = True
+            _pyroboros_init_subclass = True
+
+            def __init__(self, x=None):
+                """Initialize an instance.
+
+                Optional argument x controls seeding, as for
+                Random.seed().
+                """
+                call_method(self, "seed", (x,))
+                set_gauss_next(self, None)
+
+            def seed(self, a=None, version=2):
+                """Initialize internal state from a seed.
+
+                The only supported seed types are None, int,
+                float, str, bytes, and bytearray.
+                """
+                a = _unwrap(a)
+                version = _unwrap(version)
+                if version == 1 and isinstance(a, (str, bytes)):
+                    a = a.decode('latin-1') \
+                        if isinstance(a, bytes) else a
+                    x = ord(a[0]) << 7 if a else 0
+                    for c in map(ord, a):
+                        x = ((1000003 * x) ^ c) & \
+                            0xFFFFFFFFFFFFFFFF
+                    x ^= len(a)
+                    a = -2 if x == -1 else x
+                elif version == 2 and isinstance(
+                        a, (str, bytes, bytearray)):
+                    if isinstance(a, str):
+                        a = a.encode()
+                    a = int.from_bytes(
+                        a + hashlib.sha512(a).digest())
+                elif not isinstance(
+                        a, (type(None), int, float, str, bytes,
+                            bytearray)):
+                    raise _Raise(TypeError(
+                        'The only supported seed types are: '
+                        'None,\nint, float, str, bytes, and '
+                        'bytearray.'))
+                _random.Random.seed(payload_of(self), a)
+                set_gauss_next(self, None)
+
+            def random(self):
+                return _random.Random.random(payload_of(self))
+
+            def getrandbits(self, k):
+                return _random.Random.getrandbits(
+                    payload_of(self), index_of(k))
+
+            def getstate(self):
+                """Return internal state; can be passed to
+                setstate() later."""
+                owner = owner_of(self)
+                version = interp.get_attr(owner, "VERSION", None) \
+                    if owner is not None else self.VERSION
+                return (version,
+                        _random.Random.getstate(payload_of(self)),
+                        gauss_next_of(self))
+
+            def setstate(self, state):
+                """Restore internal state from object returned
+                by getstate()."""
+                version = _unwrap(seq_get(state, 0))
+                if version == 3:
+                    version, internalstate, gauss_next = \
+                        iterable_items(state)
+                    set_gauss_next(self, gauss_next)
+                    _random.Random.setstate(
+                        payload_of(self),
+                        tuple(_unwrap(item)
+                              for item in
+                              iterable_items(internalstate)))
+                elif version == 2:
+                    version, internalstate, gauss_next = \
+                        iterable_items(state)
+                    set_gauss_next(self, gauss_next)
+                    try:
+                        internalstate = tuple(
+                            _unwrap(x) % (2 ** 32)
+                            for x in iterable_items(internalstate))
+                    except ValueError as e:
+                        raise _Raise(TypeError) from e
+                    _random.Random.setstate(
+                        payload_of(self), internalstate)
+                else:
+                    owner = owner_of(self)
+                    own_version = interp.get_attr(
+                        owner, "VERSION", None) \
+                        if owner is not None else self.VERSION
+                    raise _Raise(ValueError(
+                        "state with version %s passed to "
+                        "Random.setstate() of version %s"
+                        % (version, own_version)))
+
+            def __getstate__(self):  # for pickle
+                return call_method(self, "getstate")
+
+            def __setstate__(self, state):  # for pickle
+                call_method(self, "setstate", (state,))
+
+            def __reduce__(self):
+                owner = owner_of(self)
+                cls = owner.cls if owner is not None \
+                    else type(self)
+                return cls, (), call_method(self, "getstate")
+
+            def __init_subclass__(cls, **kwargs):
+                # Control how subclasses generate random
+                # integers, like CPython: the first of
+                # _randbelow/getrandbits/random found walking
+                # the MRO decides.  An interpreted subclass
+                # records the choice in its namespace (the
+                # make_class hook calls this for the shim).
+                if isinstance(cls, PyClass):
+                    for entry in cls._full_mro:
+                        namespace = entry.namespace \
+                            if isinstance(entry, PyClass) \
+                            else entry.__dict__
+                        if '_randbelow' in namespace:
+                            break
+                        if 'getrandbits' in namespace:
+                            cls.namespace['_randbelow'] = \
+                                Random._randbelow_with_getrandbits
+                            break
+                        if 'random' in namespace:
+                            cls.namespace['_randbelow'] = \
+                                Random._randbelow_without_getrandbits
+                            break
+                else:
+                    for entry in cls.__mro__:
+                        if '_randbelow' in entry.__dict__:
+                            break
+                        if 'getrandbits' in entry.__dict__:
+                            cls._randbelow = \
+                                cls._randbelow_with_getrandbits
+                            break
+                        if 'random' in entry.__dict__:
+                            cls._randbelow = \
+                                cls._randbelow_without_getrandbits
+                            break
+
+            def _randbelow_with_getrandbits(self, n):
+                """Return a random int in the range [0,n).
+                Defined for n > 0."""
+                k = n.bit_length()
+                r = getrandbits_of(self, k)  # 0 <= r < 2**k
+                while r >= n:
+                    r = getrandbits_of(self, k)
+                return r
+
+            def _randbelow_without_getrandbits(
+                    self, n, maxsize=1 << BPF):
+                """Return a random int in the range [0,n).
+                Defined for n > 0.
+
+                The implementation does not use getrandbits,
+                but only random.
+                """
+                if n >= maxsize:
+                    warnings_module.warn(
+                        "Underlying random() generator does not "
+                        "supply \nenough bits to choose from a "
+                        "population range this large.\nTo remove "
+                        "the range limitation, add a "
+                        "getrandbits() method.")
+                    return math.floor(random_of(self) * n)
+                rem = maxsize % n
+                limit = (maxsize - rem) / maxsize
+                r = random_of(self)
+                while r >= limit:
+                    r = random_of(self)
+                return math.floor(r * maxsize) % n
+
+            _randbelow = _randbelow_with_getrandbits
+
+            def randbytes(self, n):
+                """Generate n random bytes."""
+                n = index_of(n)
+                return getrandbits_of(self, n * 8).to_bytes(
+                    n, 'little')
+
+            def randrange(self, start, stop=None, step=_ONE):
+                """Choose a random item from range(stop) or
+                range(start, stop[, step])."""
+                istart = index_of(start)
+                if stop is None:
+                    if step is not _ONE:
+                        raise _Raise(TypeError(
+                            "Missing a non-None stop argument"))
+                    if istart > 0:
+                        return randbelow_of(self, istart)
+                    raise _Raise(ValueError(
+                        "empty range for randrange()"))
+                istop = index_of(stop)
+                width = istop - istart
+                istep = index_of(step)
+                if istep == 1:
+                    if width > 0:
+                        return istart + randbelow_of(self, width)
+                    raise _Raise(ValueError(
+                        "empty range in randrange(%s, %s)"
+                        % (start, stop)))
+                if istep > 0:
+                    n = (width + istep - 1) // istep
+                elif istep < 0:
+                    n = (width + istep + 1) // istep
+                else:
+                    raise _Raise(ValueError(
+                        "zero step for randrange()"))
+                if n <= 0:
+                    raise _Raise(ValueError(
+                        "empty range in randrange(%s, %s, %s)"
+                        % (start, stop, step)))
+                return istart + istep * randbelow_of(self, n)
+
+            def randint(self, a, b):
+                """Return random integer in range [a, b],
+                including both end points."""
+                stop = interp.binary("+", b, 1, None) \
+                    if isinstance(b, PyInstance) else b + 1
+                return call_method(self, "randrange", (a, stop))
+
+            def choice(self, seq):
+                """Choose a random element from a non-empty
+                sequence."""
+                if not seq_len(seq):
+                    raise _Raise(IndexError(
+                        'Cannot choose from an empty sequence'))
+                return seq_get(
+                    seq, randbelow_of(self, seq_len(seq)))
+
+            def shuffle(self, x):
+                """Shuffle list x in place, and return None."""
+                for i in reversed(range(1, seq_len(x))):
+                    j = randbelow_of(self, i + 1)
+                    xi = seq_get(x, i)
+                    xj = seq_get(x, j)
+                    seq_set(x, i, xj)
+                    seq_set(x, j, xi)
+
+            def sample(self, population, k, *, counts=None):
+                """Chooses k unique random elements from a
+                population sequence."""
+                if isinstance(population, PyInstance):
+                    if not interp.builtins["isinstance"](
+                            population, abc_module.Sequence):
+                        raise _Raise(TypeError(
+                            "Population must be a sequence.  "
+                            "For dicts or sets, use sorted(d)."))
+                elif not isinstance(population,
+                                    abc_module.Sequence):
+                    raise _Raise(TypeError(
+                        "Population must be a sequence.  "
+                        "For dicts or sets, use sorted(d)."))
+                items = population_items(population)
+                n = len(items)
+                k = index_of(k)
+                if counts is not None:
+                    cum_counts = list(itertools_module.accumulate(
+                        _unwrap(count)
+                        for count in iterable_items(counts)))
+                    if len(cum_counts) != n:
+                        raise _Raise(ValueError(
+                            'The number of counts does not match '
+                            'the population'))
+                    total = cum_counts.pop()
+                    if not isinstance(total, int):
+                        raise _Raise(TypeError(
+                            'Counts must be integers'))
+                    if total <= 0:
+                        raise _Raise(ValueError(
+                            'Total of counts must be greater '
+                            'than zero'))
+                    selections = call_method(
+                        self, "sample", (range(total),),
+                        {"k": k})
+                    return [items[bisect_module.bisect(
+                        cum_counts, s)] for s in selections]
+                if not 0 <= k <= n:
+                    raise _Raise(ValueError(
+                        "Sample larger than population or is "
+                        "negative"))
+                result = [None] * k
+                setsize = 21
+                if k > 5:
+                    setsize += 4 ** math.ceil(
+                        math.log(k * 3, 4))
+                if n <= setsize:
+                    pool = list(items)
+                    for i in range(k):
+                        j = randbelow_of(self, n - i)
+                        result[i] = pool[j]
+                        pool[j] = pool[n - i - 1]
+                else:
+                    selected = set()
+                    selected_add = selected.add
+                    for i in range(k):
+                        j = randbelow_of(self, n)
+                        while j in selected:
+                            j = randbelow_of(self, n)
+                        selected_add(j)
+                        result[i] = items[j]
+                return result
+
+            def choices(self, population, weights=None, *,
+                        cum_weights=None, k=1):
+                """Return a k sized list of population elements
+                chosen with replacement."""
+                items = population_items(population)
+                n = len(items)
+                k = index_of(k)
+                if cum_weights is None:
+                    if weights is None:
+                        return [items[math.floor(
+                            random_of(self) * n)]
+                            for i in itertools_module.repeat(
+                                None, k)]
+                    if isinstance(_unwrap(weights), int) and \
+                            not isinstance(weights, (list, tuple)):
+                        raise _Raise(TypeError(
+                            'The number of choices must be a '
+                            'keyword argument: k=%r'
+                            % (_unwrap(weights),)))
+                    cum_weights = list(itertools_module.accumulate(
+                        _unwrap(weight)
+                        for weight in iterable_items(weights)))
+                elif weights is not None:
+                    raise _Raise(TypeError(
+                        'Cannot specify both weights and '
+                        'cumulative weights'))
+                else:
+                    cum_weights = [_unwrap(weight) for weight in
+                                   iterable_items(cum_weights)]
+                if len(cum_weights) != n:
+                    raise _Raise(ValueError(
+                        'The number of weights does not match '
+                        'the population'))
+                total = cum_weights[-1] + 0.0
+                if total <= 0.0:
+                    raise _Raise(ValueError(
+                        'Total of weights must be greater than '
+                        'zero'))
+                if not math.isfinite(total):
+                    raise _Raise(ValueError(
+                        'Total of weights must be finite'))
+                hi = n - 1
+                return [items[bisect_module.bisect(
+                    cum_weights, random_of(self) * total, 0, hi)]
+                    for i in itertools_module.repeat(None, k)]
+
+            def uniform(self, a, b):
+                """Get a random number in the range [a, b) or
+                [a, b] depending on rounding."""
+                a = _unwrap(a)
+                b = _unwrap(b)
+                return a + (b - a) * random_of(self)
+
+            def triangular(self, low=0.0, high=1.0, mode=None):
+                """Triangular distribution."""
+                low = _unwrap(low)
+                high = _unwrap(high)
+                mode = _unwrap(mode)
+                u = random_of(self)
+                try:
+                    c = 0.5 if mode is None else \
+                        (mode - low) / (high - low)
+                except ZeroDivisionError:
+                    return low
+                if u > c:
+                    u = 1.0 - u
+                    c = 1.0 - c
+                    low, high = high, low
+                return low + (high - low) * math.sqrt(u * c)
+
+            def normalvariate(self, mu=0.0, sigma=1.0):
+                """Normal distribution."""
+                mu = _unwrap(mu)
+                sigma = _unwrap(sigma)
+                while True:
+                    u1 = random_of(self)
+                    u2 = 1.0 - random_of(self)
+                    z = NV_MAGICCONST * (u1 - 0.5) / u2
+                    zz = z * z / 4.0
+                    if zz <= -math.log(u2):
+                        break
+                return mu + z * sigma
+
+            def gauss(self, mu=0.0, sigma=1.0):
+                """Gaussian distribution."""
+                mu = _unwrap(mu)
+                sigma = _unwrap(sigma)
+                z = gauss_next_of(self)
+                set_gauss_next(self, None)
+                if z is None:
+                    x2pi = random_of(self) * TWOPI
+                    g2rad = math.sqrt(
+                        -2.0 * math.log(1.0 - random_of(self)))
+                    z = math.cos(x2pi) * g2rad
+                    set_gauss_next(
+                        self, math.sin(x2pi) * g2rad)
+                return mu + z * sigma
+
+            def lognormvariate(self, mu, sigma):
+                """Log normal distribution."""
+                return math.exp(call_method(
+                    self, "normalvariate", (mu, sigma)))
+
+            def expovariate(self, lambd=1.0):
+                """Exponential distribution."""
+                lambd = _unwrap(lambd)
+                return -math.log(1.0 - random_of(self)) / lambd
+
+            def vonmisesvariate(self, mu, kappa):
+                """Circular data distribution."""
+                mu = _unwrap(mu)
+                kappa = _unwrap(kappa)
+                if kappa <= 1e-6:
+                    return TWOPI * random_of(self)
+                s = 0.5 / kappa
+                r = s + math.sqrt(1.0 + s * s)
+                while True:
+                    u1 = random_of(self)
+                    z = math.cos(math.pi * u1)
+                    d = z / (r + z)
+                    u2 = random_of(self)
+                    if u2 < 1.0 - d * d or \
+                            u2 <= (1.0 - d) * math.exp(d):
+                        break
+                q = 1.0 / r
+                f = (q + z) / (1.0 + q * z)
+                u3 = random_of(self)
+                if u3 > 0.5:
+                    theta = (mu + math.acos(f)) % TWOPI
+                else:
+                    theta = (mu - math.acos(f)) % TWOPI
+                return theta
+
+            def gammavariate(self, alpha, beta):
+                """Gamma distribution."""
+                alpha = _unwrap(alpha)
+                beta = _unwrap(beta)
+                if alpha <= 0.0 or beta <= 0.0:
+                    raise _Raise(ValueError(
+                        'gammavariate: alpha and beta must be '
+                        '> 0.0'))
+                if alpha > 1.0:
+                    ainv = math.sqrt(2.0 * alpha - 1.0)
+                    bbb = alpha - LOG4
+                    ccc = alpha + ainv
+                    while True:
+                        u1 = random_of(self)
+                        if not 1e-7 < u1 < 0.9999999:
+                            continue
+                        u2 = 1.0 - random_of(self)
+                        v = math.log(u1 / (1.0 - u1)) / ainv
+                        x = alpha * math.exp(v)
+                        z = u1 * u1 * u2
+                        r = bbb + ccc * v - x
+                        if r + SG_MAGICCONST - 4.5 * z >= 0.0 \
+                                or r >= math.log(z):
+                            return x * beta
+                elif alpha == 1.0:
+                    return -math.log(1.0 - random_of(self)) * beta
+                else:
+                    while True:
+                        u = random_of(self)
+                        b = (math.e + alpha) / math.e
+                        p = b * u
+                        if p <= 1.0:
+                            x = p ** (1.0 / alpha)
+                        else:
+                            x = -math.log((b - p) / alpha)
+                        u1 = random_of(self)
+                        if p > 1.0:
+                            if u1 <= x ** (alpha - 1.0):
+                                break
+                        elif u1 <= math.exp(-x):
+                            break
+                    return x * beta
+
+            def betavariate(self, alpha, beta):
+                """Beta distribution."""
+                y = call_method(self, "gammavariate",
+                                (alpha, 1.0))
+                if y:
+                    return y / (y + call_method(
+                        self, "gammavariate", (beta, 1.0)))
+                return 0.0
+
+            def paretovariate(self, alpha):
+                """Pareto distribution."""
+                alpha = _unwrap(alpha)
+                u = 1.0 - random_of(self)
+                return u ** (-1.0 / alpha)
+
+            def weibullvariate(self, alpha, beta):
+                """Weibull distribution."""
+                alpha = _unwrap(alpha)
+                beta = _unwrap(beta)
+                u = 1.0 - random_of(self)
+                return alpha * (-math.log(u)) ** (1.0 / beta)
+
+            def binomialvariate(self, n=1, p=0.5):
+                """Binomial random variable."""
+                n = _unwrap(n)
+                p = _unwrap(p)
+                if n < 0:
+                    raise _Raise(ValueError(
+                        "n must be non-negative"))
+                if p <= 0.0 or p >= 1.0:
+                    if p == 0.0:
+                        return 0
+                    if p == 1.0:
+                        return n
+                    raise _Raise(ValueError(
+                        "p must be in the range 0.0 <= p <= 1.0"))
+                if n == 1:
+                    return operator_module.index(
+                        random_of(self) < p)
+                if p > 0.5:
+                    return n - call_method(
+                        self, "binomialvariate", (n, 1.0 - p))
+                if n * p < 10.0:
+                    c = math.log2(1.0 - p)
+                    if not c:
+                        return 0
+                    x = y = 0
+                    while True:
+                        y += math.floor(
+                            math.log2(random_of(self)) / c) + 1
+                        if y > n:
+                            return x
+                        x += 1
+                assert n * p >= 10.0 and p <= 0.5
+                setup_complete = False
+                spq = math.sqrt(n * p * (1.0 - p))
+                b = 1.15 + 2.53 * spq
+                a = -0.0873 + 0.0248 * b + 0.01 * p
+                c = n * p + 0.5
+                vr = 0.92 - 4.2 / b
+                while True:
+                    u = random_of(self)
+                    u -= 0.5
+                    us = 0.5 - math.fabs(u)
+                    k = math.floor((2.0 * a / us + b) * u + c)
+                    if k < 0 or k > n:
+                        continue
+                    v = random_of(self)
+                    if us >= 0.07 and v <= vr:
+                        return k
+                    if not setup_complete:
+                        alpha = (2.83 + 5.1 / b) * spq
+                        lpq = math.log(p / (1.0 - p))
+                        m = math.floor((n + 1) * p)
+                        h = math.lgamma(m + 1) + \
+                            math.lgamma(n - m + 1)
+                        setup_complete = True
+                    v *= alpha / (a / (us * us) + b)
+                    if math.log(v) <= h - math.lgamma(k + 1) \
+                            - math.lgamma(n - k + 1) \
+                            + (k - m) * lpq:
+                        return k
+
+        class SystemRandom(Random):
+            """Alternate random number generator using sources
+            provided by the operating system (such as
+            /dev/urandom on Unix or CryptGenRandom on
+            Windows).
+
+            Not available on all systems (see os.urandom()
+            for details).
+            """
+
+            def random(self):
+                """Get the next random number in the range
+                0.0 <= X < 1.0."""
+                return (int.from_bytes(os_module.urandom(7))
+                        >> 3) * RECIP_BPF
+
+            def getrandbits(self, k):
+                """getrandbits(k) -> x.  Generates an int with
+                k random bits."""
+                k = index_of(k)
+                if k < 0:
+                    raise _Raise(ValueError(
+                        'number of bits must be non-negative'))
+                numbytes = (k + 7) // 8
+                x = int.from_bytes(os_module.urandom(numbytes))
+                return x >> (numbytes * 8 - k)
+
+            def randbytes(self, n):
+                """Generate n random bytes."""
+                return os_module.urandom(index_of(n))
+
+            def seed(self, *args, **kwds):
+                """Stub method.  Not used for a system random
+                number generator."""
+                return None
+
+            def _notimplemented(self, *args, **kwds):
+                """Method should not be called for a system
+                random number generator."""
+                raise _Raise(NotImplementedError(
+                    'System entropy source does not have '
+                    'state.'))
+
+            getstate = _notimplemented
+            setstate = _notimplemented
+
+        seen_functions = set()
+        for cls, qualname in ((Random, "Random"),
+                              (SystemRandom, "SystemRandom")):
+            try:
+                cls.__module__ = "random"
+                cls.__qualname__ = qualname
+            except Exception:
+                pass
+            namespace = cls.namespace \
+                if isinstance(cls, PyClass) else cls.__dict__
+            for name, value in list(namespace.items()):
+                function = value.__func__ \
+                    if isinstance(value, classmethod) else value
+                if id(function) in seen_functions:
+                    # _randbelow is the very function
+                    # _randbelow_with_getrandbits; its qualname
+                    # stays Random._randbelow_with_getrandbits,
+                    # like CPython.
+                    continue
+                seen_functions.add(id(function))
+                try:
+                    function.__module__ = "random"
+                    function.__qualname__ = \
+                        qualname + "." + name
+                except Exception:
+                    pass
+
+        _inst = Random()
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "random"
+        env.vars["Random"] = Random
+        env.vars["SystemRandom"] = SystemRandom
+        env.vars["_inst"] = _inst
+        for name in host.__all__:
+            if name in ("Random", "SystemRandom"):
+                continue
+            env.vars[name] = interp.get_attr(_inst, name, None) \
+                if isinstance(_inst, PyInstance) \
+                else getattr(_inst, name)
+        return PyModule("random", env)
+
+    def _statistics_module(self):
+        # The host statistics cannot see interpreted objects:
+        # mean/pvariance/variance over int/float/Decimal
+        # subclass instances died with "'Fraction' object has
+        # no attribute 'lookup'" (its _sum groups by host
+        # type() and _convert calls the result type it found
+        # there), harmonic_mean died with KeyError
+        # '__rtruediv__', fmean/geometric_mean rejected a
+        # Decimal subclass in float(), pstdev/stdev over a
+        # Decimal subclass answered a float where CPython
+        # answers a Decimal, and fmean weights of an int
+        # subclass died with KeyError '__rmul__'.  `import
+        # statistics` therefore returns the host module's own
+        # namespace with mean/harmonic_mean/pvariance/
+        # variance/pstdev/stdev/fmean/geometric_mean/
+        # correlation/covariance/linear_regression replaced
+        # by the implementations below, following CPython's
+        # statistics.py but taking each item's type from the
+        # interpreted class, exact ratios through the
+        # interpreter, and converting the result through the
+        # subclass the way _coerce/_convert do (a MyInt mean
+        # is a MyInt when integral, a MyFloat/MyFrac mean
+        # keeps the subclass, a MyDec mean is a plain
+        # Decimal, like CPython).  Everything else (median,
+        # mode, quantiles, NormalDist, ...)
+        # already matches CPython through the host protocol
+        # slots and keeps its host identity.  A local
+        # statistics.py still wins (checked in import_module).
+        host = importlib.import_module("statistics")
+        math = importlib.import_module("math")
+        fractions_module = importlib.import_module("fractions")
+        decimal_module = importlib.import_module("decimal")
+        numbers_module = importlib.import_module("numbers")
+        interp = self
+        Fraction = fractions_module.Fraction
+        Decimal = decimal_module.Decimal
+        StatisticsError = host.StatisticsError
+
+        def iter_data(data):
+            if isinstance(data, PyInstance):
+                return interp.iterate(data, None)
+            return iter(data)
+
+        def type_of(value):
+            return value.cls if isinstance(value, PyInstance) \
+                else type(value)
+
+        def is_subclass_of(cls, base):
+            if cls is base:
+                return True
+            if isinstance(cls, PyClass):
+                for entry in cls._full_mro:
+                    if entry is base:
+                        return True
+                    if isinstance(entry, type) and \
+                            isinstance(base, type) and \
+                            issubclass(entry, base):
+                        return True
+                return False
+            if isinstance(base, PyClass):
+                return False
+            return isinstance(cls, type) and issubclass(cls, base)
+
+        def type_name(cls):
+            return cls.name if isinstance(cls, PyClass) \
+                else cls.__name__
+
+        def exact_ratio(x):
+            # CPython's _exact_ratio, through the interpreter
+            # so a subclass instance answers as_integer_ratio
+            # / numerator / denominator like CPython.
+            try:
+                if isinstance(x, PyInstance):
+                    # get_attr, not cls.find: a float/Decimal
+                    # subclass reaches as_integer_ratio through
+                    # its payload, where find() cannot see the
+                    # method descriptor.
+                    method = interp.get_attr(
+                        x, "as_integer_ratio", None)
+                    return interp.call_value(method, [], {}, None)
+                return x.as_integer_ratio()
+            except AttributeError:
+                pass
+            except (OverflowError, ValueError):
+                return (_unwrap(x), None)
+            except _Raise as exc:
+                if interp._is_attribute_error(exc):
+                    pass
+                elif isinstance(exc.value,
+                                (OverflowError, ValueError)):
+                    return (_unwrap(x), None)
+                else:
+                    raise
+            try:
+                if isinstance(x, PyInstance):
+                    return (interp.get_attr(x, "numerator", None),
+                            interp.get_attr(x, "denominator",
+                                            None))
+                return (x.numerator, x.denominator)
+            except (AttributeError, _Raise):
+                raise _Raise(TypeError(
+                    "can't convert type '%s' to "
+                    "numerator/denominator"
+                    % type_name(type_of(x))))
+
+        def coerce(T, S):
+            # CPython's _coerce over interpreted/host types.
+            if T is S:
+                return T
+            if S is int or S is bool:
+                return T
+            if T is int:
+                return S
+            if is_subclass_of(S, T):
+                return S
+            if is_subclass_of(T, S):
+                return T
+            if is_subclass_of(T, int):
+                return S
+            if is_subclass_of(S, int):
+                return T
+            if is_subclass_of(T, Fraction) and \
+                    is_subclass_of(S, float):
+                return S
+            if is_subclass_of(T, float) and \
+                    is_subclass_of(S, Fraction):
+                return T
+            raise _Raise(TypeError(
+                "don't know how to coerce %s and %s"
+                % (type_name(T), type_name(S))))
+
+        def convert(value, T):
+            # CPython's _convert: T(value), with the Decimal
+            # numerator/denominator fallback (which answers a
+            # plain Decimal even for a Decimal subclass).
+            if type(value) is T:
+                return value
+            if is_subclass_of(T, int) and \
+                    getattr(value, "denominator", 1) != 1:
+                T = float
+            try:
+                if isinstance(T, PyClass):
+                    return interp.call_value(T, [value], {}, None)
+                return T(value)
+            except (_Raise, TypeError) as exc:
+                if isinstance(exc, _Raise) and not isinstance(
+                        exc.value, TypeError):
+                    raise
+                if is_subclass_of(T, Decimal):
+                    if isinstance(T, PyClass):
+                        numerator = interp.call_value(
+                            T, [value.numerator], {}, None)
+                        denominator = interp.call_value(
+                            T, [value.denominator], {}, None)
+                    else:
+                        numerator = T(value.numerator)
+                        denominator = T(value.denominator)
+                    return interp.binary(
+                        "/", numerator, denominator, None)
+                raise
+
+        def sum_data(data):
+            # CPython's _sum: (type, exact total, count).
+            count = 0
+            types = set()
+            partials = {}
+            for x in iter_data(data):
+                types.add(type_of(x))
+                n, d = exact_ratio(x)
+                count += 1
+                partials[d] = partials.get(d, 0) + _unwrap(n)
+            if None in partials:
+                total = partials[None]
+            else:
+                total = sum(Fraction(n, d)
+                            for d, n in partials.items())
+            T = int
+            for typ in types:
+                T = coerce(T, typ)
+            return (T, total, count)
+
+        def binary(op, left, right):
+            if isinstance(left, PyInstance) or \
+                    isinstance(right, PyInstance):
+                return interp.binary(op, left, right, None)
+            if op == "-":
+                return left - right
+            if op == "*":
+                return left * right
+            return left / right
+
+        def ss_data(data, c=None):
+            # CPython's _ss: (type, sum of square deviations,
+            # mean, count).
+            if c is not None:
+                deviations = []
+                for x in iter_data(data):
+                    d = binary("-", x, c)
+                    deviations.append(binary("*", d, d))
+                T, ssd, count = sum_data(deviations)
+                return (T, ssd, c, count)
+            count = 0
+            types = set()
+            sx_partials = {}
+            sxx_partials = {}
+            for x in iter_data(data):
+                types.add(type_of(x))
+                n, d = exact_ratio(x)
+                n = _unwrap(n)
+                count += 1
+                sx_partials[d] = sx_partials.get(d, 0) + n
+                sxx_partials[d] = sxx_partials.get(d, 0) + n * n
+            if not count:
+                ssd = c = Fraction(0)
+            elif None in sx_partials:
+                ssd = c = sx_partials[None]
+            else:
+                sx = sum(Fraction(n, d)
+                         for d, n in sx_partials.items())
+                sxx = sum(Fraction(n, d * d)
+                          for d, n in sxx_partials.items())
+                ssd = (count * sxx - sx * sx) / count
+                c = sx / count
+            T = int
+            for typ in types:
+                T = coerce(T, typ)
+            return (T, ssd, c, count)
+
+        def mean(data):
+            """Return the sample arithmetic mean of data."""
+            T, total, n = sum_data(data)
+            if n < 1:
+                raise _Raise(StatisticsError(
+                    'mean requires at least one data point'))
+            return convert(total / n, T)
+
+        def harmonic_mean(data, weights=None):
+            """Return the harmonic mean of data."""
+            data = list(iter_data(data))
+            errmsg = 'harmonic mean does not support ' \
+                'negative values'
+            n = len(data)
+            if n < 1:
+                raise _Raise(StatisticsError(
+                    'harmonic_mean requires at least one '
+                    'data point'))
+            elif n == 1 and weights is None:
+                x = data[0]
+                payload = _payload(x)
+                if isinstance(x, (numbers_module.Real, Decimal)) \
+                        or (payload is not _MISSING and
+                            isinstance(payload,
+                                       (numbers_module.Real,
+                                        Decimal))) or \
+                        (isinstance(x, PyInstance) and
+                         _abc_class_matches(
+                             numbers_module.Real, x.cls)):
+                    if interp.compare("<", x, 0, None) \
+                            if isinstance(x, PyInstance) \
+                            else x < 0:
+                        raise _Raise(StatisticsError(errmsg))
+                    return x
+                raise _Raise(TypeError('unsupported type'))
+
+            def fail_neg(values):
+                for value in values:
+                    negative = interp.compare(
+                        "<", value, 0, None) \
+                        if isinstance(value, PyInstance) \
+                        else value < 0
+                    if negative:
+                        raise _Raise(StatisticsError(errmsg))
+                    yield value
+
+            if weights is None:
+                weights = [1] * n
+                sum_weights = n
+            else:
+                weights = list(iter_data(weights))
+                if len(weights) != n:
+                    raise _Raise(StatisticsError(
+                        'Number of weights does not match '
+                        'data size'))
+                _, sum_weights, _ = sum_data(
+                    list(fail_neg(weights)))
+            try:
+                reciprocals = [
+                    binary("/", w, x) if _unwrap(w) else 0
+                    for w, x in zip(weights, fail_neg(data))]
+                T, total, count = sum_data(reciprocals)
+            except ZeroDivisionError:
+                return 0
+            except _Raise as exc:
+                if isinstance(exc.value, ZeroDivisionError):
+                    return 0
+                raise
+            if total <= 0:
+                raise _Raise(StatisticsError(
+                    'Weighted sum must be positive'))
+            return convert(sum_weights / total, T)
+
+        def pvariance(data, mu=None):
+            """Return the population variance of data."""
+            T, ss, c, n = ss_data(data, mu)
+            if n < 1:
+                raise _Raise(StatisticsError(
+                    'pvariance requires at least one data '
+                    'point'))
+            return convert(ss / n, T)
+
+        def variance(data, xbar=None):
+            """Return the sample variance of data."""
+            T, ss, c, n = ss_data(data, xbar)
+            if n < 2:
+                raise _Raise(StatisticsError(
+                    'variance requires at least two data '
+                    'points'))
+            return convert(ss / (n - 1), T)
+
+        def pstdev(data, mu=None):
+            """Return the square root of the population
+            variance."""
+            T, ss, c, n = ss_data(data, mu)
+            if n < 1:
+                raise _Raise(StatisticsError(
+                    'pstdev requires at least one data point'))
+            mss = ss / n
+            if is_subclass_of(T, Decimal):
+                return host._decimal_sqrt_of_frac(
+                    mss.numerator, mss.denominator)
+            return host._float_sqrt_of_frac(
+                mss.numerator, mss.denominator)
+
+        def stdev(data, xbar=None):
+            """Return the square root of the sample variance."""
+            T, ss, c, n = ss_data(data, xbar)
+            if n < 2:
+                raise _Raise(StatisticsError(
+                    'stdev requires at least two data points'))
+            mss = ss / (n - 1)
+            if is_subclass_of(T, Decimal):
+                return host._decimal_sqrt_of_frac(
+                    mss.numerator, mss.denominator)
+            return host._float_sqrt_of_frac(
+                mss.numerator, mss.denominator)
+
+        def to_float(value):
+            # float(value) the way interpreted code sees it:
+            # a Decimal/int/float/Fraction subclass payload
+            # converts, __float__ counts, and the error names
+            # the interpreted class.
+            if isinstance(value, PyInstance):
+                return interp.builtins["float"](value)
+            return float(value)
+
+        def fmean(data, weights=None):
+            """Convert data to floats and compute the
+            arithmetic mean."""
+            if weights is None:
+                values = [to_float(x) for x in iter_data(data)]
+                if not values:
+                    raise _Raise(StatisticsError(
+                        'fmean requires at least one data '
+                        'point'))
+                return math.fsum(values) / len(values)
+            values = [to_float(x) for x in iter_data(data)]
+            weight_values = [to_float(w)
+                             for w in iter_data(weights)]
+            if len(values) != len(weight_values):
+                raise _Raise(StatisticsError(
+                    'data and weights must be the same length'))
+            den = math.fsum(weight_values)
+            if not den:
+                raise _Raise(StatisticsError(
+                    'sum of weights must be non-zero'))
+            num = math.fsum(value * weight for value, weight
+                            in zip(values, weight_values))
+            return num / den
+
+        def geometric_mean(data):
+            """Convert data to floats and compute the
+            geometric mean."""
+            try:
+                return math.exp(fmean(
+                    [math.log(to_float(x))
+                     for x in iter_data(data)]))
+            except ValueError:
+                raise _Raise(StatisticsError(
+                    'geometric mean requires a non-empty '
+                    'dataset containing positive numbers')) \
+                    from None
+            except _Raise as exc:
+                if isinstance(exc.value, ValueError):
+                    raise _Raise(StatisticsError(
+                        'geometric mean requires a non-empty '
+                        'dataset containing positive numbers')) \
+                        from None
+                raise
+
+        def deviations(values):
+            # [xi - xbar for xi in values] with CPython's
+            # fsum mean, through the interpreter so a Decimal
+            # subclass minus the float mean is CPython's
+            # TypeError, not float()'s.
+            bar = math.fsum(to_float(value)
+                            for value in values) / len(values)
+            return bar, [binary("-", value, bar)
+                         for value in values]
+
+        def correlation(x, y, /, *, method='linear'):
+            """Pearson's correlation coefficient."""
+            x = list(iter_data(x))
+            y = list(iter_data(y))
+            n = len(x)
+            if len(y) != n:
+                raise _Raise(StatisticsError(
+                    'correlation requires that both inputs '
+                    'have same number of data points'))
+            if n < 2:
+                raise _Raise(StatisticsError(
+                    'correlation requires at least two data '
+                    'points'))
+            if method not in {'linear', 'ranked'}:
+                raise _Raise(ValueError(
+                    'Unknown method: %r' % (method,)))
+            if method == 'ranked':
+                start = (n - 1) / -2
+                x = host._rank(x, start=start)
+                y = host._rank(y, start=start)
+            else:
+                x = deviations(x)[1]
+                y = deviations(y)[1]
+            sxy = math.sumprod(x, y)
+            sxx = math.sumprod(x, x)
+            syy = math.sumprod(y, y)
+            try:
+                return sxy / math.sqrt(sxx * syy)
+            except ZeroDivisionError:
+                raise _Raise(StatisticsError(
+                    'at least one of the inputs is constant'))
+
+        def covariance(x, y, /):
+            """Covariance."""
+            x = list(iter_data(x))
+            y = list(iter_data(y))
+            n = len(x)
+            if len(y) != n:
+                raise _Raise(StatisticsError(
+                    'covariance requires that both inputs '
+                    'have same number of data points'))
+            if n < 2:
+                raise _Raise(StatisticsError(
+                    'covariance requires at least two data '
+                    'points'))
+            x = deviations(x)[1]
+            y = deviations(y)[1]
+            return math.sumprod(x, y) / (n - 1)
+
+        def linear_regression(x, y, /, *, proportional=False):
+            """Slope and intercept for simple linear
+            regression."""
+            x = list(iter_data(x))
+            y = list(iter_data(y))
+            n = len(x)
+            if len(y) != n:
+                raise _Raise(StatisticsError(
+                    'linear regression requires that both '
+                    'inputs have same number of data points'))
+            if n < 2:
+                raise _Raise(StatisticsError(
+                    'linear regression requires at least two '
+                    'data points'))
+            if not proportional:
+                xbar, x = deviations(x)
+                ybar, y = deviations(y)
+            sxy = math.sumprod(x, y) + 0.0
+            sxx = math.sumprod(x, x)
+            try:
+                slope = sxy / sxx
+            except ZeroDivisionError:
+                raise _Raise(StatisticsError('x is constant'))
+            intercept = 0.0 if proportional \
+                else ybar - slope * xbar
+            return host.LinearRegression(
+                slope=slope, intercept=intercept)
+
+        overrides = {
+            "mean": mean,
+            "harmonic_mean": harmonic_mean,
+            "pvariance": pvariance,
+            "variance": variance,
+            "pstdev": pstdev,
+            "stdev": stdev,
+            "fmean": fmean,
+            "geometric_mean": geometric_mean,
+            "correlation": correlation,
+            "covariance": covariance,
+            "linear_regression": linear_regression,
+        }
+        for name, function in overrides.items():
+            try:
+                function.__module__ = "statistics"
+                function.__qualname__ = name
+            except Exception:
+                pass
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "statistics"
+        env.vars.update(overrides)
+        return PyModule("statistics", env)
+
     def _dataclasses_module(self):
         interp = self
 
@@ -23224,11 +24656,11 @@ class Interpreter:
                         # __getnewargs__ feeds the field
                         # values, which are the tuple payload
                         # itself, not tuple() arguments.
-                        instance.host_value = tuple(args)
+                        _adopt_payload(instance, tuple(args))
                     else:
-                        instance.host_value = interp._host_new(
+                        _adopt_payload(instance, interp._host_new(
                             cls._host_base, list(args),
-                            kwargs or {}, None)
+                            kwargs or {}, None))
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -23259,8 +24691,8 @@ class Interpreter:
                 instance = PyInstance(cls)
                 if cls._host_base is not None:
                     if base is object or recon_state is None:
-                        instance.host_value = interp._host_new(
-                            cls._host_base, [], {}, None)
+                        _adopt_payload(instance, interp._host_new(
+                            cls._host_base, [], {}, None))
                     else:
                         try:
                             payload = cls._host_base.__new__(
@@ -23275,7 +24707,7 @@ class Interpreter:
                         except Exception as exc:
                             interp._note_raised(exc)
                             raise _Raise(exc)
-                        instance.host_value = payload
+                        _adopt_payload(instance, payload)
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -23753,11 +25185,11 @@ class Interpreter:
                         # __getnewargs__ feeds the field
                         # values, which are the tuple payload
                         # itself, not tuple() arguments.
-                        instance.host_value = tuple(args)
+                        _adopt_payload(instance, tuple(args))
                     else:
-                        instance.host_value = interp._host_new(
+                        _adopt_payload(instance, interp._host_new(
                             cls._host_base, list(args),
-                            kwargs or {}, None)
+                            kwargs or {}, None))
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -23787,8 +25219,8 @@ class Interpreter:
                 instance = PyInstance(cls)
                 if cls._host_base is not None:
                     if base is object or recon_state is None:
-                        instance.host_value = interp._host_new(
-                            cls._host_base, [], {}, None)
+                        _adopt_payload(instance, interp._host_new(
+                            cls._host_base, [], {}, None))
                     else:
                         try:
                             payload = cls._host_base.__new__(
@@ -23803,7 +25235,7 @@ class Interpreter:
                         except Exception as exc:
                             interp._note_raised(exc)
                             raise _Raise(exc)
-                        instance.host_value = payload
+                        _adopt_payload(instance, payload)
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -27832,6 +29264,26 @@ class Interpreter:
             # or subject, a repl returning one).  A local
             # re.py (checked just above) still wins.
             module = self._re_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "random":
+            # Same reason: the host module-level functions are
+            # bound to a host _inst (seed/sample reject
+            # subclass instances) and a Random subclass's
+            # random()/getrandbits()/seed() overrides are
+            # ignored by inherited methods bound to the
+            # payload.  A local random.py (checked just above)
+            # still wins.
+            module = self._random_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "statistics":
+            # Same reason: the host mean/pvariance/variance/
+            # harmonic_mean die on int/float/Decimal subclass
+            # instances and fmean rejects a Decimal subclass.
+            # A local statistics.py (checked just above) still
+            # wins.
+            module = self._statistics_module()
             self.modules[dotted] = module
             return module
         if dotted == "dataclasses":
