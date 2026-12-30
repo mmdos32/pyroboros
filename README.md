@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.44.0
+## What works in v0.45.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -395,6 +395,26 @@ python3 pyroboros.py examples/demo.py
   `bisect.insort` store the item they were given (an
   `int` subclass instance stays one, instead of being
   unwrapped to a plain `int`)
+- `re`/`textwrap` host-interop edges: `re` is implemented
+  in Pyroboros itself as an import shim (the host module
+  rejected a `str`/`bytes` subclass as pattern or subject
+  and a `repl` callable returning one): `compile`/`match`/
+  `search`/`fullmatch`/`findall`/`finditer`/`split`/`sub`/
+  `subn`/`escape` accept subclass instances, a compiled
+  pattern's methods do too, `Pattern.pattern` and
+  `Match.string` are the original objects (a `str` subclass
+  stays one), the compile cache distinguishes a plain `str`
+  pattern from a subclass one like CPython's, `repl`
+  callables receive a `Match` and may return a subclass
+  instance, and patterns copy/pickle through `re.compile`
+  while matches refuse to pickle, like CPython. Plain
+  Python library functions now receive host-type subclass
+  payloads the way host constructors already did, so
+  `textwrap.dedent`/`indent`/`shorten`, `os.path.join`,
+  `html.escape` and `base64.b64encode` accept subclass
+  instances; an unbound host method (`UserDict.get(d, k)`,
+  `Mapping.get(d, k)`) still keeps its `self`, so its
+  interpreted overrides dispatch like CPython
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -841,7 +861,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-455 differential tests: every snippet must print exactly what CPython
+463 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

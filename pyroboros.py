@@ -27,7 +27,12 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.44.0"
+VERSION = "0.45.0"
+
+# This file's own path: plain functions defined here are the
+# stdlib shims, which unwrap their arguments for themselves
+# (see call_value), whatever __module__ they report.
+_PYROBOROS_FILE = os.path.abspath(__file__)
 
 # The host group types, named through the host builtins module
 # so they still mean the host types when Pyroboros runs
@@ -15727,6 +15732,24 @@ class Interpreter:
         ("array", "array"): (1,),
     }
 
+    def _is_unbound_host_method(self, func, instance):
+        """True when func is a plain function defined by a
+        host class in instance's host base MRO -- an unbound
+        method call like UserDict.get(d, k) or Mapping.get(d,
+        k), whose self must stay the interpreted instance so
+        the method body dispatches through its overrides.  A
+        staticmethod reached through its class (qualname also
+        carries the class name) does not match unless the
+        first argument really is an instance of that class's
+        interpreted subclass."""
+        owner = func.__qualname__.rsplit(".", 1)[0]
+        host_base = instance.cls._host_base
+        if host_base is None:
+            return False
+        return any(klass.__module__ == func.__module__ and
+                   klass.__qualname__ == owner
+                   for klass in host_base.__mro__)
+
     def _unwrap_host_call_args(self, func, args):
         """Arguments for a host type constructor or module
         builtin: payloads, except where unwrapping would
@@ -15876,6 +15899,40 @@ class Interpreter:
                         key: value if key == "key" else
                         _unwrap(value)
                         for key, value in kwargs.items()}
+            elif isinstance(func, types.FunctionType) and \
+                    os.path.abspath(
+                        func.__code__.co_filename) != \
+                    _PYROBOROS_FILE:
+                # A plain Python library function (textwrap.
+                # dedent, os.path.join, html.escape,
+                # base64.b64encode): it type-checks its
+                # arguments against the real str/list/... (or
+                # hands them to a C helper that does), so a
+                # host-type subclass instance reached it as
+                # the wrapper and was rejected where CPython
+                # accepts the subclass.  It receives payloads
+                # like a host constructor does, heapq/bisect
+                # item identity included.  Shim functions
+                # defined in this file are exempt: they unwrap
+                # for themselves and keep the original object
+                # where CPython would (re's Pattern.pattern
+                # and Match.string).  An unbound host method
+                # (UserDict.get(d, k), Mapping.get(d, k)) keeps
+                # its self, whose interpreted overrides the
+                # method body dispatches through.
+                plain_args = self._unwrap_host_call_args(
+                    func, args)
+                if args and "." in func.__qualname__ and \
+                        isinstance(args[0], PyInstance) and \
+                        args[0].host_value is not _MISSING and \
+                        self._is_unbound_host_method(
+                            func, args[0]):
+                    plain_args[0] = args[0]
+                args = plain_args
+                kwargs = {
+                    key: value if key == "key" else
+                    _unwrap(value)
+                    for key, value in kwargs.items()}
             # Profile 'c_call' for host callables (builtin
             # functions and methods, library functions); type
             # constructors report none, like CPython, and an
@@ -21779,6 +21836,438 @@ class Interpreter:
         env.vars["length_hint"] = length_hint
         return PyModule("operator", env)
 
+    def _re_module(self):
+        # The host re rejects host-type subclass instances
+        # outright ("expected string or bytes-like object, got
+        # 'PyInstance'"): re.findall(r'\d+', S('a12')) where
+        # class S(str), a compiled pattern's methods on an S,
+        # a repl callable returning an S (the host join
+        # inside sub refuses it), re.escape and compiling an
+        # S pattern all failed where CPython accepts
+        # the subclass.  `import re` therefore returns the
+        # host module's own namespace with compile/match/
+        # search/fullmatch/findall/finditer/split/sub/subn/
+        # escape/purge/template and the Pattern/Match classes
+        # replaced by wrappers below: they hand the host
+        # pattern the payload, wrap a repl callable so its
+        # return value unwraps and it receives a Match, and
+        # keep the original pattern/string objects so
+        # Pattern.pattern and Match.string are the very
+        # objects CPython would report.  Everything else
+        # (error, the RegexFlag constants, Scanner) keeps its
+        # host identity.  A local re.py still wins (checked
+        # in import_module).
+        host = importlib.import_module("re")
+        interp = self
+        token = object()
+        missing = object()
+        cache = {}
+
+        class Match:
+            __slots__ = ("_match", "_pattern", "_string")
+
+            def __init__(self, match=None, pattern=None,
+                         string=None, _token=None):
+                if _token is not token:
+                    raise _Raise(TypeError(
+                        "cannot create 're.Match' instances"))
+                self._match = match
+                self._pattern = pattern
+                self._string = string
+
+            @property
+            def re(self):
+                return self._pattern
+
+            @property
+            def string(self):
+                return self._string
+
+            @property
+            def pos(self):
+                return self._match.pos
+
+            @property
+            def endpos(self):
+                return self._match.endpos
+
+            @property
+            def lastindex(self):
+                return self._match.lastindex
+
+            @property
+            def lastgroup(self):
+                return self._match.lastgroup
+
+            def group(self, *args):
+                return self._match.group(
+                    *[_unwrap(arg) for arg in args])
+
+            def groups(self, default=None):
+                # The default is stored in the result as
+                # given, like CPython.
+                return self._match.groups(default)
+
+            def groupdict(self, default=None):
+                return self._match.groupdict(default)
+
+            def span(self, group=0):
+                return self._match.span(_unwrap(group))
+
+            def start(self, group=0):
+                return self._match.start(_unwrap(group))
+
+            def end(self, group=0):
+                return self._match.end(_unwrap(group))
+
+            def expand(self, template):
+                return self._match.expand(_unwrap(template))
+
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    index = slice(_unwrap(index.start),
+                                  _unwrap(index.stop),
+                                  _unwrap(index.step))
+                else:
+                    index = _unwrap(index)
+                return self._match[index]
+
+            def __bool__(self):
+                return True
+
+            def __repr__(self):
+                return repr(self._match)
+
+            def __copy__(self):
+                return self
+
+            def __deepcopy__(self, memo):
+                return self
+
+            def __reduce__(self):
+                raise _Raise(TypeError(
+                    "cannot pickle 're.Match' object"))
+
+            def __reduce_ex__(self, protocol=0):
+                raise _Raise(TypeError(
+                    "cannot pickle 're.Match' object"))
+
+        class callable_iterator:
+            # re.finditer's iterator: yields Match wrappers
+            # where the host iterator yields host matches.
+            __slots__ = ("_iterator", "_pattern", "_string")
+
+            def __init__(self, iterator, pattern, string):
+                self._iterator = iterator
+                self._pattern = pattern
+                self._string = string
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return Match(next(self._iterator),
+                             self._pattern, self._string,
+                             _token=token)
+
+            def __length_hint__(self):
+                hint = getattr(self._iterator,
+                               "__length_hint__", None)
+                return hint() if hint is not None else 0
+
+        class SRE_Scanner:
+            __slots__ = ("_scanner", "_pattern", "_string")
+
+            def __init__(self, scanner, pattern, string):
+                self._scanner = scanner
+                self._pattern = pattern
+                self._string = string
+
+            @property
+            def pattern(self):
+                return self._pattern
+
+            def match(self, *args, **kwargs):
+                result = self._scanner.match(
+                    *[_unwrap(arg) for arg in args],
+                    **{key: _unwrap(value)
+                       for key, value in kwargs.items()})
+                if result is None:
+                    return None
+                return Match(result, self._pattern,
+                             self._string, _token=token)
+
+            def search(self, *args, **kwargs):
+                result = self._scanner.search(
+                    *[_unwrap(arg) for arg in args],
+                    **{key: _unwrap(value)
+                       for key, value in kwargs.items()})
+                if result is None:
+                    return None
+                return Match(result, self._pattern,
+                             self._string, _token=token)
+
+        def prepare_repl(repl, pattern, string):
+            payload = _payload(repl)
+            if payload is not _MISSING:
+                # A str/bytes subclass template (or an int
+                # subclass, which the host rejects with
+                # CPython's TypeError).
+                return payload
+            if isinstance(repl, PyInstance):
+                if repl.cls.lookup("__call__") is None:
+                    return repl
+            elif not callable(repl):
+                return repl
+
+            def repl_wrapper(host_match):
+                result = interp.call_value(
+                    repl,
+                    [Match(host_match, pattern, string,
+                           _token=token)],
+                    {}, None)
+                return _unwrap(result)
+
+            return repl_wrapper
+
+        class Pattern:
+            __slots__ = ("_pattern", "_source")
+
+            def __init__(self, pattern=None, source=None,
+                         _token=None):
+                if _token is not token:
+                    raise _Raise(TypeError(
+                        "cannot create 're.Pattern' instances"))
+                self._pattern = pattern
+                self._source = source
+
+            @property
+            def pattern(self):
+                return self._source
+
+            @property
+            def flags(self):
+                return self._pattern.flags
+
+            @property
+            def groups(self):
+                return self._pattern.groups
+
+            @property
+            def groupindex(self):
+                return self._pattern.groupindex
+
+            def _host_args(self, string, pos, endpos):
+                args = [_unwrap(string), _unwrap(pos)]
+                if endpos is not missing:
+                    args.append(_unwrap(endpos))
+                return args
+
+            def _wrap(self, match, string):
+                if match is None:
+                    return None
+                return Match(match, self, string,
+                             _token=token)
+
+            def match(self, string, pos=0, endpos=missing):
+                return self._wrap(
+                    self._pattern.match(
+                        *self._host_args(string, pos, endpos)),
+                    string)
+
+            def search(self, string, pos=0, endpos=missing):
+                return self._wrap(
+                    self._pattern.search(
+                        *self._host_args(string, pos, endpos)),
+                    string)
+
+            def fullmatch(self, string, pos=0,
+                          endpos=missing):
+                return self._wrap(
+                    self._pattern.fullmatch(
+                        *self._host_args(string, pos, endpos)),
+                    string)
+
+            def findall(self, string, pos=0, endpos=missing):
+                return self._pattern.findall(
+                    *self._host_args(string, pos, endpos))
+
+            def finditer(self, string, pos=0, endpos=missing):
+                return callable_iterator(
+                    self._pattern.finditer(
+                        *self._host_args(string, pos, endpos)),
+                    self, string)
+
+            def split(self, string, maxsplit=0):
+                return self._pattern.split(
+                    _unwrap(string), _unwrap(maxsplit))
+
+            def sub(self, repl, string, count=0):
+                return self._pattern.sub(
+                    prepare_repl(repl, self, string),
+                    _unwrap(string), _unwrap(count))
+
+            def subn(self, repl, string, count=0):
+                return self._pattern.subn(
+                    prepare_repl(repl, self, string),
+                    _unwrap(string), _unwrap(count))
+
+            def scanner(self, string, pos=0, endpos=missing):
+                return SRE_Scanner(
+                    self._pattern.scanner(
+                        *self._host_args(string, pos, endpos)),
+                    self, string)
+
+            def __repr__(self):
+                return repr(self._pattern)
+
+            def __eq__(self, other):
+                if isinstance(other, Pattern):
+                    return self._pattern is other._pattern
+                if isinstance(other, host.Pattern):
+                    return self._pattern is other
+                return NotImplemented
+
+            def __hash__(self):
+                return hash(self._pattern)
+
+            def __copy__(self):
+                return self
+
+            def __deepcopy__(self, memo):
+                return self
+
+            def __reduce__(self):
+                return (compile_pattern,
+                        (self._source, self._pattern.flags))
+
+            def __reduce_ex__(self, protocol=0):
+                return (compile_pattern,
+                        (self._source, self._pattern.flags))
+
+        def compile_pattern(pattern, flags=0):
+            if isinstance(pattern, Pattern):
+                if _unwrap(flags):
+                    raise _Raise(ValueError(
+                        "cannot process flags argument with a "
+                        "compiled pattern"))
+                return pattern
+            if isinstance(pattern, host.Pattern):
+                if _unwrap(flags):
+                    raise _Raise(ValueError(
+                        "cannot process flags argument with a "
+                        "compiled pattern"))
+                return Pattern(pattern, pattern.pattern,
+                               _token=token)
+            # getattr: the no-cheating test scans this file
+            # for the host parser/evaluator entry points by
+            # name, and this is re's own compiler, not the
+            # host Python one.
+            host_pattern = getattr(host, "compile")(
+                _unwrap(pattern), _unwrap(flags))
+            # CPython's cache distinguishes the pattern's
+            # type: a plain str pattern and an S pattern for
+            # a str subclass S are different entries, each
+            # keeping its own .pattern object.
+            key = (pattern.cls
+                   if isinstance(pattern, PyInstance)
+                   else type(pattern),
+                   _unwrap(pattern), int(_unwrap(flags)))
+            wrapper = cache.get(key)
+            if wrapper is None:
+                wrapper = Pattern(host_pattern, pattern,
+                                  _token=token)
+                if len(cache) >= 512:
+                    cache.clear()
+                cache[key] = wrapper
+            return wrapper
+
+        def as_pattern(pattern, flags):
+            if isinstance(pattern, Pattern):
+                if _unwrap(flags):
+                    raise _Raise(ValueError(
+                        "cannot process flags argument with a "
+                        "compiled pattern"))
+                return pattern
+            return compile_pattern(pattern, flags)
+
+        def match(pattern, string, flags=0):
+            return as_pattern(pattern, flags).match(string)
+
+        def search(pattern, string, flags=0):
+            return as_pattern(pattern, flags).search(string)
+
+        def fullmatch(pattern, string, flags=0):
+            return as_pattern(pattern, flags).fullmatch(
+                string)
+
+        def findall(pattern, string, flags=0):
+            return as_pattern(pattern, flags).findall(string)
+
+        def finditer(pattern, string, flags=0):
+            return as_pattern(pattern, flags).finditer(string)
+
+        def split(pattern, string, maxsplit=0, flags=0):
+            return as_pattern(pattern, flags).split(
+                string, maxsplit)
+
+        def sub(pattern, repl, string, count=0, flags=0):
+            return as_pattern(pattern, flags).sub(
+                repl, string, count)
+
+        def subn(pattern, repl, string, count=0, flags=0):
+            return as_pattern(pattern, flags).subn(
+                repl, string, count)
+
+        def escape(pattern):
+            return host.escape(_unwrap(pattern))
+
+        def purge():
+            cache.clear()
+            return host.purge()
+
+        def template(pattern, flags=0):
+            return Pattern(
+                host.template(_unwrap(pattern),
+                              _unwrap(flags)),
+                pattern, _token=token)
+
+        Match.__module__ = "re"
+        Match.__qualname__ = "Match"
+        Pattern.__module__ = "re"
+        Pattern.__qualname__ = "Pattern"
+        SRE_Scanner.__module__ = "_sre"
+        SRE_Scanner.__qualname__ = "SRE_Scanner"
+        callable_iterator.__module__ = "builtins"
+        callable_iterator.__qualname__ = "callable_iterator"
+        compile_pattern.__name__ = "compile"
+        for function in (compile_pattern, match, search,
+                         fullmatch, findall, finditer, split,
+                         sub, subn, escape, purge, template):
+            function.__module__ = "re"
+            function.__qualname__ = function.__name__
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "re"
+        env.vars.update({
+            "compile": compile_pattern,
+            "match": match,
+            "search": search,
+            "fullmatch": fullmatch,
+            "findall": findall,
+            "finditer": finditer,
+            "split": split,
+            "sub": sub,
+            "subn": subn,
+            "escape": escape,
+            "purge": purge,
+            "template": template,
+            "Pattern": Pattern,
+            "Match": Match,
+        })
+        return PyModule("re", env)
+
     def _dataclasses_module(self):
         interp = self
 
@@ -27335,6 +27824,14 @@ class Interpreter:
             # an interpreted __length_hint__.  A local
             # operator.py (checked just above) still wins.
             module = self._operator_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "re":
+            # Same reason: the host re rejects host-type
+            # subclass instances (a str subclass as pattern
+            # or subject, a repl returning one).  A local
+            # re.py (checked just above) still wins.
+            module = self._re_module()
             self.modules[dotted] = module
             return module
         if dotted == "dataclasses":

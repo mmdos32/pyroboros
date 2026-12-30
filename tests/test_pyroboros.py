@@ -9228,6 +9228,148 @@ class DD(defaultdict):
 dd = DD(list, a=[1])
 print(dd, dd.copy(), dd.copy().tag, dd.copy()["z"])
 """,
+    # re/textwrap/plain-library-function host-interop edges:
+    # the host re rejected a str/bytes subclass as pattern or
+    # subject and a repl callable returning one, and plain
+    # Python library functions (textwrap.dedent, os.path.join,
+    # html.escape) type-checked their arguments against the
+    # real str and refused the subclass wrapper.  re is now a
+    # shim whose Pattern/Match keep the original pattern and
+    # string objects, and plain host functions receive
+    # payloads like host constructors do (an unbound host
+    # method still keeps its self and its overrides).
+    """
+import re
+class S(str): pass
+print(re.findall(r"\\d+", S("a12b3")))
+print(re.sub(r"\\d", "#", S("a1b2")), re.split(r",", S("a,b")))
+m = re.match(r"(\\w+)", S("hi there"))
+print(m.group(0), type(m.group(0)).__name__,
+      type(m.string).__name__)
+print(re.escape(S("a.b")), re.fullmatch(r"\\d+", S("42")).group(0))
+class B(bytes): pass
+print(re.findall(rb"\\d+", B(b"a12")))
+mb = re.match(rb"(\\d+)", B(b"42x"))
+print(mb.group(0), type(mb.group(0)).__name__,
+      type(mb.string).__name__)
+""",
+    """
+import re
+class S(str): pass
+p = re.compile(S(r"\\d+"))
+print(type(p.pattern).__name__, p.findall(S("a12")),
+      p.sub("#", S("a1")))
+m = p.search(S("a42"))
+print(m.group(0), type(m.string).__name__,
+      type(m.re.pattern).__name__)
+print(p.split(S("a1b2")),
+      [x.group(0) for x in p.finditer(S("a1b2"))])
+print(re.compile(r"\\d+") is re.compile(r"\\d+"),
+      re.compile(p) is p)
+print(re.compile(r"\\d+") is p,
+      type(re.compile(r"\\d+").pattern).__name__)
+try:
+    re.compile(p, re.I)
+except ValueError as exc:
+    print("ValueError", exc)
+print(type(p).__name__, isinstance(p, re.Pattern),
+      type(m).__name__, isinstance(m, re.Match))
+print(p.pattern, p.groups, p.groupindex, repr(p))
+""",
+    """
+import re
+class S(str): pass
+def repl(m):
+    return S("<" + m.group(0) + ":" +
+             type(m.string).__name__ + ">")
+print(re.sub(r"\\d+", repl, S("a12b")))
+print(re.sub(r"\\d+", S("#"), "a1"))
+p = re.compile(r"\\d+")
+print(p.sub(lambda m: S("X"), "a1b"),
+      p.subn(lambda m: "Y", "a1b22"))
+class MyErr(Exception): pass
+def bad(m):
+    raise MyErr("boom")
+try:
+    re.sub(r"\\d", bad, "a1")
+except MyErr as exc:
+    print("caught", exc)
+try:
+    re.compile(S("("))
+except re.error as exc:
+    print("re.error", exc)
+""",
+    """
+import re
+class S(str): pass
+m = re.match(r"(?P<word>\\w+) (\\d+)", "abc 42")
+print(m.groupdict(), m.groups(), m.span(), m.start(2), m.end(2))
+print(m.expand(S(r"\\2-\\g<word>")), m[1], bool(m))
+try:
+    print(m[0:2])
+except IndexError as exc:
+    print("IndexError", exc)
+print(m.re.pattern, m.pos, m.endpos, m.lastindex, m.lastgroup)
+p = re.compile(r"\\d+")
+sc = p.scanner(S("a12b3"))
+print(sc.search().group(0), sc.search().group(0),
+      type(sc).__name__, sc.pattern is p)
+print(re.purge())
+import pickle, copy
+q = pickle.loads(pickle.dumps(p))
+print(q.findall("a12"), type(q).__name__,
+      copy.copy(p) is p, copy.copy(m) is m)
+try:
+    pickle.dumps(m)
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+import textwrap
+class S(str): pass
+print(textwrap.dedent(S("    a\\n    b")))
+print(textwrap.indent(S("a\\nb"), S("> ")))
+print(textwrap.shorten(S("hello world foo"), width=12))
+print(textwrap.wrap(S("hello world foo bar"), width=10))
+print(textwrap.wrap("hello world", width=10,
+                    initial_indent=S("> ")))
+w = textwrap.TextWrapper(width=10)
+print(w.wrap(S("hello world foo")))
+""",
+    """
+import os.path, html, base64, urllib.parse
+class S(str): pass
+class B(bytes): pass
+print(os.path.join(S("a"), S("b")))
+print(os.path.basename(S("/x/y.txt")),
+      os.path.splitext(S("f.txt")))
+print(html.escape(S("<a>")), base64.b64encode(B(b"hi")))
+print(urllib.parse.quote(S("a b")))
+import string
+print(string.capwords(S("hello world")))
+""",
+    """
+import collections
+class MyDict(collections.UserDict):
+    def __getitem__(self, key):
+        return "override:" + key
+d = MyDict({"a": 1})
+print(d.get("a"))
+print(collections.UserDict.get(d, "a"))
+print(collections.abc.Mapping.get(d, "a"))
+class S(str): pass
+print(collections.UserDict.get(d, S("a")))
+""",
+    """
+import re
+class I(int): pass
+print(re.sub(r"a", "b", "aaa", count=I(2)))
+print(re.split(r",", "a,b,c", maxsplit=I(1)))
+p = re.compile(r"\\d+")
+print(p.findall("a12b3", I(1)), p.search("a42", I(1)).group(0))
+print(re.findall(r"a", "Aa", flags=re.IGNORECASE))
+print(re.match("a", "a").group(I(0)))
+""",
 ]
 
 
