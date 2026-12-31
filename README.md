@@ -55,7 +55,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.48.0
+## What works in v0.49.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -492,6 +492,31 @@ python3 pyroboros.py examples/demo.py
   Decimal`, `NormalDist.pdf` naming `MyDec` and a plain
   interpreted class alike) instead of the payload type or
   the wrapper
+- `enum` mixed-in types, `weakref` and `string.Template`
+  subclass edges: `class Status(str, Enum)`,
+  `class M(int, Enum)`, `class Point(tuple, Enum)` and
+  `bytes`/`float` mixins work (they crashed in enum's
+  `__prepare__`), an interpreted mixin class before `Enum`
+  keeps its methods/properties/`super()` on the members, a
+  `MyStr(str)` or dataclass mixin works too, and the
+  functional API accepts `type=str`/`type=Mixin` -- host
+  metaclasses (`EnumType`, `ABCMeta`) now build the class
+  from a real host stand-in of each interpreted base, with
+  `__bases__`/`__mro__`/`isinstance` mapped back to the
+  classes as written (so `class C(Mixin, ABC)` also rejects
+  instantiation while a method is abstract). `weakref` is
+  implemented in Pyroboros itself: a `__slots__` class
+  without `'__weakref__'` raises CPython's `TypeError`
+  naming the class, a `list` subclass instance can be
+  weakly referenced (an `int` subclass cannot, and the
+  error names the subclass), weakref `repr`s name the
+  interpreted class, `obj.__weakref__` is the live
+  reference, and `WeakValueDictionary`/`WeakSet`/`proxy`/
+  `finalize` validate the same way. A `string.Template`
+  subclass that changes `delimiter`/`idpattern`/
+  `braceidpattern`/`flags` gets its pattern recompiled
+  like CPython's `__init_subclass__` does, including
+  subclass-of-subclass and `type()`-created subclasses
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -938,7 +963,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-489 differential tests: every snippet must print exactly what CPython
+498 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

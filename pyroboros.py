@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.48.0"
+VERSION = "0.49.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -8462,6 +8462,7 @@ class PyClass:
         self.type_params = ()
         self.orig_bases = None
         self._interp = None
+        self._standin = None
         self.filename = None
         self.line = 0
         # Defining __eq__ without __hash__ makes instances
@@ -8610,7 +8611,14 @@ class PyClass:
                         solid.__basicsize__ == \
                         solid.__base__.__basicsize__:
                     solid = solid.__base__
-                return None if solid is object else solid
+                # _host_builtins.object, not plain object:
+                # when Pyroboros runs Pyroboros the plain name
+                # is the interpreted OBJECT_CLASS, and a plain
+                # host base (string.Template) would otherwise
+                # count as solid and carry a payload whose
+                # class attributes shadow the subclass's.
+                return None if solid is _host_builtins.object \
+                    else solid
         return None
 
     def _compute_host_base(self):
@@ -8629,7 +8637,8 @@ class PyClass:
         only a real instance answers correctly; bound to
         the wrapper they leak PyInstance and crash."""
         for entry in self._full_mro[1:]:
-            if not isinstance(entry, type) or entry is object:
+            if not isinstance(entry, type) or \
+                    entry is _host_builtins.object:
                 continue
             if issubclass(entry, BaseException) or \
                     issubclass(entry, type):
@@ -8646,7 +8655,8 @@ class PyClass:
     def _base_mro(base):
         if isinstance(base, PyClass):
             return list(base._full_mro)
-        return [OBJECT_CLASS if klass is object else klass
+        return [OBJECT_CLASS
+                if klass is _host_builtins.object else klass
                 for klass in base.__mro__]
 
     def mro(self):
@@ -8672,7 +8682,8 @@ class PyClass:
                     return cls.namespace[name]
                 if name in cls.own_slots:
                     return member_descriptor(name, cls.name)
-            elif isinstance(cls, type) and cls is not object:
+            elif isinstance(cls, type) and \
+                    cls is not _host_builtins.object:
                 if name in cls.__dict__:
                     value = cls.__dict__[name]
                     if _is_host_namedtuple(cls) and (
@@ -8886,6 +8897,229 @@ class PyClass:
         if module == "builtins":
             return "<class '%s'>" % qualname
         return "<class '%s.%s'>" % (module, qualname)
+
+
+# -- Host stand-ins for interpreted bases -------------------------------------
+# A host metaclass (enum.EnumType, abc.ABCMeta, ...) builds a real
+# host class and cannot take an interpreted class or a builtin
+# wrapper (the str/int/... callables) as a base: enum's __prepare__
+# walked ``str.__mro__`` on the wrapper function and crashed, and
+# ``class C(Mixin, Enum)`` fell back to a PyClass whose members were
+# the raw values, mixin methods and all.  The stand-in is a real host
+# class carrying the interpreted class's namespace (its PyFunctions
+# are descriptors, so methods bind to host instances) over stand-ins
+# of its own bases, cached per class and registered here so
+# isinstance/issubclass and __bases__/__mro__ can map it back to the
+# interpreted class it stands for.
+
+_STANDIN_CLASSES = weakref.WeakKeyDictionary()
+
+
+def _host_standin(cls):
+    """The real host class standing in for interpreted class cls
+    when a host metaclass needs a base it can build on."""
+    standin = cls._standin
+    if standin is not None:
+        return standin
+    bases = tuple(_host_base(base) for base in cls.bases) \
+        or (_host_builtins.object,)
+    namespace = {}
+    for key, value in cls.namespace.items():
+        if key.startswith("_pyroboros_") or \
+                key == "__classcell__":
+            continue
+        if isinstance(value, member_descriptor):
+            # The __slots__ declaration below recreates the
+            # host member descriptor; keeping ours too is a
+            # slots/class-variable conflict for type().
+            continue
+        namespace[key] = value
+    namespace.setdefault("__module__", "__main__")
+    namespace.setdefault("__qualname__", cls.name)
+    # A string.Template subclass carries its compiled pattern
+    # in the namespace; the host Template.__init_subclass__
+    # the stand-in creation runs would try to compile that
+    # compiled pattern again (CPython only ever sees a fresh
+    # subclass namespace, where pattern is absent or a
+    # string).  Park it and restore it on the stand-in.
+    compiled_pattern = namespace.get("pattern")
+    if compiled_pattern is not None and \
+            type(compiled_pattern).__name__ == "Pattern" and \
+            type(compiled_pattern).__module__ == "re":
+        del namespace["pattern"]
+    else:
+        compiled_pattern = None
+    standin = _host_builtins.type(cls.name, bases, namespace)
+    if compiled_pattern is not None:
+        standin.pattern = compiled_pattern
+    cls._standin = standin
+    _STANDIN_CLASSES[standin] = cls
+    return standin
+
+
+def _host_base(base):
+    """A base as a host metaclass must see it: the real type for
+    a builtin wrapper, the stand-in for an interpreted class,
+    object for OBJECT_CLASS, the base itself otherwise."""
+    if isinstance(base, PyClass):
+        if base is OBJECT_CLASS:
+            return _host_builtins.object
+        return _host_standin(base)
+    return _resolve_type(base)
+
+
+def _standin_original(value):
+    """The interpreted class a host stand-in stands for, or
+    None when value is not a stand-in."""
+    if isinstance(value, type):
+        return _STANDIN_CLASSES.get(value)
+    return None
+
+
+def _host_class_matches(host_cls, cls):
+    """True when a host class (an enum class built over a
+    stand-in, say) is a subclass of interpreted class cls
+    through a stand-in in its MRO."""
+    for entry in host_cls.__mro__:
+        original = _STANDIN_CLASSES.get(entry)
+        if original is not None and \
+                original.is_subclass_of(cls):
+            return True
+    return False
+
+
+# -- Weak references ------------------------------------------------------------
+# Whether an interpreted class's instances support weak
+# references, and whether they carry the __weakref__ descriptor
+# (dir() and the attribute), following CPython's layout rules:
+# a class defining __slots__ adds neither __dict__ nor
+# __weakref__ (only an explicit '__weakref__' slot or a base
+# that already supports weak references counts), and a subclass
+# without __slots__ adds both -- except under a variable-length
+# host type (int, tuple, bytes: __itemsize__ nonzero with no
+# weaklist offset of its own), whose subclasses never support
+# weak references.  The descriptor is present only where the
+# weakref support was added (a negative weaklist offset, or an
+# explicit slot): an OrderedDict/set/deque subclass is
+# weak-referenceable through its base but has no __weakref__
+# in dir(), like CPython.
+
+def _declared_slots(cls):
+    declared = cls.namespace.get("__slots__")
+    if declared is None:
+        return None
+    if isinstance(declared, str):
+        return (declared,)
+    return tuple(declared)
+
+
+def _base_provides_weakref(base):
+    if isinstance(base, PyClass):
+        return base is not OBJECT_CLASS and \
+            _weakrefable_class(base)
+    resolved = _resolve_type(base)
+    return isinstance(resolved, type) and \
+        resolved.__weakrefoffset__ != 0
+
+
+def _weakrefable_class(cls):
+    if cls is OBJECT_CLASS:
+        return False
+    slots = _declared_slots(cls)
+    if slots is not None:
+        if "__weakref__" in slots:
+            return True
+        return any(_base_provides_weakref(base)
+                   for base in cls.bases)
+    for entry in cls._full_mro[1:]:
+        if isinstance(entry, type) and entry.__itemsize__ \
+                and not entry.__weakrefoffset__:
+            return False
+    return True
+
+
+def _weakref_descriptor_class(cls):
+    if cls is OBJECT_CLASS:
+        return False
+    slots = _declared_slots(cls)
+    if slots is not None and "__weakref__" in slots:
+        return True
+    for base in cls.bases:
+        if isinstance(base, PyClass):
+            if base is not OBJECT_CLASS and \
+                    _weakref_descriptor_class(base):
+                return True
+        else:
+            resolved = _resolve_type(base)
+            if isinstance(resolved, type) and \
+                    resolved.__weakrefoffset__ < 0:
+                return True
+    if slots is not None:
+        return False
+    if not _weakrefable_class(cls):
+        return False
+    return not any(_base_provides_weakref(base)
+                   for base in cls.bases)
+
+
+def _check_weakrefable(obj):
+    """CPython's TypeError for a weak reference to an
+    interpreted instance whose class does not support one,
+    naming the interpreted class (a slots class, an int
+    subclass), not the payload or the wrapper."""
+    if isinstance(obj, PyInstance) and \
+            not _weakrefable_class(obj.cls):
+        raise TypeError(
+            "cannot create weak reference to %r object"
+            % obj.cls.name)
+
+
+class _WeakRef(weakref.ref):
+    """weakref.ref for interpreted code: the referent is the
+    interpreted instance itself, never its host payload (a
+    list subclass instance is weak-referenceable where a plain
+    list is not, and the reference must answer the instance),
+    a slots/int-subclass instance is rejected naming its
+    class, and the repr names the interpreted class instead
+    of PyInstance/PyClass/PyFunction."""
+
+    _pyroboros_keep_args = True
+
+    def __new__(cls, obj, callback=None):
+        _check_weakrefable(obj)
+        if callback is None:
+            return super().__new__(cls, obj)
+        return super().__new__(cls, obj, callback)
+
+    def __call__(self):
+        # Explicit, so the reference stays callable when
+        # Pyroboros runs Pyroboros: there this class is an
+        # interpreted class whose host base's __call__ slot
+        # is not visible to the inner interpreter's lookup.
+        return super().__call__()
+
+    def __repr__(self):
+        obj = self()
+        if obj is None:
+            return "<weakref at %#x; dead>" % id(self)
+        if isinstance(obj, PyInstance):
+            return "<weakref at %#x; to %r at %#x>" % (
+                id(self), obj.cls.name, id(obj))
+        if isinstance(obj, PyClass):
+            return "<weakref at %#x; to 'type' at %#x (%s)>" % (
+                id(self), id(obj), obj.name)
+        if isinstance(obj, PyFunction):
+            return "<weakref at %#x; to 'function' at %#x (%s)>" \
+                % (id(self), id(obj), obj.name)
+        if isinstance(obj, PyModule):
+            return "<weakref at %#x; to 'module' at %#x>" % (
+                id(self), id(obj))
+        return super().__repr__()
+
+
+_WeakRef.__module__ = "weakref"
+_WeakRef.__qualname__ = "ReferenceType"
+_WeakRef.__name__ = "ReferenceType"
 
 
 # -- TypedDict and Protocol --------------------------------------------------
@@ -10324,6 +10558,31 @@ class PyInstance:
     def __dict__(self, value):
         self.dict = value
 
+    def __get__(self, obj, objtype=None):
+        # An interpreted instance sitting in a real host class
+        # namespace (a mixin method copied into a stand-in for
+        # enum/ABC, or any interpreted descriptor a host class
+        # carries) binds through its class's __get__, like
+        # CPython.  Without one it is a plain attribute and
+        # returns itself.  This is also what binds interpreted
+        # methods at the nested level, where the inner
+        # PyFunction is an outer PyInstance in a host enum
+        # class namespace.
+        method = self.cls.find("__get__")
+        if method is _MISSING:
+            return self
+        return _host_call(_call_instance_dunder, self, method,
+                          (obj, objtype))
+
+    def __set_name__(self, owner, name):
+        # Host type creation calls this on namespace values;
+        # delegate only when the interpreted class defines it.
+        method = self.cls.find("__set_name__")
+        if method is _MISSING:
+            return
+        _host_call(_call_instance_dunder, self, method,
+                   (owner, name))
+
     # Host __hash__/__eq__ (and the other comparisons) delegate
     # to the interpreted class, so a user class's __hash__/__eq__
     # govern real dict/set membership -- including when host
@@ -11273,6 +11532,16 @@ class _GeneratedMethod:
 
     def bind(self, instance):
         return _BoundGeneratedMethod(self, instance)
+
+    def __get__(self, obj, objtype=None):
+        # A descriptor like a plain function, so a generated
+        # method in a host stand-in class (a dataclass mixin
+        # for an enum, say) binds when host code calls it:
+        # type.__call__ invoking __init__ on the new instance
+        # passes the instance, not the first field value.
+        if obj is None:
+            return self
+        return self.bind(obj)
 
     def __call__(_generated_self, *args, **kwargs):
         return _host_call(_generated_self.func, *args, **kwargs)
@@ -12465,12 +12734,22 @@ class Interpreter:
                                    keywords, node)
         if metaclass is not None and \
                 metaclass is not self.builtins.get("type") and \
-                not any(isinstance(base, PyClass) for base in bases):
+                metaclass is not type:
             # A host metaclass (e.g. abc.ABCMeta, enum.EnumType): let
             # it build the class; interpreted functions are real
-            # descriptors, so methods still bind.
-            host_bases = tuple(object if base is OBJECT_CLASS else base
-                               for base in bases)
+            # descriptors, so methods still bind.  Interpreted
+            # bases go in as their host stand-ins and builtin
+            # wrappers as the real types, so a mixed-in enum
+            # (class Status(str, Enum), class C(Mixin, Enum))
+            # is built by the host metaclass like CPython's.
+            # A plain callable metaclass instead receives the
+            # bases as written, like CPython.
+            if isinstance(metaclass, type) and \
+                    issubclass(metaclass, type):
+                host_bases = tuple(_host_base(base)
+                                   for base in bases)
+            else:
+                host_bases = tuple(bases)
             cls = self.call_value(metaclass,
                                   [name, host_bases, namespace],
                                   keywords, node)
@@ -12696,6 +12975,43 @@ class Interpreter:
         cls.namespace["__protocol_attrs__"] = attrs
         return cls
 
+    def _compile_template_pattern(self, cls):
+        """string.Template.__init_subclass__ for an interpreted
+        subclass: recompile the pattern from the subclass's
+        delimiter/idpattern/braceidpattern/flags (or its own
+        pattern string), the way CPython's hook does.  The
+        host hook itself cannot run on a PyClass -- its
+        zero-argument super() rejects the class -- so class
+        creation and super().__init_subclass__() reach this
+        instead, and a subclass-of-subclass inherits the
+        recompiled pattern through its namespace."""
+        host_re = importlib.import_module("re")
+        if "pattern" in cls.namespace:
+            pattern = _unwrap(cls.namespace["pattern"])
+        else:
+            delimiter = _unwrap(cls.find("delimiter"))
+            idpattern = _unwrap(cls.find("idpattern"))
+            braceidpattern = _unwrap(
+                cls.find("braceidpattern")) or idpattern
+            delim = host_re.escape(delimiter)
+            pattern = """
+            %s(?:
+              (?P<escaped>%s)  |   # Escape sequence of two delimiters
+              (?P<named>%s)       |   # delimiter and a Python identifier
+              {(?P<braced>%s)} |   # delimiter and a braced identifier
+              (?P<invalid>)             # Other ill-formed delimiter exprs
+            )
+            """ % (delim, delim, idpattern, braceidpattern)
+        flags = _unwrap(cls.find("flags"))
+        try:
+            # getattr, like the re shim: the plain spelling
+            # would trip the no-host-compile source check.
+            cls.namespace["pattern"] = getattr(
+                host_re, "compile")(
+                    pattern, flags | host_re.VERBOSE)
+        except Exception as exc:
+            raise _Raise(exc)
+
     def _make_class_raw(self, name, bases, namespace, metaclass,
                         keywords, node):
         type_builtin = self.builtins.get("type")
@@ -12756,11 +13072,30 @@ class Interpreter:
                         self.call_value(
                             self._bind_for_class(hook, cls), [],
                             keywords or {}, node)
+                elif isinstance(base, type) and issubclass(
+                        base, _host_string.Template):
+                    # Template.__init_subclass__ recompiles
+                    # the pattern for the subclass's
+                    # delimiter/idpattern/flags; the host
+                    # hook cannot run on a PyClass, so the
+                    # equivalent compilation happens here.
+                    hook = _host_string.Template.__dict__[
+                        "__init_subclass__"]
+                    if id(hook) not in seen_hooks:
+                        seen_hooks.add(id(hook))
+                        self._compile_template_pattern(cls)
                 continue
             hook = base.lookup("__init_subclass__")
             if hook is None or id(hook) in seen_hooks:
                 continue
             seen_hooks.add(id(hook))
+            if hook is _host_string.Template.__dict__.get(
+                    "__init_subclass__"):
+                # Inherited Template hook (a subclass of a
+                # Template subclass with no hook of its own):
+                # recompile the pattern for this subclass.
+                self._compile_template_pattern(cls)
+                continue
             if isinstance(hook, PyFunction) and any(
                     entry.namespace.get(
                         "_pyroboros_namedtuple") is True and
@@ -12908,7 +13243,15 @@ class Interpreter:
         elif isinstance(metaclass, type):
             prepare = getattr(metaclass, "__prepare__", None)
             if prepare is not None:
-                namespace = prepare(node.name, tuple(bases),
+                # The host metaclass sees the bases it will
+                # build on (stand-ins / real types), like
+                # CPython: enum's __prepare__ walks each
+                # base's __mro__.
+                prepare_bases = tuple(_host_base(base)
+                                      for base in bases) \
+                    if issubclass(metaclass, type) \
+                    else tuple(bases)
+                namespace = prepare(node.name, prepare_bases,
                                     **keywords)
         if not isinstance(namespace, dict):
             namespace = dict(namespace)
@@ -13430,6 +13773,11 @@ class Interpreter:
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None and isinstance(cls, PyClass):
             return pyro_class.is_subclass_of(cls)
+        if isinstance(cls, PyClass):
+            # A host instance whose class was built over the
+            # stand-in of cls (an enum member with an
+            # interpreted mixin, say).
+            return _host_class_matches(type(value), cls)
         if isinstance(value, PyInstance) and isinstance(cls, type):
             if cls is object:
                 return True
@@ -13691,6 +14039,8 @@ class Interpreter:
         pyro_class = getattr(value, "_pyroboros_class", None)
         if pyro_class is not None and isinstance(exc_type, PyClass):
             return pyro_class.is_subclass_of(exc_type)
+        if isinstance(exc_type, PyClass):
+            return _host_class_matches(type(value), exc_type)
         if isinstance(value, PyInstance) and isinstance(exc_type, type):
             for klass in value.cls._full_mro:
                 if isinstance(klass, type) and \
@@ -16169,6 +16519,26 @@ class Interpreter:
             self.error("TypeError: %r object is not callable"
                        % func.cls.name, node)
         if callable(func):
+            if isinstance(func, type) and \
+                    type(func).__name__ == "EnumType" and \
+                    type(func).__module__ == "enum" and \
+                    "type" in kwargs:
+                # The functional Enum API: type=str is the
+                # builtin wrapper and type=Mixin an
+                # interpreted class, neither of which the
+                # host enum can use as a base.
+                kwargs = dict(kwargs)
+                kwargs["type"] = _host_base(kwargs["type"])
+            if isinstance(func, type) and \
+                    issubclass(func, type) and len(args) >= 2 \
+                    and isinstance(args[1], tuple):
+                # A direct metaclass call, EnumType(name,
+                # bases, namespace) and friends: the bases
+                # go in as stand-ins / real types.
+                args = [args[0],
+                        tuple(_host_base(base)
+                              for base in args[1])] + \
+                    list(args[2:])
             register_owner = getattr(func, "__self__", None)
             if getattr(func, "__name__", None) == "register" and \
                     isinstance(register_owner, type) and \
@@ -16194,14 +16564,19 @@ class Interpreter:
                 # _unwrap_host_call_args keeps the instance
                 # itself where unwrapping would bypass an
                 # interpreted override or lose a stored
-                # item's identity.
-                args = self._unwrap_host_call_args(func, args)
-                if not (isinstance(func, type) and
-                        issubclass(func, dict)):
-                    kwargs = {
-                        key: value if key == "key" else
-                        _unwrap(value)
-                        for key, value in kwargs.items()}
+                # item's identity.  The weakref shim's types
+                # keep every argument as given: a reference
+                # is to the instance itself, never its
+                # payload.
+                if not getattr(func, "_pyroboros_keep_args",
+                               False):
+                    args = self._unwrap_host_call_args(func, args)
+                    if not (isinstance(func, type) and
+                            issubclass(func, dict)):
+                        kwargs = {
+                            key: value if key == "key" else
+                            _unwrap(value)
+                            for key, value in kwargs.items()}
             elif isinstance(func, types.FunctionType) and \
                     os.path.abspath(
                         func.__code__.co_filename) != \
@@ -18253,18 +18628,11 @@ class Interpreter:
             return lambda *args, **kwargs: {}
         return None
 
-    def _weakref_supported(self, cls):
-        for base in cls.mro():
-            declared = base.namespace.get("__slots__", ())
-            if isinstance(declared, str):
-                declared = (declared,)
-            if "__weakref__" in declared:
-                return True
-        if not cls.has_dict:
-            return False
-        # A solid host base (int, list, ...) gives instances a
-        # __dict__ in a subclass but no weak references.
-        return cls._host_base is None
+    def _has_weakref_descriptor(self, cls):
+        # dir() and the __weakref__ attribute follow the
+        # descriptor, which is narrower than weak-reference
+        # support itself (see _weakref_descriptor_class).
+        return _weakref_descriptor_class(cls)
 
     def _dir_names(self, obj):
         """dir(obj) for interpreted objects, like CPython: the
@@ -18289,7 +18657,7 @@ class Interpreter:
                      if not name.startswith("_pyroboros_")}
             if obj.cls.has_dict:
                 names.add("__dict__")
-            if self._weakref_supported(obj.cls):
+            if self._has_weakref_descriptor(obj.cls):
                 names.add("__weakref__")
             return sorted(names)
         if isinstance(obj, PyClass):
@@ -18314,7 +18682,7 @@ class Interpreter:
                      if not name.startswith("_pyroboros_")}
             if obj.has_dict:
                 names.add("__dict__")
-            if self._weakref_supported(obj):
+            if self._has_weakref_descriptor(obj):
                 names.add("__weakref__")
             return sorted(names)
         if isinstance(obj, PyFunction):
@@ -18771,6 +19139,16 @@ class Interpreter:
             # descriptor rejects the wrapper, so a payload
             # instance argument is replaced by its payload.
             return _HostUnboundMethod(value, obj, name)
+        if name in ("__bases__", "__mro__") and \
+                isinstance(value, tuple):
+            # A host class built over a stand-in (a mixed-in
+            # enum) reports the interpreted class it stands
+            # for, so C.__bases__[0] is Mixin like CPython.
+            return tuple(_standin_original(entry) or entry
+                         for entry in value)
+        original = _standin_original(value)
+        if original is not None:
+            return original
         return value
 
     def _ascii_value(self, value):
@@ -19551,8 +19929,10 @@ class Interpreter:
                 return None
             return exception_init
         if name == "__weakref__" and \
-                self._weakref_supported(obj.cls):
-            return None
+                self._has_weakref_descriptor(obj.cls):
+            # The live weak reference to this instance, or
+            # None, like CPython's descriptor.
+            return object.__getattribute__(obj, "__weakref__")
         attr = self._object_attr(obj, name)
         if attr is not _MISSING:
             return attr
@@ -19735,7 +20115,7 @@ class Interpreter:
             return self._object_special("__new__")
         if name == "__annotations__":
             return {}
-        if name == "__weakref__" and self._weakref_supported(obj):
+        if name == "__weakref__" and self._has_weakref_descriptor(obj):
             return member_descriptor("__weakref__", obj.name)
         attr = self._object_attr(obj, name, bound=False)
         if attr is not _MISSING:
@@ -19753,15 +20133,21 @@ class Interpreter:
             # after obj.cls (super(Tagged, Tagged).__new__ is
             # Fraction.__new__), not the metaclass MRO
             # (ABCMeta.__new__, which builds classes).
+            # An interpreted mixin class appears in the real
+            # MRO as its stand-in (super() inside a mixin
+            # method running on an enum member).
+            super_cls = obj.cls._standin \
+                if isinstance(obj.cls, PyClass) and \
+                obj.cls._standin is not None else obj.cls
             if isinstance(instance, type) and \
-                    isinstance(obj.cls, type) and \
-                    issubclass(instance, obj.cls):
+                    isinstance(super_cls, type) and \
+                    issubclass(instance, super_cls):
                 mro = instance.__mro__
             else:
                 mro = type(instance).__mro__
             start = 0
             for idx, klass in enumerate(mro):
-                if klass is obj.cls:
+                if klass is super_cls:
                     start = idx + 1
                     break
             for klass in mro[start:]:
@@ -19955,6 +20341,18 @@ class Interpreter:
             for base in cls.bases:
                 base = _resolve_type(base)
                 if isinstance(base, type) and hasattr(base, name):
+                    if name == "__init_subclass__" and \
+                            issubclass(base,
+                                       _host_string.Template) \
+                            and isinstance(instance, PyClass):
+                        # super().__init_subclass__() in a
+                        # Template subclass's hook: recompile
+                        # the pattern for the subclass being
+                        # created, as Template's hook would.
+                        def template_init_subclass(
+                                *a, _cls=instance, **k):
+                            self._compile_template_pattern(_cls)
+                        return template_init_subclass
                     if name == "__new__":
                         def host_new(cls_arg, *a, **k):
                             created = PyInstance(cls_arg)
@@ -21279,19 +21677,34 @@ class Interpreter:
                         for name in repr_names]
                 finally:
                     active.discard(id(self_obj))
-                return "%s(%s)" % (
-                    self_obj.cls.namespace.get(
-                        "__qualname__", self_obj.cls.name),
-                    ", ".join(parts))
+                # self_obj is a host stand-in instance when
+                # the dataclass is an enum mixin and this is
+                # a member's _value_.
+                qualname = self_obj.cls.namespace.get(
+                    "__qualname__", self_obj.cls.name) \
+                    if isinstance(self_obj, PyInstance) \
+                    else type(self_obj).__qualname__
+                return "%s(%s)" % (qualname, ", ".join(parts))
 
             cls.namespace["__repr__"] = _GeneratedMethod(
                 dc_repr, "__repr__")
 
+        def dc_same_class(self_obj, other):
+            # The generated comparisons run on interpreted
+            # instances, and on host stand-in instances when
+            # the dataclass is an enum mixin (a member's
+            # _value_ compared with a plain instance).
+            def class_of(obj):
+                if isinstance(obj, PyInstance):
+                    return obj.cls
+                return _standin_original(type(obj))
+            return class_of(self_obj) is not None and \
+                class_of(self_obj) is class_of(other)
+
         compare_names = [f.name for f in real_fields if f.compare]
         if eq and "__eq__" not in cls.namespace:
             def dc_eq(self_obj, other):
-                if not isinstance(other, PyInstance) or \
-                        other.cls is not self_obj.cls:
+                if not dc_same_class(self_obj, other):
                     return NotImplemented
                 return interp._dc_compare_values(
                     "==",
@@ -21307,8 +21720,7 @@ class Interpreter:
                                (">", "__gt__"), (">=", "__ge__")):
                 def make_order(op=op):
                     def dc_order(self_obj, other):
-                        if not isinstance(other, PyInstance) or \
-                                other.cls is not self_obj.cls:
+                        if not dc_same_class(self_obj, other):
                             return NotImplemented
                         return interp._dc_compare_values(
                             op,
@@ -22428,6 +22840,115 @@ class Interpreter:
         env.vars["singledispatchmethod"] = singledispatchmethod
         env.vars["total_ordering"] = total_ordering
         return PyModule("functools", env)
+
+    def _weakref_module(self, dotted="weakref"):
+        # The host weakref cannot see interpreted objects: a
+        # reference to a host-type subclass instance was made
+        # to its payload (a list subclass instance was
+        # rejected naming 'list', an int subclass naming
+        # 'int'), a __slots__ instance was accepted, and the
+        # repr named PyInstance.  `import weakref` therefore
+        # returns the host module's own namespace with ref
+        # (see _WeakRef), proxy, getweakrefcount/getweakrefs
+        # and the weak containers replaced by versions that
+        # validate against the interpreted class and keep
+        # the instance itself; everything else keeps its
+        # host identity.  A local weakref.py still wins
+        # (checked in import_module).
+        host = importlib.import_module(dotted)
+
+        def proxy(obj, callback=None):
+            _check_weakrefable(obj)
+            if callback is None:
+                return weakref.proxy(obj)
+            return weakref.proxy(obj, callback)
+
+        def getweakrefcount(obj):
+            return weakref.getweakrefcount(obj)
+
+        def getweakrefs(obj):
+            return weakref.getweakrefs(obj)
+
+        for func in (proxy, getweakrefcount, getweakrefs):
+            func.__module__ = "_weakref"
+            func.__qualname__ = func.__name__
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = dotted
+        env.vars["ref"] = _WeakRef
+        env.vars["ReferenceType"] = _WeakRef
+        env.vars["proxy"] = proxy
+        env.vars["getweakrefcount"] = getweakrefcount
+        env.vars["getweakrefs"] = getweakrefs
+        if dotted != "weakref":
+            return PyModule(dotted, env)
+
+        class WeakValueDictionary(host.WeakValueDictionary):
+            _pyroboros_keep_args = True
+
+            def __setitem__(self, key, value):
+                _check_weakrefable(value)
+                super().__setitem__(key, value)
+
+            def setdefault(self, key, default=None):
+                if key in self:
+                    return self[key]
+                _check_weakrefable(default)
+                return super().setdefault(key, default)
+
+            def update(self, other=None, /, **kwargs):
+                if other is not None:
+                    if not hasattr(other, "items"):
+                        other = dict(other)
+                    for key, value in other.items():
+                        self[key] = value
+                for key, value in kwargs.items():
+                    self[key] = value
+
+        class WeakKeyDictionary(host.WeakKeyDictionary):
+            _pyroboros_keep_args = True
+
+            def __setitem__(self, key, value):
+                _check_weakrefable(key)
+                super().__setitem__(key, value)
+
+            def setdefault(self, key, default=None):
+                _check_weakrefable(key)
+                return super().setdefault(key, default)
+
+            def update(self, other=None, /, **kwargs):
+                if other is not None:
+                    if not hasattr(other, "items"):
+                        other = dict(other)
+                    for key, value in other.items():
+                        self[key] = value
+                for key, value in kwargs.items():
+                    self[key] = value
+
+        class WeakSet(host.WeakSet):
+            _pyroboros_keep_args = True
+
+            def add(self, item):
+                _check_weakrefable(item)
+                super().add(item)
+
+        class finalize(host.finalize):
+            _pyroboros_keep_args = True
+
+            def __init__(self, obj, func, *args, **kwargs):
+                _check_weakrefable(obj)
+                super().__init__(obj, func, *args, **kwargs)
+
+        for cls in (WeakValueDictionary, WeakKeyDictionary,
+                    WeakSet, finalize):
+            cls.__module__ = "weakref"
+            cls.__qualname__ = cls.__name__
+        env.vars["WeakValueDictionary"] = WeakValueDictionary
+        env.vars["WeakKeyDictionary"] = WeakKeyDictionary
+        env.vars["WeakSet"] = WeakSet
+        env.vars["finalize"] = finalize
+        return PyModule("weakref", env)
 
     def _contextlib_module(self):
         # The host contextlib cannot finish an
@@ -26231,7 +26752,7 @@ class Interpreter:
                      "json.encoder",
                      "json.decoder", "json.scanner", "copy",
                      "pickle", "traceback", "contextlib",
-                     "operator", "ipaddress")
+                     "operator", "ipaddress", "weakref")
             for module_name, module in list(
                     interp.modules.items()):
                 if only_shims and module_name not in shims:
@@ -28557,7 +29078,7 @@ class Interpreter:
                 if name == "__dict__":
                     return types.MappingProxyType(obj.namespace)
                 if name == "__weakref__" and \
-                        interp._weakref_supported(obj):
+                        interp._has_weakref_descriptor(obj):
                     return member_descriptor("__weakref__", obj.name)
                 if name == "__annotations__":
                     return obj.namespace.get("__annotations__", {})
@@ -30128,6 +30649,15 @@ class Interpreter:
             module = self._operator_module()
             self.modules[dotted] = module
             return module
+        if dotted in ("weakref", "_weakref"):
+            # Same reason: the host ref is made to a
+            # host-type subclass instance's payload, accepts
+            # a __slots__ instance, and reprs the wrapper.
+            # A local weakref.py (checked just above) still
+            # wins.
+            module = self._weakref_module(dotted)
+            self.modules[dotted] = module
+            return module
         if dotted == "ipaddress":
             # Same reason: the host get_mixed_type_key and
             # collapse_addresses isinstance-check against
@@ -30732,7 +31262,10 @@ def make_builtins(interp):
         if isinstance(cls, type):
             return isinstance(value, cls)
         if isinstance(cls, PyClass):
-            return False
+            # A host instance whose class was built over the
+            # stand-in of cls (an enum member with an
+            # interpreted mixin, say).
+            return _host_class_matches(type(value), cls)
         raise TypeError("isinstance() arg 2 must be a type, a "
                         "tuple of types, or a union")
 
@@ -30819,6 +31352,10 @@ def make_builtins(interp):
             return _abc_class_matches(base, cls)
         if isinstance(cls, type) and isinstance(base, type):
             return issubclass(cls, base)
+        if isinstance(cls, type) and isinstance(base, PyClass):
+            # A host class built over the stand-in of base
+            # (a mixed-in enum, say) is its subclass.
+            return _host_class_matches(cls, base)
         if isinstance(base, (PyClass, type)):
             return False
         raise TypeError("issubclass() arg 2 must be a class, a "

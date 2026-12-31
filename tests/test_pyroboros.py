@@ -9940,6 +9940,273 @@ try:
 except TypeError as exc:
     print("TypeError", exc)
 """,
+    """
+import enum, json, pickle, copy
+class Status(str, enum.Enum):
+    OK = "ok"
+    NO = "no"
+print(Status.OK, repr(Status.OK), Status.OK.value,
+      isinstance(Status.OK, str), Status.OK.upper(),
+      Status.OK + "!", list(Status), Status("ok"),
+      Status["NO"], type(Status.OK).__name__)
+print(json.dumps(Status.OK), format(Status.OK),
+      f"{Status.OK:>10}", pickle.loads(pickle.dumps(Status.OK))
+      is Status.OK, copy.copy(Status.OK) is Status.OK)
+class M(int, enum.Enum):
+    A = 5
+class Point(tuple, enum.Enum):
+    A = (1, 2)
+class B(bytes, enum.Enum):
+    A = b"x"
+class F(float, enum.Enum):
+    A = 1.5
+print(M.A, M.A + 1, isinstance(M.A, int), Point.A,
+      Point.A.value, tuple(Point.A), B.A, B.A + b"y",
+      F.A, F.A + 1)
+""",
+    """
+import enum
+class Mixin:
+    def label(self):
+        return "L" + str(self.value)
+    @property
+    def doubled(self):
+        return self.value * 2
+    @classmethod
+    def names(cls):
+        return [member.name for member in cls]
+    @staticmethod
+    def hello():
+        return "hello"
+class C(Mixin, enum.Enum):
+    A = 3
+    def extra(self):
+        return "ex" + self.name
+print(C.A, C.A.label(), C.A.doubled, C.names(),
+      C.A.hello(), C.A.extra(), isinstance(C.A, Mixin),
+      isinstance(C.A, C), issubclass(C, Mixin),
+      C.__bases__[0] is Mixin)
+class MyStr(str):
+    def shout(self):
+        return self.upper() + "!"
+class S(MyStr, enum.Enum):
+    A = "a"
+print(S.A, S.A.shout(), type(S.A.value).__name__,
+      S._member_type_ is MyStr)
+class Base:
+    def who(self):
+        return "base"
+class Mid(Base):
+    def who(self):
+        return "mid>" + super().who()
+class D(Mid, enum.Enum):
+    A = 1
+print(D.A.who(), isinstance(D.A, Base))
+""",
+    """
+import enum, dataclasses
+class P(tuple, enum.Enum):
+    def __new__(cls, pair):
+        obj = tuple.__new__(cls, pair)
+        obj.x = pair[0]
+        obj.y = pair[1]
+        return obj
+    A = (1, 2)
+print(P.A, P.A.x, P.A.y, tuple(P.A), P.A.value)
+class NewMixin:
+    def __new__(cls, a, b):
+        obj = object.__new__(cls)
+        obj.a = a
+        obj.b = b
+        return obj
+class E(NewMixin, enum.Enum):
+    A = (1, 2)
+print(E.A, E.A.a, E.A.b, type(E.A.value).__name__)
+class InitMixin:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+class F(InitMixin, enum.Enum):
+    A = (1, 2)
+print(F.A.a, F.A.b, F.A.value)
+@dataclasses.dataclass
+class PointMixin:
+    x: int
+    y: int
+class Q(PointMixin, enum.Enum):
+    A = (1, 2)
+print(Q.A, Q.A.x, Q.A.y, Q.A.value,
+      Q.A.value == PointMixin(1, 2))
+""",
+    """
+import enum
+class Mixin:
+    def label(self):
+        return "L" + str(self.value)
+class MF(Mixin, enum.Flag):
+    A = enum.auto()
+    B = enum.auto()
+print(MF.A, MF.A.value, MF.A | MF.B, (MF.A | MF.B).value,
+      list(MF.A | MF.B))
+class SF(str, enum.Flag):
+    A = "a"
+print(SF.A, SF.A.value)
+@enum.unique
+class U(str, enum.Enum):
+    A = "a"
+    B = "b"
+print(list(U))
+class WithMissing(str, enum.Enum):
+    A = "a"
+    @classmethod
+    def _missing_(cls, value):
+        return cls.A
+print(WithMissing("zzz"))
+try:
+    class Sub(U):
+        pass
+except TypeError as exc:
+    print("TypeError", exc)
+F = enum.Enum("F", {"X": "x"}, type=str)
+print(F.X, F.X.upper())
+G = enum.Enum("G", {"A": 1}, type=Mixin)
+print(G.A, G.A.label())
+""",
+    """
+from abc import ABC, abstractmethod
+class Mixin:
+    def label(self):
+        return "L"
+class C(Mixin, ABC):
+    @abstractmethod
+    def go(self):
+        pass
+class D(C):
+    def go(self):
+        return "go"
+print(D().label(), D().go(), isinstance(D(), Mixin),
+      isinstance(D(), ABC), issubclass(D, Mixin))
+try:
+    C()
+except TypeError as exc:
+    print("TypeError", exc)
+""",
+    """
+import weakref
+class E:
+    __slots__ = ("x",)
+class E2:
+    __slots__ = ()
+class G(int):
+    pass
+for obj in (E(), E2(), G(3)):
+    try:
+        weakref.ref(obj)
+    except TypeError as exc:
+        print("TypeError", exc)
+class D(list):
+    pass
+class H(str):
+    pass
+d = D([1])
+h = H("a")
+print(weakref.ref(d)() is d, weakref.ref(h)() is h,
+      "__weakref__" in dir(d), "__weakref__" in dir(E()))
+class C:
+    pass
+c = C()
+r = weakref.ref(c)
+print(r() is c, "PyInstance" in repr(r), "'C'" in repr(r),
+      weakref.getweakrefcount(c), c.__weakref__ is r,
+      type(r).__name__, isinstance(r, weakref.ref))
+class S:
+    __slots__ = ("__weakref__",)
+s = S()
+print(weakref.ref(s)() is s)
+""",
+    """
+import weakref, gc, collections, datetime
+class MyOD(collections.OrderedDict):
+    pass
+class MySet(set):
+    pass
+class MyCounter(collections.Counter):
+    pass
+class MyDate(datetime.date):
+    pass
+for obj in (MyOD(), MySet([1]), MyCounter(), MyDate(2020, 1, 1)):
+    r = weakref.ref(obj)
+    print(type(obj).__name__, r() is obj,
+          "__weakref__" in dir(obj))
+class E:
+    __slots__ = ("x",)
+class D(list):
+    def total(self):
+        return sum(self)
+for label, make in [
+        ("wvd", lambda: weakref.WeakValueDictionary(a=E())),
+        ("wkd", lambda: weakref.WeakKeyDictionary({E(): 1})),
+        ("ws", lambda: weakref.WeakSet([E()])),
+        ("finalize", lambda: weakref.finalize(E(), print)),
+        ("proxy", lambda: weakref.proxy(E()))]:
+    try:
+        make()
+    except TypeError as exc:
+        print(label, "TypeError", exc)
+d = D([1, 2])
+wvd = weakref.WeakValueDictionary()
+wvd["d"] = d
+print(wvd["d"] is d, weakref.proxy(d).total())
+seen = []
+class F:
+    pass
+obj = F()
+r = weakref.ref(obj, lambda ref: seen.append(ref() is None))
+del obj
+gc.collect()
+print(seen, r(), "dead" in repr(r))
+""",
+    """
+import string, re
+class MyTemplate(string.Template):
+    delimiter = "%"
+print(MyTemplate("hi %name").substitute(name="x"))
+class T2(string.Template):
+    idpattern = "[a-z]+"
+print(T2("hi $name123").safe_substitute(name="x"))
+class T3(string.Template):
+    braceidpattern = "[a-z]+"
+print(T3("hi ${name}123").safe_substitute(name="x"))
+class T4(string.Template):
+    flags = re.IGNORECASE
+print(T4("hi $NAME").substitute(NAME="x"))
+class T5(MyTemplate):
+    pass
+class T6(MyTemplate):
+    delimiter = "@"
+print(T5("hi %name").substitute(name="y"),
+      T6("hi @name").substitute(name="z"),
+      string.Template("hi $name").substitute(name="w"))
+class WithPattern(string.Template):
+    pattern = r"\\$(?P<named>[a-z]+)"
+print(WithPattern("hi $name").substitute(name="v"))
+T7 = type("T7", (string.Template,), {"delimiter": "%"})
+print(T7("hi %name").substitute(name="u"))
+""",
+    """
+import string
+class MyTemplate(string.Template):
+    delimiter = "%"
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        cls.tag = "tagged"
+class Sub(MyTemplate):
+    pass
+class SubAt(MyTemplate):
+    delimiter = "@"
+print(Sub("hi %name").substitute(name="x"), Sub.tag,
+      SubAt("hi @name").substitute(name="y"), SubAt.tag)
+""",
 ]
 
 
