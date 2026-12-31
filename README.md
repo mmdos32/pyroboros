@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.51.0
+## What works in v0.52.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -987,6 +987,43 @@ python3 pyroboros.py examples/demo.py
   wrapper now retries with the payload, as bound host
   methods already did on `TypeError`).
 
+
+- `unittest` and `doctest`, implemented in Pyroboros itself
+  (the host loader/finder cannot see interpreted test
+  classes or docstrings, so both silently ran zero
+  tests): `TestCase` discovery from a class, module,
+  name, `unittest.main()` (including `-k`) and
+  `discover()` over a directory tree (test modules are
+  imported through the interpreter, broken imports
+  become error tests, `load_tests` is honoured),
+  `setUp`/`tearDown`, `setUpClass`/`tearDownClass`,
+  `setUpModule`/`tearDownModule`, cleanups and class
+  cleanups, `subTest`, skip/`expectedFailure` on methods
+  and classes, custom `failureException` and `SkipTest`
+  subclasses classified as failures/skips (not errors),
+  `assertRaises`/`assertRaisesRegex` and
+  `assertWarns`/`assertWarnsRegex` with interpreted
+  exception/warning classes, `IsolatedAsyncioTestCase`
+  with awaited `asyncSetUp`/`asyncTearDown`,
+  `FunctionTestCase`, `TestSuite` composition, and
+  result tracebacks with interpreted frames only.
+  `unittest.mock` patching resolves its target through
+  the interpreter (`patch('__main__.compute')`,
+  `patch.object`, `patch.multiple`), and `spec`/
+  `spec_set`/`autospec` accept interpreted classes,
+  instances and functions (`isinstance(mock, Greeter)`
+  included). `doctest.testmod()` (on `__main__` or an
+  imported local module, `__test__` included),
+  `testfile()`, `DocTestSuite`/`DocFileSuite`,
+  `run_docstring_examples()` and `DocTestFinder` find
+  module/class/method/property docstrings with
+  CPython's filename and line numbers, and examples run
+  through the interpreter in the test's globals with
+  single-mode echo, `ELLIPSIS`/`NORMALIZE_WHITESPACE`/
+  `SKIP`/`IGNORE_EXCEPTION_DETAIL`/`FAIL_FAST` and
+  expected-exception matching; `DebugRunner` raises
+  `DocTestFailure`/`UnexpectedException` like CPython.
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1020,7 +1057,12 @@ python3 pyroboros.py examples/demo.py
   nested self-hosting level an `HTMLParser` subclass's
   handler overrides are not dispatched, though
   `EmailMessage` subclassing and the `os.environ`/
-  ElementTree/email subclass values work there).
+  ElementTree/email subclass values work there;
+  doctest's unexpected-exception traceback shows the
+  example frame instead of CPython's `doctest.py` exec
+  frame, `doctest.debug`/`debug_src` still use the host
+  debugger, and mock `autospec` of an interpreted class
+  does not enforce its methods' signatures).
   PEP 695 type parameters/aliases are implemented in Pyroboros
   itself (the host `typing` objects evaluate eagerly);
   `isinstance` and `typing.get_origin`/`get_args` recognise
@@ -1029,7 +1071,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-518 differential tests: every snippet must print exactly what CPython
+530 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

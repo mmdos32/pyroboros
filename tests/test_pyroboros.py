@@ -10686,6 +10686,400 @@ for proto in range(6):
           type(pickle.loads(pickle.dumps(
               policy, protocol=proto))).__name__)
 """,
+    """
+import unittest, io
+def setUpModule(): print('setUpModule')
+def tearDownModule(): print('tearDownModule')
+class T(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        print('setUpClass')
+        cls.addClassCleanup(lambda: print('class cleanup'))
+    @classmethod
+    def tearDownClass(cls): print('tearDownClass')
+    def setUp(self):
+        print('setup')
+        self.addCleanup(lambda: print('cleanup'))
+    def tearDown(self): print('teardown')
+    def test_a(self):
+        self.assertEqual(1, 1)
+        with self.subTest(i=1):
+            self.assertTrue(True)
+        print('a body')
+    def test_b(self): self.assertEqual(1, 2, 'one is not two')
+    def test_c(self): raise RuntimeError('boom')
+    @unittest.skip('later')
+    def test_d(self): print('never')
+    @unittest.expectedFailure
+    def test_e(self): self.fail('expected')
+    @unittest.expectedFailure
+    def test_f(self): pass
+    def test_g(self):
+        with self.subTest(x=1):
+            self.assertEqual(1, 2)
+        print('g end')
+loader = unittest.TestLoader()
+suite = loader.loadTestsFromTestCase(T)
+print('count', suite.countTestCases())
+stream = io.StringIO()
+result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+print('run', result.testsRun, len(result.failures),
+      len(result.errors), len(result.skipped),
+      len(result.expectedFailures),
+      len(result.unexpectedSuccesses), result.wasSuccessful())
+for line in stream.getvalue().splitlines():
+    if '...' in line or line.startswith(('FAIL:', 'ERROR:',
+                                         'UNEXPECTED')):
+        print(line)
+for test, tb in result.failures + result.errors:
+    print(test.id(), tb.strip().splitlines()[-1])
+""",
+    """
+import unittest, warnings
+class MyFail(AssertionError): pass
+class MySkip(unittest.SkipTest): pass
+class MyError(Exception): pass
+class MyWarn(UserWarning): pass
+class T(unittest.TestCase):
+    failureException = MyFail
+    def test_assert(self): self.assertEqual(1, 2)
+    def test_manual(self): raise MyFail('manual')
+    def test_skip(self): raise MySkip('custom skip')
+    def test_raises(self):
+        with self.assertRaises(MyError) as cm:
+            raise MyError('hi')
+        print('caught', str(cm.exception))
+        with self.assertRaisesRegex(MyError, 'h.'):
+            raise MyError('hi')
+    def test_warns(self):
+        with self.assertWarns(MyWarn):
+            warnings.warn('careful', MyWarn)
+        with self.assertWarnsRegex(MyWarn, 'care'):
+            warnings.warn('careful', MyWarn)
+    @unittest.expectedFailure
+    def test_xfail(self): self.assertEqual(1, 2)
+@unittest.skip('class skip')
+class S(unittest.TestCase):
+    def test_x(self): print('never x')
+@unittest.expectedFailure
+class X(unittest.TestCase):
+    def test_y(self): self.fail('xfail class')
+    def test_z(self): pass
+loader = unittest.TestLoader()
+for cls in (T, S, X):
+    result = unittest.TestResult()
+    loader.loadTestsFromTestCase(cls).run(result)
+    print(cls.__name__, result.testsRun,
+          len(result.failures), len(result.errors),
+          [reason for _test, reason in result.skipped],
+          len(result.expectedFailures),
+          len(result.unexpectedSuccesses))
+""",
+    """
+import unittest, io, sys
+class T(unittest.TestCase):
+    def test_a(self): print('body a')
+    def test_b(self): self.assertEqual(1, 2)
+loader = unittest.TestLoader()
+print('module', loader.loadTestsFromModule(
+    sys.modules['__main__']).countTestCases())
+print('name', loader.loadTestsFromName(
+    'T.test_a', sys.modules['__main__']).countTestCases())
+print('name2', loader.loadTestsFromName(
+    'T', sys.modules['__main__']).countTestCases())
+bad = loader.loadTestsFromName(
+    'NoSuch', sys.modules['__main__'])
+result = unittest.TestResult()
+bad.run(result)
+print('bad', result.testsRun, len(result.errors),
+      result.errors[0][1].strip().splitlines()[-1])
+prog = unittest.main(
+    argv=['prog', 'T.test_a'], exit=False,
+    testRunner=unittest.TextTestRunner(stream=io.StringIO()))
+print('main', prog.result.testsRun,
+      prog.result.wasSuccessful())
+prog = unittest.main(
+    argv=['prog', '-k', 'test_a'], exit=False,
+    testRunner=unittest.TextTestRunner(stream=io.StringIO()))
+print('main k', prog.result.testsRun)
+""",
+    """
+import unittest, asyncio
+class A(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await asyncio.sleep(0)
+        print('async setup')
+    async def test_async(self):
+        await asyncio.sleep(0)
+        self.assertEqual(1, 1)
+        print('async body')
+    async def test_async_fail(self):
+        await asyncio.sleep(0)
+        self.assertEqual(1, 2)
+    async def asyncTearDown(self):
+        await asyncio.sleep(0)
+        print('async teardown')
+loader = unittest.TestLoader()
+result = unittest.TestResult()
+loader.loadTestsFromTestCase(A).run(result)
+print('async', result.testsRun, len(result.failures),
+      len(result.errors))
+def check(): print('function body')
+case = unittest.FunctionTestCase(
+    check, setUp=lambda: print('ftc setup'),
+    tearDown=lambda: print('ftc teardown'))
+suite = unittest.TestSuite()
+suite.addTest(case)
+suite.addTests([unittest.FunctionTestCase(check)])
+print('suite count', suite.countTestCases())
+result = unittest.TestResult()
+suite.run(result)
+print('ftc', result.testsRun, result.wasSuccessful())
+""",
+    """
+import unittest, tempfile, os
+with tempfile.TemporaryDirectory() as tmp:
+    with open(os.path.join(tmp, 'test_alpha.py'), 'w') as f:
+        f.write('import unittest\\n'
+                'class Alpha(unittest.TestCase):\\n'
+                '    def test_a(self): pass\\n'
+                '    def test_b(self):'
+                ' self.assertEqual(1, 2)\\n')
+    with open(os.path.join(tmp, 'test_broken.py'), 'w') as f:
+        f.write("raise RuntimeError('import boom')\\n")
+    os.mkdir(os.path.join(tmp, 'pkg'))
+    with open(os.path.join(tmp, 'pkg', '__init__.py'),
+              'w') as f:
+        f.write('')
+    with open(os.path.join(tmp, 'pkg', 'test_beta.py'),
+              'w') as f:
+        f.write('import unittest\\n'
+                'class Beta(unittest.TestCase):\\n'
+                '    def test_c(self): pass\\n')
+    loader = unittest.TestLoader()
+    suite = loader.discover(tmp)
+    print('discover', suite.countTestCases())
+    result = unittest.TestResult()
+    suite.run(result)
+    print('run', result.testsRun, len(result.failures),
+          len(result.errors), len(loader.errors))
+    for _test, tb in result.errors:
+        print('err', tb.strip().splitlines()[-1])
+""",
+    """
+from unittest import mock
+class Greeter:
+    def greet(self, name='x'):
+        return 'hi ' + name
+m = mock.MagicMock(spec=Greeter)
+print('spec', hasattr(m, 'greet'), hasattr(m, 'nope'))
+m.greet.return_value = 'yo'
+print(m.greet(), isinstance(m, Greeter))
+def compute(): return 1
+with mock.patch('__main__.compute', return_value=7):
+    print('patched', compute())
+print('restored', compute())
+with mock.patch.object(Greeter, 'greet',
+                       return_value='patched') as p:
+    print(Greeter().greet(), p.called)
+print(Greeter().greet())
+with mock.patch.multiple('__main__', compute=mock.DEFAULT):
+    print('multiple', type(compute()).__name__)
+print('multiple restored', compute())
+auto = mock.create_autospec(compute)
+print('autospec', type(auto()).__name__)
+try:
+    auto(1, 2)
+except TypeError as e:
+    print('autospec TypeError')
+with mock.patch('__main__.compute', autospec=True) as p:
+    print('patch autospec', type(p()).__name__)
+""",
+    '''
+"""Module docs.
+
+>>> 1 + 1
+2
+>>> x = 5
+>>> x * 2
+10
+"""
+import doctest, sys, io, contextlib
+def add(a, b):
+    """Add.
+
+    >>> add(2, 3)
+    5
+    >>> add(2, 2)
+    5
+    """
+    return a + b
+class Greeter:
+    """Greeter.
+
+    >>> Greeter().greet()
+    'hi'
+    """
+    def greet(self):
+        """Greet.
+
+        >>> Greeter().greet()
+        'hi'
+        """
+        return 'hi'
+__test__ = {'extra': '>>> 3 * 3\\n9\\n'}
+with contextlib.redirect_stdout(io.StringIO()):
+    first = doctest.testmod(verbose=False, report=False)
+    second = doctest.testmod(sys.modules['__main__'],
+                             verbose=False, report=False)
+print(first)
+print(second)
+tests = doctest.DocTestFinder().find(sys.modules['__main__'])
+print([(t.name, len(t.examples), t.lineno) for t in tests])
+''',
+    """
+import doctest
+def f():
+    '''
+    >>> list(range(3))  # doctest: +ELLIPSIS
+    [0, ..., 2]
+    >>> 1 / 0
+    Traceback (most recent call last):
+    ...
+    ZeroDivisionError: division by zero
+    >>> raise KeyError('k')  # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+    ...
+    KeyError: 'other'
+    >>> print('skipped')  # doctest: +SKIP
+    never
+    >>> y
+    42
+    '''
+print(doctest.testmod(verbose=False, report=False,
+                      extraglobs={'y': 42}))
+test = doctest.DocTestParser().get_doctest(
+    '>>> 1\\n2\\n', {}, 'foo', 'foo.py', 0)
+try:
+    doctest.DebugRunner(verbose=False).run(test)
+except doctest.DocTestFailure as e:
+    print('debug failure', e.example.want.strip(),
+          e.got.strip())
+test = doctest.DocTestParser().get_doctest(
+    ">>> raise KeyError('k')\\n", {}, 'foo', 'foo.py', 0)
+try:
+    doctest.DebugRunner(verbose=False).run(test)
+except doctest.UnexpectedException as e:
+    print('debug unexpected', type(e.exc_info[1]).__name__)
+""",
+    """
+import doctest, unittest, tempfile, os, sys, io, contextlib
+def add(a, b):
+    '''
+    >>> add(2, 3)
+    5
+    '''
+    return a + b
+suite = doctest.DocTestSuite(sys.modules['__main__'])
+print('suite', suite.countTestCases(),
+      [case.id() for case in suite])
+result = unittest.TestResult()
+suite.run(result)
+print('suite run', result.testsRun, result.wasSuccessful())
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, 'examples.txt')
+    with open(path, 'w') as handle:
+        handle.write('>>> 2 + 2\\n4\\n'
+                     '>>> print("hello   world")\\n'
+                     'hello world\\n')
+    with contextlib.redirect_stdout(io.StringIO()):
+        first = doctest.testfile(
+            path, module_relative=False, verbose=False,
+            report=False)
+        second = doctest.testfile(
+            path, module_relative=False, verbose=False,
+            report=False,
+            optionflags=doctest.NORMALIZE_WHITESPACE)
+    print(first)
+    print(second)
+    fsuite = doctest.DocFileSuite(
+        path, module_relative=False,
+        optionflags=doctest.NORMALIZE_WHITESPACE)
+    print('file suite', fsuite.countTestCases())
+    fresult = unittest.TestResult()
+    fsuite.run(fresult)
+    print('file run', fresult.testsRun,
+          fresult.wasSuccessful())
+""",
+    """
+import doctest, io, contextlib
+def add(a, b):
+    '''
+    >>> add(2, 3)
+    5
+    >>> add(2, 2)
+    5
+    '''
+    return a + b
+buffer = io.StringIO()
+with contextlib.redirect_stdout(buffer):
+    doctest.run_docstring_examples(
+        add, {'add': add}, verbose=True, name='add')
+for line in buffer.getvalue().splitlines():
+    if line.startswith('File '):
+        print('File ...' + line[line.index(','):])
+    else:
+        print(line)
+""",
+    """
+import unittest, contextlib
+events = []
+def load_tests(loader, tests, pattern):
+    print('load_tests', tests.countTestCases(), pattern)
+    suite = unittest.TestSuite()
+    suite.addTest(unittest.FunctionTestCase(
+        lambda: events.append('ran')))
+    return suite
+class T(unittest.TestCase):
+    def test_a(self): pass
+loader = unittest.TestLoader()
+import sys
+suite = loader.loadTestsFromModule(sys.modules['__main__'])
+print('count', suite.countTestCases())
+result = unittest.TestResult()
+suite.run(result)
+print('run', result.testsRun, events)
+class C(unittest.TestCase):
+    def test_context(self):
+        cm = self.enterContext(
+            contextlib.closing(
+                type('R', (), {
+                    'close': lambda self: events.append(
+                        'closed')})()))
+        print('inside')
+result = unittest.TestResult()
+loader.loadTestsFromTestCase(C).run(result)
+print('context', result.testsRun, events)
+""",
+    """
+import unittest
+from unittest import mock
+class Service:
+    def fetch(self, key, default=None):
+        return default
+with mock.patch('__main__.Service', autospec=True) as cls:
+    print('autospec class', hasattr(cls, 'fetch'),
+          hasattr(cls, 'nope'))
+with mock.patch('__main__.Service', spec=True) as cls:
+    print('spec class', hasattr(cls, 'fetch'),
+          hasattr(cls, 'nope'))
+m = mock.Mock(spec=['a', 'b'])
+print('list spec', hasattr(m, 'a'), hasattr(m, 'c'))
+m2 = mock.MagicMock()
+m2.configure_mock(**{'method.return_value': 3})
+print(m2.method())
+print(mock.call(1, x=2), mock.ANY == 5)
+""",
 ]
 
 

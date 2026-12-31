@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.51.0"
+VERSION = "0.52.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -9039,7 +9039,8 @@ class PyClass:
                     "metaclasses of all its bases")
             if isinstance(base, type) and \
                     not isinstance(base, PyClass) and \
-                    not base.__flags__ & (1 << 10):
+                    not getattr(base, "__flags__", 1 << 10) \
+                    & (1 << 10):
                 # Py_TPFLAGS_BASETYPE unset: bool, range, ...
                 raise TypeError(
                     "type %r is not an acceptable base type"
@@ -9167,8 +9168,8 @@ class PyClass:
                 "__repr__": _plain_payload_repr,
                 "__str__": _plain_payload_str,
             }
-            self._payload_class = _host_builtins.type(
-                self.name, (host_base,), namespace)
+            self._payload_class = _plain_payload_metaclass(
+                host_base)(self.name, (host_base,), namespace)
             def cleanup(_ref, key=id(self._payload_class)):
                 _PLAIN_PAYLOAD_CLASSES.pop(key, None)
             try:
@@ -9419,6 +9420,29 @@ class PyClass:
     @property
     def __mro__(self):
         return tuple(self._full_mro)
+
+    def __dir__(self):
+        # Host dir() on the class (unittest's loader looking
+        # for test methods, mock's spec, doctest's finder):
+        # the same names interpreted dir() answers, instead
+        # of this wrapper's own fields, which hid every
+        # interpreted method from host library code.
+        interp = _find_interp(self)
+        if interp is not None:
+            try:
+                return interp._dir_names(self)
+            except _Raise as exc:
+                _raise_for_host(exc)
+        names = set(_OBJECT_DIR)
+        for cls in self._full_mro:
+            if isinstance(cls, PyClass):
+                names.update(cls.namespace.keys())
+                names.update(cls.own_slots)
+            elif isinstance(cls, type):
+                names.update(cls.__dict__.keys())
+        names.discard("__qualname__")
+        return sorted(name for name in names
+                      if not name.startswith("_pyroboros_"))
 
     def __repr__(self):
         module = self.namespace.get("__module__", "__main__")
@@ -10382,6 +10406,32 @@ def _plain_payload_owner(payload):
     return entry[1]()
 
 
+def _pyro_class_of(value):
+    """The interpreted class a host value stands for, or
+    None.  Read from the class/instance dicts directly:
+    a Mock answers any attribute with a child mock, so a
+    plain _pyro_class_of(value) made
+    type(mock) a child mock instead of MagicMock."""
+    for cls in type(value).__mro__:
+        if "_pyroboros_class" in cls.__dict__:
+            return cls.__dict__["_pyroboros_class"]
+    namespace = getattr(value, "__dict__", None)
+    if isinstance(namespace, dict):
+        return namespace.get("_pyroboros_class")
+    return None
+
+
+def _declared_class(value):
+    """value.__class__ as CPython isinstance sees it: a
+    Mock with a spec reports the spec class there while
+    type(mock) stays MagicMock, so isinstance(mock,
+    Greeter) is true through the stand-in."""
+    try:
+        return object.__getattribute__(value, "__class__")
+    except Exception:
+        return type(value)
+
+
 def _wrap_plain_payload(payload):
     """The interpreted instance for a plain host base's
     payload -- the registered owner, or a new instance
@@ -10452,7 +10502,19 @@ def _plain_payload_getattribute(payload, name):
                 value is not _MISSING and
                 _is_host_data_descriptor(value)):
             return object.__getattribute__(payload, name)
-        return _host_get_attr(owner, name)
+        result = _host_get_attr(owner, name)
+        if name == "failureException" and \
+                isinstance(result, PyClass):
+            # unittest's assert* methods raise
+            # self.failureException(msg) from host code,
+            # which cannot raise an interpreted instance;
+            # the stand-in is a real host subclass of the
+            # same bases, so the failure travels as that
+            # exception (and except MyFailure in interpreted
+            # code still matches it).  Interpreted access
+            # to T.failureException keeps the class itself.
+            return _host_standin(result)
+        return result
     try:
         return object.__getattribute__(payload, name)
     except AttributeError:
@@ -10504,6 +10566,100 @@ def _plain_payload_str(payload):
         return owner.__str__()
     host_base = type(payload).__bases__[0]
     return host_base.__str__(payload)
+
+
+def _plain_payload_class_owner(payload_class):
+    """The interpreted class a plain payload class stands
+    for, or None."""
+    entry = _PLAIN_PAYLOAD_CLASSES.get(id(payload_class))
+    if entry is None or entry[0]() is not payload_class:
+        return None
+    return entry[1]()
+
+
+_PLAIN_PAYLOAD_METACLASSES = {}
+
+
+def _plain_payload_metaclass(host_base):
+    """The metaclass for a plain payload class: class-level
+    attribute access on the payload class delegates to the
+    interpreted subclass, the way instance access already
+    does.  Host library code reaching the class itself --
+    unittest's suite calling setUpClass/tearDownClass and
+    reading __unittest_skip__/failureException on
+    type(test), a library setting a class attribute the
+    interpreted program then reads -- otherwise saw only
+    the host base's own attributes, so an interpreted
+    setUpClass override never ran and a class-level skip
+    was invisible.  Cached per host metaclass, which the
+    payload metaclass must subclass (ABCMeta and friends).
+    """
+    meta = type(host_base)
+    cached = _PLAIN_PAYLOAD_METACLASSES.get(meta)
+    if cached is not None:
+        return cached
+
+    class PlainPayloadMeta(meta):
+        def __getattribute__(cls, name):
+            if name.startswith("_pyro") or name in (
+                    "__dict__", "__weakref__"):
+                return super().__getattribute__(name)
+            pyclass = _plain_payload_class_owner(cls)
+            if pyclass is None:
+                return super().__getattribute__(name)
+            entry = _plain_payload_defining_entry(pyclass, name)
+            if isinstance(entry, PyClass):
+                interp = _find_interp(pyclass)
+                if interp is not None:
+                    try:
+                        return interp.get_attr(pyclass, name, None)
+                    except _Raise as exc:
+                        _raise_for_host(exc)
+                return pyclass.__getattr__(name)
+            return super().__getattribute__(name)
+
+        def __setattr__(cls, name, value):
+            pyclass = _plain_payload_class_owner(cls)
+            if pyclass is None or name.startswith("_pyro"):
+                super().__setattr__(name, value)
+                return
+            # The interpreted namespace is where interpreted
+            # code reads it back; the payload class dict
+            # mirrors it for host code inspecting __dict__.
+            pyclass.namespace[name] = value
+            _set_owner_class(value, pyclass)
+            try:
+                super().__setattr__(name, value)
+            except Exception:
+                pass
+
+        def __delattr__(cls, name):
+            pyclass = _plain_payload_class_owner(cls)
+            if pyclass is None or name.startswith("_pyro"):
+                super().__delattr__(name)
+                return
+            deleted = False
+            if name in pyclass.namespace:
+                del pyclass.namespace[name]
+                deleted = True
+            try:
+                super().__delattr__(name)
+                deleted = True
+            except AttributeError:
+                pass
+            if not deleted:
+                raise AttributeError(
+                    "type object %r has no attribute %r"
+                    % (pyclass.name, name))
+
+        def __dir__(cls):
+            pyclass = _plain_payload_class_owner(cls)
+            if pyclass is not None:
+                return pyclass.__dir__()
+            return super().__dir__()
+
+    _PLAIN_PAYLOAD_METACLASSES[meta] = PlainPayloadMeta
+    return PlainPayloadMeta
 
 
 # Payloads of the random shim's Random/SystemRandom, keyed
@@ -12147,11 +12303,78 @@ class PyInstance:
 
 class PyModule:
     def __init__(self, name, env):
-        self.name = name
-        self.env = env
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "env", env)
+
+    # Host attribute access (unittest's loader and doctest's
+    # finder walking a module, mock.patch resolving a target,
+    # library code reading module.__dict__/__file__): the
+    # module namespace itself, with a module-level
+    # __getattr__/__dir__ honoured like CPython.  The
+    # wrapper's own name/env fields stay reachable only
+    # through object.__getattribute__.
+    def __getattr__(self, name):
+        if name.startswith("_pyro"):
+            raise AttributeError(name)
+        try:
+            env = object.__getattribute__(self, "env")
+        except AttributeError:
+            raise AttributeError(name)
+        if name == "__dict__":
+            return env.vars
+        if name in env.vars:
+            return env.vars[name]
+        module_getattr = env.vars.get("__getattr__")
+        if module_getattr is not None:
+            if isinstance(module_getattr, PyFunction):
+                return _host_call(module_getattr.interp.call_value,
+                                  module_getattr, [name], {}, None)
+            return module_getattr(name)
+        raise AttributeError(
+            "module %r has no attribute %r"
+            % (object.__getattribute__(self, "name"), name))
+
+    def __setattr__(self, name, value):
+        env = object.__getattribute__(self, "env")
+        if name == "__dict__":
+            env.vars.clear()
+            env.vars.update(value)
+            return
+        env.vars[name] = value
+        if name == "__name__":
+            object.__setattr__(self, "name", value)
+
+    def __delattr__(self, name):
+        env = object.__getattribute__(self, "env")
+        if name in env.vars:
+            del env.vars[name]
+            return
+        raise AttributeError(
+            "module %r has no attribute %r"
+            % (object.__getattribute__(self, "name"), name))
+
+    def __dir__(self):
+        env = object.__getattribute__(self, "env")
+        custom = env.vars.get("__dir__")
+        if custom is not None:
+            if isinstance(custom, PyFunction):
+                result = _host_call(custom.interp.call_value,
+                                    custom, [], {}, None)
+                return sorted(custom.interp.iterate(result, None))
+            return sorted(custom())
+        return sorted(env.vars.keys())
 
     def __repr__(self):
-        return "<module '%s' (pyroboros)>" % self.name
+        env = object.__getattribute__(self, "env")
+        name = object.__getattribute__(self, "name")
+        filename = env.vars.get("__file__")
+        if filename:
+            return "<module %r from %r>" % (name, filename)
+        if "__path__" in env.vars:
+            return "<module %r (namespace)>" % (name,)
+        if name in sys.builtin_module_names:
+            return "<module %r (built-in)>" % (name,)
+        return "<module %r>" % (name,)
 
 
 class _PathParentsView(collections.abc.Sequence):
@@ -14553,14 +14776,20 @@ class Interpreter:
                 metaclass.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, PyClass):
             return value.cls.is_subclass_of(cls)
-        pyro_class = getattr(value, "_pyroboros_class", None)
+        pyro_class = _pyro_class_of(value)
         if pyro_class is not None and isinstance(cls, PyClass):
             return pyro_class.is_subclass_of(cls)
         if isinstance(cls, PyClass):
             # A host instance whose class was built over the
             # stand-in of cls (an enum member with an
-            # interpreted mixin, say).
-            return _host_class_matches(type(value), cls)
+            # interpreted mixin, say), or a Mock whose spec
+            # is cls (its __class__ is the stand-in).
+            declared = _declared_class(value)
+            if isinstance(declared, PyClass):
+                return declared.is_subclass_of(cls)
+            return _host_class_matches(type(value), cls) or \
+                (isinstance(declared, type) and
+                 _host_class_matches(declared, cls))
         if isinstance(value, PyInstance) and isinstance(cls, type):
             if cls is object:
                 return True
@@ -14825,7 +15054,7 @@ class Interpreter:
             # An interpreted group caught by the host group type.
             return exc_type is _HOST_BASE_EXCEPTION_GROUP or \
                 value.cls.is_subclass_of(EXCEPTION_GROUP_CLASS)
-        pyro_class = getattr(value, "_pyroboros_class", None)
+        pyro_class = _pyro_class_of(value)
         if pyro_class is not None and isinstance(exc_type, PyClass):
             return pyro_class.is_subclass_of(exc_type)
         if isinstance(exc_type, PyClass):
@@ -20785,6 +21014,21 @@ class Interpreter:
                 return owner
         return None
 
+    def _host_classmethod_bound(self, cls, owner, name):
+        """A host classmethod inherited by an interpreted
+        subclass, bound for calling.  A solid base binds to
+        the host type (Path.cwd builds cls()).  A plain base
+        binds to the payload class instead: it is a real
+        subclass whose class attribute access delegates to
+        the interpreted subclass, so a classmethod that
+        keeps per-subclass state (TestCase.addClassCleanup
+        and its _class_cleanups list) sees the subclass's
+        state, not the base's."""
+        if cls._plain_host_base:
+            return getattr(
+                cls._payload_class_for(cls._host_base), name)
+        return getattr(owner, name)
+
     def _get_attr_instance(self, obj, name, node):
         class_value = obj.cls.find(name)
         if isinstance(class_value, _Property):
@@ -20850,7 +21094,8 @@ class Interpreter:
                             raise _Raise(exc)
                     return self._preserving_result(
                         obj, name, result)
-                bound = getattr(owner, name)
+                bound = self._host_classmethod_bound(
+                    obj.cls, owner, name)
 
                 def classmethod_call(*args, **kwargs):
                     return self._wrap_payload_result(
@@ -21035,7 +21280,8 @@ class Interpreter:
                     # (the classmethod builds cls(), which
                     # the interpreted class cannot be for
                     # host code), wrap the result back.
-                    bound = getattr(owner, name)
+                    bound = self._host_classmethod_bound(
+                        obj, owner, name)
 
                     def classmethod_call(*args, **kwargs):
                         return self._wrap_payload_result(
@@ -21084,7 +21330,8 @@ class Interpreter:
                 if isinstance(raw, classmethod) or \
                         type(raw).__name__ == \
                         "classmethod_descriptor":
-                    bound = getattr(owner, name)
+                    bound = self._host_classmethod_bound(
+                        obj, owner, name)
 
                     def classmethod_call(*args, _bound=bound,
                                          **kwargs):
@@ -23361,7 +23608,7 @@ class Interpreter:
                 return _host_typing._UnionGenericAlias \
                     if _union_is_typing_style(value) \
                     else types.UnionType
-            pyro_class = getattr(value, "_pyroboros_class", None)
+            pyro_class = _pyro_class_of(value)
             if pyro_class is not None:
                 return pyro_class
             if _resolve_type(value) is not value:
@@ -31714,6 +31961,2927 @@ class Interpreter:
         return PyModule("traceback", env)
 
 
+    def _unittest_module(self):
+        # The host unittest cannot see interpreted test
+        # classes: its loader walks dir(testCaseClass) and
+        # dir(module) on the host side, where an interpreted
+        # class/module showed only the wrapper's fields, so
+        # loadTestsFromTestCase/loadTestsFromModule/main
+        # silently ran zero tests; a custom failureException
+        # or SkipTest subclass was classified as an error
+        # (the travelling wrapper is not a subclass of it),
+        # assertRaises(custom) rejected the class outright,
+        # class/module fixtures never ran (the suite looked
+        # them up on the payload class / in host sys.modules,
+        # where the interpreted module is not), an async
+        # test method was not recognised as a coroutine
+        # function, and result tracebacks leaked this file's
+        # own frames.  `import unittest` therefore returns
+        # the host module's own namespace with the loader,
+        # suite, result, runner, TestCase and main replaced
+        # by the implementations below, which follow
+        # CPython's logic but resolve interpreted classes,
+        # modules and exceptions through the interpreter.
+        # Everything else (SkipTest, installHandler, the
+        # assert* methods themselves, FunctionTestCase, ...)
+        # keeps its host identity.  A local unittest.py
+        # still wins (checked in import_module).
+        host = importlib.import_module("unittest")
+        host_case = importlib.import_module("unittest.case")
+        host_loader = importlib.import_module("unittest.loader")
+        host_suite = importlib.import_module("unittest.suite")
+        host_runner = importlib.import_module("unittest.runner")
+        host_result = importlib.import_module("unittest.result")
+        host_main = importlib.import_module("unittest.main")
+        host_async = importlib.import_module(
+            "unittest.async_case")
+        host_util = importlib.import_module("unittest.util")
+        interp = self
+
+        # -- interpreted-aware exception helpers ----------------
+
+        def unwrap_exc(value):
+            if isinstance(value, (_Raise, _PyroRaised)):
+                return value.value
+            return value
+
+        def exc_matches(value, cls):
+            """isinstance(value, cls) where either side may be
+            interpreted: a custom failureException/SkipTest
+            subclass instance, its host stand-in (what host
+            assert* code raises, see
+            _plain_payload_getattribute), or a plain host
+            exception."""
+            value = unwrap_exc(value)
+            if cls is None:
+                return False
+            if isinstance(cls, tuple):
+                return any(exc_matches(value, item)
+                           for item in cls)
+            original = _standin_original(cls) \
+                if isinstance(cls, type) else None
+            if original is not None:
+                if isinstance(value, PyInstance) and \
+                        value.cls.is_subclass_of(original):
+                    return True
+                return isinstance(value, cls)
+            if isinstance(cls, PyClass):
+                if isinstance(value, PyInstance):
+                    return value.cls.is_subclass_of(cls)
+                return _host_class_matches(type(value), cls)
+            if isinstance(cls, type):
+                if isinstance(value, PyInstance):
+                    return any(
+                        isinstance(klass, type) and
+                        issubclass(klass, cls)
+                        for klass in value.cls._full_mro)
+                return isinstance(value, cls)
+            return False
+
+        def is_exception_class(cls, base):
+            if isinstance(cls, tuple):
+                return bool(cls) and all(
+                    is_exception_class(item, base)
+                    for item in cls)
+            if isinstance(cls, PyClass):
+                return any(
+                    isinstance(klass, type) and
+                    issubclass(klass, base)
+                    for klass in cls._full_mro)
+            return isinstance(cls, type) and \
+                issubclass(cls, base)
+
+        def failure_exception_of(test):
+            cls = getattr(test, "failureException", None)
+            if cls is None:
+                subtest = getattr(test, "test_case", None)
+                if subtest is not None:
+                    cls = getattr(subtest,
+                                  "failureException", None)
+            return cls
+
+        def is_skip(value):
+            return exc_matches(value, host.SkipTest)
+
+        def is_failure(value, test):
+            return exc_matches(value,
+                               failure_exception_of(test))
+
+        def raise_failure(test_case, msg):
+            cls = failure_exception_of(test_case)
+            if isinstance(cls, PyClass):
+                instance = interp.call_value(
+                    cls, [msg], {}, None)
+                raise _PyroRaised(instance)
+            if isinstance(cls, type):
+                raise cls(msg)
+            raise AssertionError(msg)
+
+        def format_exc_info(result, err, test):
+            """TestResult._exc_info_to_string with interpreted
+            frames only: the host version formatted the host
+            traceback, which is this interpreter's own call
+            stack.  Host exceptions with no interpreted
+            frames (a host test class, a doctest failure)
+            keep the host formatting."""
+            exctype, value, tb = err
+            wrapper_frames = getattr(value, "pyro_frames", None)
+            value = unwrap_exc(value)
+            if not _is_exception_value(value):
+                return host_result.TestResult \
+                    ._exc_info_to_string(result, err, test)
+            entries = _traceback_entries(value) or wrapper_frames
+            if not entries and not isinstance(value, PyInstance):
+                return host_result.TestResult \
+                    ._exc_info_to_string(result, err, test)
+            entries = list(entries or [])
+            # Trim to the test/fixture frame, like CPython's
+            # _clean_tracebacks removing the runner and
+            # assert* frames: the snapshot starts at the
+            # module frame that called the runner.
+            names = {"setUp", "tearDown", "setUpClass",
+                     "tearDownClass", "setUpModule",
+                     "tearDownModule", "runTest", "asyncSetUp",
+                     "asyncTearDown"}
+            method_name = getattr(test, "_testMethodName", None)
+            if method_name:
+                names.add(method_name)
+            description = getattr(test, "description", None)
+            if description:
+                names.add(description.split(" ")[0])
+            for index, entry in enumerate(entries):
+                if entry[2] in names:
+                    entries = entries[index:]
+                    break
+            else:
+                while len(entries) > 1 and \
+                        entries[0][2] == "<module>":
+                    entries = entries[1:]
+            module = _traceback_shim(interp)
+            traceback_exception = module.env.vars[
+                "TracebackException"]
+            exc_type = value.cls \
+                if isinstance(value, PyInstance) else type(value)
+            te = traceback_exception(
+                exc_type, value, traceback(entries),
+                capture_locals=getattr(result, "tb_locals",
+                                       False),
+                compact=True)
+            msg_lines = list(te.format())
+            if getattr(result, "buffer", False):
+                output = sys.stdout.getvalue()
+                error = sys.stderr.getvalue()
+                if output:
+                    if not output.endswith("\n"):
+                        output += "\n"
+                    msg_lines.append(
+                        host_result.STDOUT_LINE % output)
+                if error:
+                    if not error.endswith("\n"):
+                        error += "\n"
+                    msg_lines.append(
+                        host_result.STDERR_LINE % error)
+            return "".join(msg_lines)
+
+        def classify_error(result, test, err):
+            """'skip', 'failure' or None for an error the host
+            outcome machinery could not classify itself."""
+            value = unwrap_exc(err[1])
+            if is_skip(value):
+                return "skip"
+            if is_failure(value, test):
+                return "failure"
+            return None
+
+        # -- results --------------------------------------------
+
+        class TestResult(host_result.TestResult):
+            def _exc_info_to_string(self, err, test):
+                return format_exc_info(self, err, test)
+
+            def addError(self, test, err):
+                kind = classify_error(self, test, err)
+                if kind == "skip":
+                    self.addSkip(
+                        test, interp.to_str(unwrap_exc(err[1])))
+                    return
+                if kind == "failure":
+                    self.addFailure(test, err)
+                    return
+                super().addError(test, err)
+
+            def addSubTest(self, test, subtest, err):
+                if err is not None:
+                    kind = classify_error(self, subtest, err)
+                    if kind == "skip":
+                        self.addSkip(
+                            subtest,
+                            interp.to_str(unwrap_exc(err[1])))
+                        return
+                    if getattr(self, "failfast", False):
+                        self.stop()
+                    errors = self.failures \
+                        if kind == "failure" else self.errors
+                    errors.append(
+                        (subtest,
+                         self._exc_info_to_string(err, test)))
+                    self._mirrorOutput = True
+
+        class TextTestResult(host_runner.TextTestResult):
+            def _exc_info_to_string(self, err, test):
+                return format_exc_info(self, err, test)
+
+            def addError(self, test, err):
+                kind = classify_error(self, test, err)
+                if kind == "skip":
+                    self.addSkip(
+                        test, interp.to_str(unwrap_exc(err[1])))
+                    return
+                if kind == "failure":
+                    self.addFailure(test, err)
+                    return
+                # The host method appends through
+                # result.TestResult.addError and prints.
+                host_runner.TextTestResult.addError(
+                    self, test, err)
+
+            def addSubTest(self, test, subtest, err):
+                if err is not None:
+                    kind = classify_error(self, subtest, err)
+                    if kind == "skip":
+                        self.addSkip(
+                            subtest,
+                            interp.to_str(unwrap_exc(err[1])))
+                        return
+                    if self.showAll:
+                        self._write_status(
+                            subtest,
+                            "FAIL" if kind == "failure"
+                            else "ERROR")
+                    elif self.dots:
+                        self.stream.write(
+                            "F" if kind == "failure" else "E")
+                        self.stream.flush()
+                    if getattr(self, "failfast", False):
+                        self.stop()
+                    errors = self.failures \
+                        if kind == "failure" else self.errors
+                    errors.append(
+                        (subtest,
+                         self._exc_info_to_string(err, test)))
+                    self._mirrorOutput = True
+
+        # -- assertRaises / assertWarns contexts -----------------
+
+        class _AssertRaisesContext(
+                host_case._AssertRaisesContext):
+            def handle(self, name, args, kwargs):
+                if not is_exception_class(
+                        self.expected, BaseException):
+                    raise _Raise(TypeError(
+                        "%s() arg 1 must be %s"
+                        % (name, self._base_type_str)))
+                if not args:
+                    self.msg = kwargs.pop("msg", None)
+                    if kwargs:
+                        raise _Raise(TypeError(
+                            "%r is an invalid keyword argument "
+                            "for this function"
+                            % (next(iter(kwargs)),)))
+                    return self
+                callable_obj, args = args[0], args[1:]
+                try:
+                    self.obj_name = callable_obj.__name__
+                except AttributeError:
+                    self.obj_name = interp.to_str(callable_obj) \
+                        if isinstance(callable_obj, PyInstance) \
+                        else str(callable_obj)
+                with self:
+                    if isinstance(callable_obj, PyFunction) or \
+                            isinstance(callable_obj, PyInstance):
+                        interp.call_value(
+                            callable_obj, list(args), kwargs,
+                            None)
+                    else:
+                        callable_obj(*args, **kwargs)
+
+            def __exit__(self, exc_type, exc_value, tb):
+                if exc_type is None:
+                    try:
+                        exc_name = self.expected.__name__
+                    except AttributeError:
+                        exc_name = str(self.expected)
+                    if self.obj_name:
+                        self._raiseFailure(
+                            "%s not raised by %s"
+                            % (exc_name, self.obj_name))
+                    else:
+                        self._raiseFailure(
+                            "%s not raised" % exc_name)
+                value = unwrap_exc(exc_value)
+                if not exc_matches(value, self.expected):
+                    return False
+                self.exception = value
+                if self.expected_regex is None:
+                    return True
+                if not self.expected_regex.search(
+                        interp.to_str(value)):
+                    self._raiseFailure(
+                        '"%s" does not match "%s"'
+                        % (self.expected_regex.pattern,
+                           interp.to_str(value)))
+                return True
+
+            def _raiseFailure(self, standard_msg):
+                msg = self.test_case._formatMessage(
+                    self.msg, standard_msg)
+                raise_failure(self.test_case, msg)
+
+        class _AssertWarnsContext(
+                host_case._AssertWarnsContext):
+            def handle(self, name, args, kwargs):
+                if not is_exception_class(
+                        self.expected, Warning):
+                    raise _Raise(TypeError(
+                        "%s() arg 1 must be %s"
+                        % (name, self._base_type_str)))
+                if not args:
+                    self.msg = kwargs.pop("msg", None)
+                    if kwargs:
+                        raise _Raise(TypeError(
+                            "%r is an invalid keyword argument "
+                            "for this function"
+                            % (next(iter(kwargs)),)))
+                    return self
+                callable_obj, args = args[0], args[1:]
+                try:
+                    self.obj_name = callable_obj.__name__
+                except AttributeError:
+                    self.obj_name = str(callable_obj)
+                with self:
+                    if isinstance(callable_obj, PyFunction) or \
+                            isinstance(callable_obj, PyInstance):
+                        interp.call_value(
+                            callable_obj, list(args), kwargs,
+                            None)
+                    else:
+                        callable_obj(*args, **kwargs)
+
+            def __enter__(self):
+                for module in list(sys.modules.values()):
+                    if getattr(module, "__warningregistry__",
+                               None):
+                        module.__warningregistry__ = {}
+                self.warnings_manager = \
+                    warnings.catch_warnings(record=True)
+                self.warnings = \
+                    self.warnings_manager.__enter__()
+                expected = self.expected
+                if isinstance(expected, PyClass):
+                    expected = _host_standin(expected)
+                elif isinstance(expected, tuple):
+                    expected = tuple(
+                        _host_standin(item)
+                        if isinstance(item, PyClass) else item
+                        for item in expected)
+                warnings.simplefilter("always", expected)
+                return self
+
+            def __exit__(self, exc_type, exc_value, tb):
+                self.warnings_manager.__exit__(
+                    exc_type, exc_value, tb)
+                if exc_type is not None:
+                    return None
+                try:
+                    exc_name = self.expected.__name__
+                except AttributeError:
+                    exc_name = str(self.expected)
+                first_matching = None
+                for caught in self.warnings:
+                    message = caught.message
+                    if not exc_matches(message, self.expected):
+                        continue
+                    if first_matching is None:
+                        first_matching = message
+                    if self.expected_regex is not None and \
+                            not self.expected_regex.search(
+                                interp.to_str(message)):
+                        continue
+                    self.warning = message
+                    self.filename = caught.filename
+                    self.lineno = caught.lineno
+                    return None
+                if first_matching is not None:
+                    self._raiseFailure(
+                        '"%s" does not match "%s"'
+                        % (self.expected_regex.pattern,
+                           interp.to_str(first_matching)))
+                if self.obj_name:
+                    self._raiseFailure(
+                        "%s not triggered by %s"
+                        % (exc_name, self.obj_name))
+                else:
+                    self._raiseFailure(
+                        "%s not triggered" % exc_name)
+
+            def _raiseFailure(self, standard_msg):
+                msg = self.test_case._formatMessage(
+                    self.msg, standard_msg)
+                raise_failure(self.test_case, msg)
+
+        # -- test cases ------------------------------------------
+
+        class TestCase(host_case.TestCase):
+            # build_class runs this for an interpreted
+            # subclass (the random shim's opt-in): CPython's
+            # __init_subclass__ gives every subclass its own
+            # class cleanups and setup-failed flag, which the
+            # host hook cannot record on a PyClass.
+            _pyroboros_init_subclass = True
+
+            def __init_subclass__(cls, **kwargs):
+                if isinstance(cls, PyClass):
+                    cls.namespace["_class_cleanups"] = []
+                    cls.namespace["_classSetupFailed"] = False
+                else:
+                    cls._class_cleanups = []
+                    cls._classSetupFailed = False
+                if kwargs:
+                    raise _Raise(TypeError(
+                        "__init_subclass__() takes no keyword "
+                        "arguments"))
+
+            def defaultTestResult(self):
+                return TestResult()
+
+            def assertRaises(self, expected, *args, **kwargs):
+                context = _AssertRaisesContext(expected, self)
+                return context.handle(
+                    "assertRaises", args, kwargs)
+
+            def assertRaisesRegex(self, expected, regex,
+                                  *args, **kwargs):
+                context = _AssertRaisesContext(
+                    expected, self, _unwrap(regex))
+                return context.handle(
+                    "assertRaisesRegex", args, kwargs)
+
+            def assertWarns(self, expected, *args, **kwargs):
+                context = _AssertWarnsContext(expected, self)
+                return context.handle(
+                    "assertWarns", args, kwargs)
+
+            def assertWarnsRegex(self, expected, regex,
+                                 *args, **kwargs):
+                context = _AssertWarnsContext(
+                    expected, self, _unwrap(regex))
+                return context.handle(
+                    "assertWarnsRegex", args, kwargs)
+
+        class IsolatedAsyncioTestCase(
+                host_async.IsolatedAsyncioTestCase):
+            _pyroboros_init_subclass = True
+
+            def __init_subclass__(cls, **kwargs):
+                if isinstance(cls, PyClass):
+                    cls.namespace["_class_cleanups"] = []
+                    cls.namespace["_classSetupFailed"] = False
+                else:
+                    cls._class_cleanups = []
+                    cls._classSetupFailed = False
+                if kwargs:
+                    raise _Raise(TypeError(
+                        "__init_subclass__() takes no keyword "
+                        "arguments"))
+
+            def defaultTestResult(self):
+                return TestResult()
+
+            def assertRaises(self, expected, *args, **kwargs):
+                context = _AssertRaisesContext(expected, self)
+                return context.handle(
+                    "assertRaises", args, kwargs)
+
+            def assertRaisesRegex(self, expected, regex,
+                                  *args, **kwargs):
+                context = _AssertRaisesContext(
+                    expected, self, _unwrap(regex))
+                return context.handle(
+                    "assertRaisesRegex", args, kwargs)
+
+            def assertWarns(self, expected, *args, **kwargs):
+                context = _AssertWarnsContext(expected, self)
+                return context.handle(
+                    "assertWarns", args, kwargs)
+
+            def assertWarnsRegex(self, expected, regex,
+                                 *args, **kwargs):
+                context = _AssertWarnsContext(
+                    expected, self, _unwrap(regex))
+                return context.handle(
+                    "assertWarnsRegex", args, kwargs)
+
+            # An interpreted async def is a PyFunction whose
+            # call answers a coroutine the real asyncio
+            # drives, but inspect.iscoroutinefunction cannot
+            # see it, so the host _callAsync asserted and
+            # _callMaybeAsync ran the test method
+            # synchronously and warned about its return.
+            def _callAsync(self, func, /, *args, **kwargs):
+                if isinstance(func, PyFunction):
+                    return self._asyncioRunner.run(
+                        func(*args, **kwargs),
+                        context=self._asyncioTestContext)
+                return super()._callAsync(func, *args, **kwargs)
+
+            def _callMaybeAsync(self, func, /, *args, **kwargs):
+                if isinstance(func, PyFunction) and \
+                        func.is_async:
+                    return self._asyncioRunner.run(
+                        func(*args, **kwargs),
+                        context=self._asyncioTestContext)
+                return super()._callMaybeAsync(
+                    func, *args, **kwargs)
+
+        # -- suite ------------------------------------------------
+
+        def test_class_of(test):
+            """The class fixtures and module of a test are
+            looked up on: the interpreted class for an
+            interpreted test, type(test) otherwise."""
+            if isinstance(test, PyInstance):
+                return test.cls
+            return type(test)
+
+        def test_module_name(test):
+            cls = test_class_of(test)
+            if isinstance(cls, PyClass):
+                return cls.namespace.get("__module__",
+                                         "__main__")
+            return cls.__module__
+
+        def is_suite(test):
+            if isinstance(test, host_suite.TestSuite):
+                return True
+            if isinstance(test, PyInstance):
+                return any(
+                    isinstance(klass, type) and
+                    issubclass(klass, host_suite.TestSuite)
+                    for klass in test.cls._full_mro)
+            return False
+
+        def class_attr(cls, name, default=None):
+            if isinstance(cls, PyClass):
+                try:
+                    return interp.get_attr(cls, name, None)
+                except _Raise:
+                    return default
+            return getattr(cls, name, default)
+
+        def set_class_attr(cls, name, value):
+            if isinstance(cls, PyClass):
+                cls.namespace[name] = value
+            else:
+                try:
+                    setattr(cls, name, value)
+                except TypeError:
+                    pass
+
+        def call_fixture(func):
+            if isinstance(func, (PyFunction, PyInstance)):
+                return interp.call_value(func, [], {}, None)
+            return func()
+
+        class TestSuite(host_suite.TestSuite):
+            # The host suite resolves class fixtures on
+            # type(test) (the payload class, whose metaclass
+            # now delegates) and module fixtures in host
+            # sys.modules (where the interpreted module is
+            # not, so setUpModule/tearDownModule never ran).
+            # These follow CPython's suite logic with the
+            # interpreted class/module resolved through the
+            # interpreter; a host test class keeps the host
+            # behaviour.
+            def addTest(self, test):
+                if isinstance(test, PyClass) and any(
+                        isinstance(klass, type) and
+                        issubclass(klass, (host_case.TestCase,
+                                           host_suite.TestSuite))
+                        for klass in test._full_mro):
+                    raise _Raise(TypeError(
+                        "TestCases and TestSuites must be "
+                        "instantiated before passing them to "
+                        "addTest()"))
+                super().addTest(test)
+
+            def _get_previous_module(self, result):
+                previous = getattr(result,
+                                   "_previousTestClass", None)
+                if previous is None:
+                    return None
+                if isinstance(previous, PyClass):
+                    return previous.namespace.get(
+                        "__module__", "__main__")
+                return previous.__module__
+
+            def _module_for(self, name):
+                module = interp.modules.get(name)
+                if module is not None:
+                    return module
+                return sys.modules.get(name)
+
+            def _module_fixture(self, module, name):
+                if module is None:
+                    return None
+                if isinstance(module, PyModule):
+                    return module.env.vars.get(name)
+                return getattr(module, name, None)
+
+            def _handleModuleFixture(self, test, result):
+                previous_module = self._get_previous_module(
+                    result)
+                current_module = test_module_name(test)
+                if current_module == previous_module:
+                    return
+                self._handleModuleTearDown(result)
+                result._moduleSetUpFailed = False
+                module = self._module_for(current_module)
+                if module is None:
+                    return
+                set_up = self._module_fixture(
+                    module, "setUpModule")
+                if set_up is not None:
+                    if hasattr(result, "_setupStdout"):
+                        result._setupStdout()
+                    try:
+                        try:
+                            call_fixture(set_up)
+                        except BaseException as exc:
+                            if isinstance(
+                                    result,
+                                    host_suite._DebugResult):
+                                raise
+                            result._moduleSetUpFailed = True
+                            self._createClassOrModuleLevelException(
+                                result, unwrap_exc(exc),
+                                "setUpModule", current_module)
+                        if result._moduleSetUpFailed:
+                            try:
+                                host_case.doModuleCleanups()
+                            except BaseException as exc:
+                                self._createClassOrModuleLevelException(
+                                    result, unwrap_exc(exc),
+                                    "setUpModule",
+                                    current_module)
+                    finally:
+                        if hasattr(result, "_restoreStdout"):
+                            result._restoreStdout()
+
+            def _handleModuleTearDown(self, result):
+                previous_module = self._get_previous_module(
+                    result)
+                if previous_module is None:
+                    return
+                if getattr(result, "_moduleSetUpFailed",
+                           False):
+                    return
+                module = self._module_for(previous_module)
+                if module is None:
+                    return
+                if hasattr(result, "_setupStdout"):
+                    result._setupStdout()
+                try:
+                    tear_down = self._module_fixture(
+                        module, "tearDownModule")
+                    if tear_down is not None:
+                        try:
+                            call_fixture(tear_down)
+                        except BaseException as exc:
+                            if isinstance(
+                                    result,
+                                    host_suite._DebugResult):
+                                raise
+                            self._createClassOrModuleLevelException(
+                                result, unwrap_exc(exc),
+                                "tearDownModule",
+                                previous_module)
+                    try:
+                        host_case.doModuleCleanups()
+                    except BaseException as exc:
+                        if isinstance(
+                                result,
+                                host_suite._DebugResult):
+                            raise
+                        self._createClassOrModuleLevelException(
+                            result, unwrap_exc(exc),
+                            "tearDownModule", previous_module)
+                finally:
+                    if hasattr(result, "_restoreStdout"):
+                        result._restoreStdout()
+
+            def _handleClassSetUp(self, test, result):
+                previous = getattr(result,
+                                   "_previousTestClass", None)
+                current = test_class_of(test)
+                if current is previous or \
+                        current == previous:
+                    return
+                if getattr(result, "_moduleSetUpFailed",
+                           False):
+                    return
+                if class_attr(current, "__unittest_skip__",
+                              False):
+                    return
+                set_class_attr(current, "_classSetupFailed",
+                               False)
+                set_up = class_attr(current, "setUpClass")
+                do_cleanups = class_attr(
+                    current, "doClassCleanups")
+                if set_up is None:
+                    return
+                failed = False
+                if hasattr(result, "_setupStdout"):
+                    result._setupStdout()
+                try:
+                    try:
+                        call_fixture(set_up)
+                    except BaseException as exc:
+                        if isinstance(
+                                result,
+                                host_suite._DebugResult):
+                            raise
+                        failed = True
+                        set_class_attr(
+                            current, "_classSetupFailed", True)
+                        class_name = "%s.%s" % (
+                            test_module_name(test),
+                            current.name
+                            if isinstance(current, PyClass)
+                            else current.__qualname__)
+                        self._createClassOrModuleLevelException(
+                            result, unwrap_exc(exc),
+                            "setUpClass", class_name)
+                    if failed and do_cleanups is not None:
+                        call_fixture(do_cleanups)
+                        for exc_info in class_attr(
+                                current, "tearDown_exceptions",
+                                []):
+                            self._createClassOrModuleLevelException(
+                                result, unwrap_exc(exc_info[1]),
+                                "setUpClass", class_name,
+                                info=exc_info)
+                finally:
+                    if hasattr(result, "_restoreStdout"):
+                        result._restoreStdout()
+
+            def _tearDownPreviousClass(self, test, result):
+                previous = getattr(result,
+                                   "_previousTestClass", None)
+                if previous is None:
+                    return
+                if test is not None:
+                    current = test_class_of(test)
+                    if current is previous or \
+                            current == previous:
+                        return
+                if class_attr(previous, "_classSetupFailed",
+                              False):
+                    return
+                if getattr(result, "_moduleSetUpFailed",
+                           False):
+                    return
+                if class_attr(previous, "__unittest_skip__",
+                              False):
+                    return
+                tear_down = class_attr(previous,
+                                       "tearDownClass")
+                do_cleanups = class_attr(
+                    previous, "doClassCleanups")
+                if tear_down is None and do_cleanups is None:
+                    return
+                if hasattr(result, "_setupStdout"):
+                    result._setupStdout()
+                try:
+                    if tear_down is not None:
+                        try:
+                            call_fixture(tear_down)
+                        except BaseException as exc:
+                            if isinstance(
+                                    result,
+                                    host_suite._DebugResult):
+                                raise
+                            class_name = "%s.%s" % (
+                                previous.namespace.get(
+                                    "__module__", "__main__")
+                                if isinstance(previous, PyClass)
+                                else previous.__module__,
+                                previous.name
+                                if isinstance(previous, PyClass)
+                                else previous.__qualname__)
+                            self._createClassOrModuleLevelException(
+                                result, unwrap_exc(exc),
+                                "tearDownClass", class_name)
+                    if do_cleanups is not None:
+                        call_fixture(do_cleanups)
+                        for exc_info in class_attr(
+                                previous, "tearDown_exceptions",
+                                []):
+                            if isinstance(
+                                    result,
+                                    host_suite._DebugResult):
+                                raise exc_info[1]
+                            class_name = "%s.%s" % (
+                                previous.namespace.get(
+                                    "__module__", "__main__")
+                                if isinstance(previous, PyClass)
+                                else previous.__module__,
+                                previous.name
+                                if isinstance(previous, PyClass)
+                                else previous.__qualname__)
+                            self._createClassOrModuleLevelException(
+                                result, unwrap_exc(exc_info[1]),
+                                "tearDownClass", class_name,
+                                info=exc_info)
+                finally:
+                    if hasattr(result, "_restoreStdout"):
+                        result._restoreStdout()
+
+            def run(self, result, debug=False):
+                top_level = False
+                if getattr(result, "_testRunEntered",
+                           False) is False:
+                    result._testRunEntered = top_level = True
+                for index, test in enumerate(self):
+                    if result.shouldStop:
+                        break
+                    if not is_suite(test):
+                        self._tearDownPreviousClass(
+                            test, result)
+                        self._handleModuleFixture(test, result)
+                        self._handleClassSetUp(test, result)
+                        result._previousTestClass = \
+                            test_class_of(test)
+                        if class_attr(
+                                test_class_of(test),
+                                "_classSetupFailed", False) or \
+                                getattr(result,
+                                        "_moduleSetUpFailed",
+                                        False):
+                            continue
+                    if not debug:
+                        if isinstance(test, PyInstance):
+                            interp.call_value(
+                                test, [result], {}, None)
+                        else:
+                            test(result)
+                    else:
+                        debug_method = class_attr(
+                            test_class_of(test), "debug") \
+                            if isinstance(test, PyInstance) \
+                            else getattr(test, "debug", None)
+                        if isinstance(test, PyInstance):
+                            method = interp.get_attr(
+                                test, "debug", None)
+                            interp.call_value(
+                                method, [], {}, None)
+                        else:
+                            test.debug()
+                    if self._cleanup:
+                        self._removeTestAtIndex(index)
+                if top_level:
+                    self._tearDownPreviousClass(None, result)
+                    self._handleModuleTearDown(result)
+                    result._testRunEntered = False
+                return result
+
+        # -- loader ------------------------------------------------
+
+        def is_test_case_class(obj):
+            if isinstance(obj, PyClass):
+                return any(
+                    isinstance(klass, type) and
+                    issubclass(klass, host_case.TestCase)
+                    for klass in obj._full_mro)
+            return isinstance(obj, type) and \
+                issubclass(obj, host_case.TestCase)
+
+        def instantiate(cls, name):
+            if isinstance(cls, PyClass):
+                return interp.call_value(cls, [name], {}, None)
+            return cls(name)
+
+        def resolve_module_arg(module):
+            # Interpreted code reaching its own program
+            # through sys.modules["__main__"] gets the host
+            # pyroboros.py module, because sys is the host
+            # module; the program it means is the
+            # interpreter's __main__.
+            if isinstance(module, types.ModuleType) and \
+                    module.__name__ == "__main__" and \
+                    "__main__" in interp.modules:
+                return interp.modules["__main__"]
+            return module
+
+        class TestLoader(host_loader.TestLoader):
+            suiteClass = TestSuite
+
+            def getTestCaseNames(self, testCaseClass):
+                if not isinstance(testCaseClass, PyClass):
+                    return super().getTestCaseNames(
+                        testCaseClass)
+
+                def should_include(attrname):
+                    if not attrname.startswith(
+                            self.testMethodPrefix):
+                        return False
+                    try:
+                        test_func = interp.get_attr(
+                            testCaseClass, attrname, None)
+                    except _Raise:
+                        return False
+                    if not interp._is_callable_value(test_func):
+                        return False
+                    full_name = "%s.%s.%s" % (
+                        testCaseClass.namespace.get(
+                            "__module__", "__main__"),
+                        testCaseClass.namespace.get(
+                            "__qualname__",
+                            testCaseClass.name),
+                        attrname)
+                    return self.testNamePatterns is None or \
+                        any(host_loader.fnmatchcase(
+                                full_name, pattern)
+                            for pattern in
+                            self.testNamePatterns)
+
+                names = list(filter(
+                    should_include,
+                    interp._dir_names(testCaseClass)))
+                if self.sortTestMethodsUsing:
+                    names.sort(
+                        key=host_loader.functools.cmp_to_key(
+                            self.sortTestMethodsUsing))
+                return names
+
+            def loadTestsFromTestCase(self, testCaseClass):
+                if isinstance(testCaseClass, PyClass) and any(
+                        isinstance(klass, type) and
+                        issubclass(klass,
+                                   host_suite.TestSuite)
+                        for klass in testCaseClass._full_mro):
+                    raise _Raise(TypeError(
+                        "Test cases should not be derived from "
+                        "TestSuite. Maybe you meant to derive "
+                        "from TestCase?"))
+                if testCaseClass in (
+                        host_case.TestCase,
+                        host_case.FunctionTestCase,
+                        TestCase, IsolatedAsyncioTestCase):
+                    names = []
+                elif isinstance(testCaseClass, PyClass):
+                    names = self.getTestCaseNames(testCaseClass)
+                    if not names and \
+                            testCaseClass.find("runTest") \
+                            is not _MISSING:
+                        names = ["runTest"]
+                else:
+                    return super().loadTestsFromTestCase(
+                        testCaseClass)
+                return self.suiteClass(
+                    [instantiate(testCaseClass, name)
+                     for name in names])
+
+            def loadTestsFromModule(self, module, *,
+                                    pattern=None):
+                module = resolve_module_arg(module)
+                if not isinstance(module, PyModule):
+                    return super().loadTestsFromModule(
+                        module, pattern=pattern)
+                tests = []
+                for name in list(module.env.vars.keys()):
+                    obj = module.env.vars[name]
+                    if is_test_case_class(obj) and obj not in (
+                            host_case.TestCase,
+                            host_case.FunctionTestCase,
+                            TestCase, IsolatedAsyncioTestCase):
+                        tests.append(
+                            self.loadTestsFromTestCase(obj))
+                load_tests = module.env.vars.get("load_tests")
+                tests = self.suiteClass(tests)
+                if load_tests is not None:
+                    try:
+                        if isinstance(load_tests, PyFunction):
+                            return interp.call_value(
+                                load_tests,
+                                [self, tests, pattern], {},
+                                None)
+                        return load_tests(self, tests, pattern)
+                    except BaseException as exc:
+                        error_case, error_message = \
+                            self._failed_load_tests(
+                                module.name, exc)
+                        self.errors.append(error_message)
+                        return error_case
+                return tests
+
+            def _failed_load_tests(self, name, exc):
+                message = "Failed to call load_tests:\n%s" % \
+                    self._format_import_error(exc)
+                return host_loader._make_failed_test(
+                    name, unwrap_exc(exc), self.suiteClass,
+                    message)
+
+            def _format_import_error(self, exc):
+                value = unwrap_exc(exc)
+                if _is_exception_value(value):
+                    entries = _traceback_entries(value) or \
+                        getattr(exc, "pyro_frames", None) or []
+                    module = _traceback_shim(interp)
+                    te = module.env.vars[
+                        "TracebackException"](
+                            value.cls
+                            if isinstance(value, PyInstance)
+                            else type(value),
+                            value, traceback(list(entries)),
+                            compact=True)
+                    return "".join(te.format())
+                return "%s: %s" % (type(exc).__name__, exc)
+
+            def loadTestsFromName(self, name, module=None):
+                module = resolve_module_arg(module)
+                parts = name.split(".")
+                if module is None:
+                    # Resolve the longest module prefix
+                    # through the interpreter, so a local
+                    # module is the interpreted one and
+                    # __main__ is the running program.
+                    module = None
+                    for count in range(len(parts), 0, -1):
+                        candidate = ".".join(parts[:count])
+                        try:
+                            module = interp.import_module(
+                                candidate, None)
+                        except BaseException:
+                            module = None
+                            continue
+                        parts = parts[count:]
+                        break
+                    if module is None:
+                        error_case, error_message = \
+                            host_loader._make_failed_import_test(
+                                parts[0], self.suiteClass)
+                        self.errors.append(error_message)
+                        return error_case
+                obj = module
+                parent = None
+                for part in parts:
+                    try:
+                        parent, obj = obj, self._get_member(
+                            obj, part)
+                    except BaseException as exc:
+                        error_case, error_message = \
+                            host_loader._make_failed_test(
+                                part, unwrap_exc(exc),
+                                self.suiteClass,
+                                "Failed to access attribute:\n"
+                                + self._format_import_error(
+                                    exc))
+                        self.errors.append(error_message)
+                        return error_case
+                if isinstance(obj, (PyModule,
+                                    types.ModuleType)):
+                    return self.loadTestsFromModule(obj)
+                if is_test_case_class(obj) and obj not in (
+                        host_case.TestCase,
+                        host_case.FunctionTestCase,
+                        TestCase, IsolatedAsyncioTestCase):
+                    return self.loadTestsFromTestCase(obj)
+                if isinstance(obj, PyFunction) and \
+                        is_test_case_class(parent):
+                    return self.suiteClass(
+                        [instantiate(parent, parts[-1])])
+                if isinstance(obj, host_suite.TestSuite) or \
+                        is_suite(obj):
+                    return obj
+                if callable(obj) or isinstance(
+                        obj, (PyFunction, PyClass, PyInstance)):
+                    test = interp.call_value(obj, [], {}, None) \
+                        if isinstance(obj, (PyFunction, PyClass,
+                                            PyInstance)) \
+                        else obj()
+                    if is_suite(test):
+                        return test
+                    if is_test_case_class(test_class_of(test)) \
+                            or isinstance(
+                                test, host_case.TestCase):
+                        return self.suiteClass([test])
+                    raise _Raise(TypeError(
+                        "calling %s returned %s, not a test"
+                        % (obj, test)))
+                raise _Raise(TypeError(
+                    "don't know how to make test from: %s"
+                    % (obj,)))
+
+            def _get_member(self, obj, part):
+                if isinstance(obj, (PyModule, PyClass,
+                                    PyInstance, PyFunction)):
+                    return interp.get_attr(obj, part, None)
+                return getattr(obj, part)
+
+            def discover(self, start_dir, pattern="test*.py",
+                         top_level_dir=None):
+                # Discovery imports test modules through the
+                # interpreter (the host loader host-imported
+                # them, so their classes were host classes
+                # running host code), following CPython's
+                # directory walk, pattern, package and
+                # load_tests rules.
+                if top_level_dir is None and \
+                        self._top_level_dir is not None:
+                    top_level_dir = self._top_level_dir
+                set_implicit_top = False
+                if top_level_dir is None:
+                    set_implicit_top = True
+                    top_level_dir = start_dir
+                top_level_dir = os.path.abspath(
+                    _unwrap(top_level_dir))
+                if top_level_dir not in sys.path:
+                    sys.path.insert(0, top_level_dir)
+                self._top_level_dir = top_level_dir
+                start_dir = _unwrap(start_dir)
+                is_not_importable = False
+                if os.path.isdir(os.path.abspath(start_dir)):
+                    start_dir = os.path.abspath(start_dir)
+                    if start_dir != top_level_dir:
+                        is_not_importable = not os.path.isfile(
+                            os.path.join(start_dir,
+                                         "__init__.py"))
+                else:
+                    try:
+                        module = interp.import_module(
+                            start_dir, None)
+                    except BaseException:
+                        is_not_importable = True
+                    else:
+                        filename = module.env.vars.get(
+                            "__file__") \
+                            if isinstance(module, PyModule) \
+                            else getattr(module, "__file__",
+                                         None)
+                        if filename is None:
+                            raise _Raise(TypeError(
+                                "don't know how to discover "
+                                "from %r" % (module,)))
+                        start_dir = os.path.abspath(
+                            os.path.dirname(filename))
+                        if set_implicit_top:
+                            top_part = start_dir.split(
+                                os.path.sep)[-1]
+                            self._top_level_dir = \
+                                os.path.dirname(start_dir)
+                if is_not_importable:
+                    raise _Raise(ImportError(
+                        "Start directory is not importable: %r"
+                        % start_dir))
+                tests = list(self._find_tests(
+                    start_dir, _unwrap(pattern)))
+                return self.suiteClass(tests)
+
+            def _find_tests(self, start_dir, pattern):
+                name = self._get_name_from_path(start_dir)
+                if name != "." and \
+                        name not in self._loading_packages:
+                    tests, should_recurse = \
+                        self._find_test_path(start_dir, pattern)
+                    if tests is not None:
+                        yield tests
+                    if not should_recurse:
+                        return
+                for path in sorted(os.listdir(start_dir)):
+                    full_path = os.path.join(start_dir, path)
+                    tests, should_recurse = \
+                        self._find_test_path(full_path, pattern)
+                    if tests is not None:
+                        yield tests
+                    if should_recurse:
+                        name = self._get_name_from_path(
+                            full_path)
+                        self._loading_packages.add(name)
+                        try:
+                            yield from self._find_tests(
+                                full_path, pattern)
+                        finally:
+                            self._loading_packages.discard(
+                                name)
+
+            def _find_test_path(self, full_path, pattern):
+                basename = os.path.basename(full_path)
+                if os.path.isfile(full_path):
+                    if not host_loader.VALID_MODULE_NAME.match(
+                            basename):
+                        return None, False
+                    if not self._match_path(
+                            basename, full_path, pattern):
+                        return None, False
+                    name = self._get_name_from_path(full_path)
+                    try:
+                        module = self._get_module_from_name(
+                            name)
+                    except BaseException as exc:
+                        if is_skip(exc):
+                            return host_loader \
+                                ._make_skipped_test(
+                                    name, unwrap_exc(exc),
+                                    self.suiteClass), False
+                        message = (
+                            "Failed to import test module: %s\n"
+                            "%s" % (name,
+                                    self._format_import_error(
+                                        exc)))
+                        error_case, _message = \
+                            host_loader._make_failed_test(
+                                name, ImportError(message),
+                                self.suiteClass, message)
+                        self.errors.append(message)
+                        return error_case, False
+                    return self.loadTestsFromModule(
+                        module, pattern=pattern), False
+                if os.path.isdir(full_path):
+                    if not os.path.isfile(os.path.join(
+                            full_path, "__init__.py")):
+                        return None, False
+                    name = self._get_name_from_path(full_path)
+                    try:
+                        package = self._get_module_from_name(
+                            name)
+                    except BaseException as exc:
+                        if is_skip(exc):
+                            return host_loader \
+                                ._make_skipped_test(
+                                    name, unwrap_exc(exc),
+                                    self.suiteClass), False
+                        message = (
+                            "Failed to import test module: %s\n"
+                            "%s" % (name,
+                                    self._format_import_error(
+                                        exc)))
+                        error_case, _message = \
+                            host_loader._make_failed_test(
+                                name, ImportError(message),
+                                self.suiteClass, message)
+                        self.errors.append(message)
+                        return error_case, False
+                    load_tests = package.env.vars.get(
+                        "load_tests") \
+                        if isinstance(package, PyModule) \
+                        else getattr(package, "load_tests",
+                                     None)
+                    self._loading_packages.add(name)
+                    try:
+                        tests = self.loadTestsFromModule(
+                            package, pattern=pattern)
+                        if load_tests is not None:
+                            return tests, False
+                        return tests, True
+                    finally:
+                        self._loading_packages.discard(name)
+                return None, False
+
+            def _get_module_from_name(self, name):
+                # Import relative to the top level directory
+                # through the interpreter, restoring its
+                # base directory afterwards.
+                old_base = interp.base_dir
+                interp.base_dir = self._top_level_dir
+                try:
+                    return interp.import_module(name, None)
+                finally:
+                    interp.base_dir = old_base
+
+        default_loader = TestLoader()
+
+        # -- runner / main -----------------------------------------
+
+        class TextTestRunner(host_runner.TextTestRunner):
+            resultclass = TextTestResult
+
+        class TestProgram(host_main.TestProgram):
+            def __init__(self, module="__main__",
+                         defaultTest=None, argv=None,
+                         testRunner=None, testLoader=None,
+                         exit=True, verbosity=1, failfast=None,
+                         catchbreak=None, buffer=None,
+                         warnings=None, *, tb_locals=False,
+                         durations=None):
+                if isinstance(module, str):
+                    # The interpreted module, not the host
+                    # __main__ (this file) the host program
+                    # imported.
+                    resolved = interp.modules.get(module)
+                    if resolved is None:
+                        resolved = interp.import_module(
+                            module, None)
+                    module = resolved
+                if testLoader is None:
+                    testLoader = default_loader
+                if testRunner is None:
+                    testRunner = TextTestRunner
+                super().__init__(
+                    module=module, defaultTest=defaultTest,
+                    argv=argv, testRunner=testRunner,
+                    testLoader=testLoader, exit=exit,
+                    verbosity=verbosity, failfast=failfast,
+                    catchbreak=catchbreak, buffer=buffer,
+                    warnings=warnings, tb_locals=tb_locals,
+                    durations=durations)
+
+        def main(*args, **kwargs):
+            return TestProgram(*args, **kwargs)
+
+        # -- skip / expectedFailure decorators ---------------------
+        # The host decorators check isinstance(item, type):
+        # an interpreted class is not a host type, so skip
+        # wrapped it as a function raising SkipTest on
+        # instantiation instead of marking the class.
+
+        def skip(reason):
+            def decorator(test_item):
+                if isinstance(test_item, PyClass):
+                    test_item.namespace[
+                        "__unittest_skip__"] = True
+                    test_item.namespace[
+                        "__unittest_skip_why__"] = reason
+                    return test_item
+                return host_case.skip(reason)(test_item)
+            return decorator
+
+        def skip_if(condition, reason):
+            if condition:
+                return skip(reason)
+            return lambda test_item: test_item
+
+        def skip_unless(condition, reason):
+            if not condition:
+                return skip(reason)
+            return lambda test_item: test_item
+
+        def expected_failure(test_item):
+            if isinstance(test_item, PyClass):
+                test_item.namespace[
+                    "__unittest_expecting_failure__"] = True
+                return test_item
+            return host_case.expectedFailure(test_item)
+
+        def get_test_case_names(test_case_class):
+            return default_loader.getTestCaseNames(
+                test_case_class)
+
+        def make_suite(test_case_class, prefix="test"):
+            loader = TestLoader()
+            loader.testMethodPrefix = prefix
+            return loader.loadTestsFromTestCase(
+                test_case_class)
+
+        def find_test_cases(module):
+            return default_loader.loadTestsFromModule(module)
+
+        # -- mock ---------------------------------------------------
+        # patch() resolved its target in host sys.modules,
+        # so patch('__main__.compute') looked in this file
+        # and patch('helpermod.func') host-imported the
+        # module.  The patch class below resolves the
+        # target through the interpreter; the rest of mock
+        # keeps its host identity (Mock/MagicMock/spec work
+        # through the host protocol slots and dir()).
+        host_mock = importlib.import_module("unittest.mock")
+
+        def _mock_spec(spec):
+            """A spec/autospec as the host mock machinery
+            must see it.  An interpreted class is not a host
+            type, so the host mock treated it as an instance
+            spec and set the mock's __class__ to PyClass,
+            after which every isinstance check in the
+            interpreter mistook the mock for a class and
+            died on its namespace/metaclass.  The stand-in
+            is a real type with the same attributes, so
+            spec filtering and isinstance(mock, Greeter)
+            both answer like CPython.  An interpreted
+            instance spec becomes a stand-in instance
+            carrying its attributes; a function spec becomes
+            a host function with its signature, so autospec
+            enforces the parameters."""
+            if isinstance(spec, PyClass):
+                return _host_standin(spec)
+            if isinstance(spec, PyInstance):
+                standin = object.__new__(
+                    _host_standin(spec.cls))
+                standin.__dict__.update(spec.dict)
+                return standin
+            if isinstance(spec, PyFunction):
+                def wrapper(*args, **kwargs):
+                    return interp.call_value(
+                        spec, list(args), kwargs, None)
+                wrapper.__name__ = spec.name
+                wrapper.__qualname__ = spec.qualname
+                wrapper.__module__ = spec.module_name
+                wrapper.__doc__ = spec.doc
+                wrapper.__dict__.update(spec.__dict__)
+                try:
+                    inspect_module = interp.modules.get(
+                        "inspect")
+                    if not isinstance(inspect_module,
+                                      PyModule):
+                        inspect_module = \
+                            interp._inspect_module()
+                    wrapper.__signature__ = \
+                        inspect_module.env.vars[
+                            "signature"](spec)
+                except BaseException:
+                    pass
+                return wrapper
+            return spec
+
+        class _Patch(host_mock._patch):
+            # Only target resolution differs from the host
+            # patch: the original is read through the
+            # interpreter (a module/class/instance attribute
+            # the host getattr cannot see, or sees as the
+            # wrapper), and setting/deleting it goes where
+            # interpreted code reads it back.  Mock creation,
+            # autospec, decoration and stop() are the host
+            # implementation's.
+            def get_original(self):
+                target = self.getter()
+                name = self.attribute
+                if isinstance(target, PyModule):
+                    local = name in target.env.vars
+                elif isinstance(target, PyClass):
+                    local = name in target.namespace
+                elif isinstance(target, PyInstance):
+                    local = name in target.dict
+                elif isinstance(target, PyFunction):
+                    local = name in target.__dict__
+                else:
+                    return super().get_original()
+                try:
+                    original = interp.get_attr(
+                        target, name, None)
+                except _Raise:
+                    original = host_mock.DEFAULT
+                if name in host_mock._builtins and \
+                        isinstance(target, PyModule):
+                    self.create = True
+                if not self.create and \
+                        original is host_mock.DEFAULT:
+                    raise AttributeError(
+                        "%s does not have the attribute %r"
+                        % (target, name))
+                return original, local
+
+            def __enter__(self):
+                # spec/spec_set/autospec naming an
+                # interpreted object (or True, meaning the
+                # original being patched) are translated
+                # before the host machinery builds the mock
+                # from them; see _mock_spec.
+                for attr in ("spec", "spec_set", "autospec"):
+                    value = getattr(self, attr, None)
+                    if isinstance(value, (PyClass, PyInstance,
+                                          PyFunction)):
+                        setattr(self, attr, _mock_spec(value))
+                if self.spec is True or \
+                        self.spec_set is True or \
+                        self.autospec is True:
+                    try:
+                        original, _local = \
+                            self.get_original()
+                    except BaseException:
+                        original = None
+                    if isinstance(original, (PyClass,
+                                             PyInstance,
+                                             PyFunction)):
+                        translated = _mock_spec(original)
+                        if self.spec is True:
+                            self.spec = translated
+                        if self.autospec is True:
+                            self.autospec = translated
+                        if self.spec_set is True and \
+                                self.spec is None and \
+                                self.autospec is None:
+                            self.spec_set = translated
+                result = super().__enter__()
+                target = self.target
+                if isinstance(target, PyClass):
+                    # Host setattr parks an underscore name
+                    # on the wrapper; the namespace is where
+                    # interpreted code reads it.
+                    target.namespace[self.attribute] = \
+                        getattr(self, "new", result) \
+                        if self.new is not host_mock.DEFAULT \
+                        else result
+                return result
+
+            def __exit__(self, *exc_info):
+                target = getattr(self, "target", None)
+                is_local = getattr(self, "is_local", False)
+                temp_original = getattr(
+                    self, "temp_original", None)
+                result = super().__exit__(*exc_info)
+                if isinstance(target, PyClass):
+                    if is_local and temp_original is not \
+                            host_mock.DEFAULT:
+                        target.namespace[self.attribute] = \
+                            temp_original
+                    else:
+                        target.namespace.pop(
+                            self.attribute, None)
+                return result
+
+        def _patch_getter(target):
+            """The object a patch target string names,
+            resolved through the interpreter."""
+            parts = target.split(".")
+            module = None
+            for count in range(len(parts), 0, -1):
+                candidate = ".".join(parts[:count])
+                if candidate in interp.modules:
+                    module = interp.modules[candidate]
+                    parts = parts[count:]
+                    break
+                try:
+                    module = interp.import_module(
+                        candidate, None)
+                except BaseException:
+                    module = None
+                    continue
+                parts = parts[count:]
+                break
+            if module is None:
+                raise _Raise(ModuleNotFoundError(
+                    "No module named %r" % parts[0],
+                    name=parts[0]))
+            obj = module
+            for part in parts:
+                if isinstance(obj, (PyModule, PyClass,
+                                    PyInstance, PyFunction)):
+                    obj = interp.get_attr(obj, part, None)
+                else:
+                    obj = getattr(obj, part)
+            return obj
+
+        def patch(target, new=host_mock.DEFAULT, spec=None,
+                  create=False, spec_set=None, autospec=None,
+                  new_callable=None, **kwargs):
+            if isinstance(target, str):
+                getter = lambda: _patch_getter(
+                    target.rpartition(".")[0])
+                attribute = target.rpartition(".")[2]
+                return _Patch(
+                    getter, attribute, new, spec, create,
+                    spec_set, autospec, new_callable, kwargs)
+            return host_mock.patch(
+                target, new, spec, create, spec_set,
+                autospec, new_callable, **kwargs)
+
+        def patch_object(target, attribute,
+                         new=host_mock.DEFAULT, spec=None,
+                         create=False, spec_set=None,
+                         autospec=None, new_callable=None,
+                         **kwargs):
+            return _Patch(
+                lambda: target, attribute, new, spec, create,
+                spec_set, autospec, new_callable, kwargs)
+
+        def patch_multiple(target, spec=None, create=False,
+                           spec_set=None, autospec=None,
+                           new_callable=None, **kwargs):
+            if isinstance(target, str):
+                getter = lambda: _patch_getter(target)
+            else:
+                getter = lambda: target
+            if not kwargs:
+                raise _Raise(ValueError(
+                    "Must supply at least one keyword "
+                    "argument with patch.multiple"))
+            items = list(kwargs.items())
+            attribute, new = items[0]
+            patcher = _Patch(
+                getter, attribute, new, spec, create,
+                spec_set, autospec, new_callable, {})
+            patcher.attribute_name = attribute
+            for attribute, new in items[1:]:
+                this_patcher = _Patch(
+                    getter, attribute, new, spec, create,
+                    spec_set, autospec, new_callable, {})
+                this_patcher.attribute_name = attribute
+                patcher.additional_patchers.append(
+                    this_patcher)
+            return patcher
+
+        patch.object = patch_object
+        patch.dict = host_mock.patch.dict
+        patch.multiple = patch_multiple
+        patch.TEST_PREFIX = host_mock.patch.TEST_PREFIX
+
+        # The Mock classes translate an interpreted
+        # spec/spec_set (see _mock_spec) and otherwise keep
+        # the host implementation, so isinstance(mock, Mock)
+        # and child-mock creation behave as CPython's.
+        def _mock_class(host_class):
+            class ShimMock(host_class):
+                def __init__(self, spec=None, *args, **kwargs):
+                    if "spec_set" in kwargs:
+                        kwargs["spec_set"] = _mock_spec(
+                            kwargs["spec_set"])
+                    super().__init__(
+                        _mock_spec(spec), *args, **kwargs)
+
+                def mock_add_spec(self, spec,
+                                  spec_set=False):
+                    return super().mock_add_spec(
+                        _mock_spec(spec),
+                        _mock_spec(spec_set)
+                        if not isinstance(spec_set, bool)
+                        else spec_set)
+
+            ShimMock.__name__ = host_class.__name__
+            ShimMock.__qualname__ = host_class.__qualname__
+            ShimMock.__module__ = "unittest.mock"
+            return ShimMock
+
+        def create_autospec(spec, spec_set=False,
+                            instance=False, _parent=None,
+                            **kwargs):
+            return host_mock.create_autospec(
+                _mock_spec(spec),
+                spec_set=_mock_spec(spec_set)
+                if not isinstance(spec_set, bool)
+                else spec_set,
+                instance=instance, _parent=_parent, **kwargs)
+
+        mock_env = Env()
+        mock_env.vars.update(host_mock.__dict__)
+        mock_env.vars["__name__"] = "unittest.mock"
+        mock_env.vars["patch"] = patch
+        for _name in ("Mock", "MagicMock", "NonCallableMock",
+                      "NonCallableMagicMock", "AsyncMock"):
+            mock_env.vars[_name] = _mock_class(
+                getattr(host_mock, _name))
+        mock_env.vars["create_autospec"] = create_autospec
+        mock_module = PyModule("unittest.mock", mock_env)
+
+        # -- assemble ----------------------------------------------
+
+        for cls, qualname in (
+                (TestResult, "TestResult"),
+                (TextTestResult, "TextTestResult"),
+                (TestCase, "TestCase"),
+                (IsolatedAsyncioTestCase,
+                 "IsolatedAsyncioTestCase"),
+                (TestSuite, "TestSuite"),
+                (TestLoader, "TestLoader"),
+                (TextTestRunner, "TextTestRunner"),
+                (TestProgram, "TestProgram")):
+            cls.__module__ = "unittest"
+            cls.__qualname__ = qualname
+        main.__module__ = "unittest"
+        main.__qualname__ = "main"
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "unittest"
+        env.vars.update({
+            "TestResult": TestResult,
+            "TextTestResult": TextTestResult,
+            "TestCase": TestCase,
+            "IsolatedAsyncioTestCase": IsolatedAsyncioTestCase,
+            "TestSuite": TestSuite,
+            "TestLoader": TestLoader,
+            "TextTestRunner": TextTestRunner,
+            "main": main,
+            "defaultTestLoader": default_loader,
+            "skip": skip,
+            "skipIf": skip_if,
+            "skipUnless": skip_unless,
+            "expectedFailure": expected_failure,
+            "getTestCaseNames": get_test_case_names,
+            "makeSuite": make_suite,
+            "findTestCases": find_test_cases,
+            "mock": mock_module,
+        })
+        module = PyModule("unittest", env)
+
+        def submodule(name, host_module, overrides):
+            sub_env = Env()
+            sub_env.vars.update(host_module.__dict__)
+            sub_env.vars["__name__"] = name
+            sub_env.vars.update(overrides)
+            return PyModule(name, sub_env)
+
+        submodules = {
+            "unittest.case": submodule(
+                "unittest.case", host_case, {
+                    "TestCase": TestCase,
+                    "skip": skip,
+                    "skipIf": skip_if,
+                    "skipUnless": skip_unless,
+                    "expectedFailure": expected_failure,
+                }),
+            "unittest.loader": submodule(
+                "unittest.loader", host_loader, {
+                    "TestLoader": TestLoader,
+                    "defaultTestLoader": default_loader,
+                }),
+            "unittest.suite": submodule(
+                "unittest.suite", host_suite, {
+                    "TestSuite": TestSuite,
+                }),
+            "unittest.runner": submodule(
+                "unittest.runner", host_runner, {
+                    "TextTestRunner": TextTestRunner,
+                    "TextTestResult": TextTestResult,
+                }),
+            "unittest.result": submodule(
+                "unittest.result", host_result, {
+                    "TestResult": TestResult,
+                }),
+            "unittest.main": submodule(
+                "unittest.main", host_main, {
+                    "TestProgram": TestProgram,
+                    "main": main,
+                }),
+            "unittest.async_case": submodule(
+                "unittest.async_case", host_async, {
+                    "IsolatedAsyncioTestCase":
+                        IsolatedAsyncioTestCase,
+                }),
+            "unittest.mock": mock_module,
+        }
+        for name, sub in submodules.items():
+            env.vars[name.rpartition(".")[2]] = sub
+        env.vars["mock"] = mock_module
+        # unittest.main is the function, like CPython: the
+        # submodule of the same name lives in sys.modules,
+        # not as the package attribute.
+        env.vars["main"] = main
+        return module, submodules
+
+    def _doctest_module(self):
+        """The doctest module, implemented here: the host
+        finder cannot see interpreted modules, classes or
+        functions, so testmod() silently ran zero examples
+        (and testmod(local_module) rejected the module
+        outright), while the host runner would have run
+        examples as host code against a host namespace.
+        The parser, output checker, option flags and result
+        types keep their host identity; only finding,
+        running and the suite/case glue are replaced, so
+        examples execute through the interpreter in the
+        test's globals, like CPython."""
+        interp = self
+        host = importlib.import_module("doctest")
+        host_inspect = importlib.import_module("inspect")
+        host_io = importlib.import_module("io")
+        host_linecache = importlib.import_module("linecache")
+        host_re = importlib.import_module("re")
+
+        # DocTestCase/DocTestSuite build on the unittest
+        # shim's classes, so a doctest suite runs through
+        # the same loader/runner as interpreted tests.
+        unittest_module = interp.modules.get("unittest")
+        if not isinstance(unittest_module, PyModule) or \
+                "TestCase" not in unittest_module.env.vars:
+            unittest_module, submodules = \
+                interp._unittest_module()
+            interp.modules["unittest"] = unittest_module
+            interp.modules.update(submodules)
+        shim_test_case = unittest_module.env.vars.get(
+            "TestCase")
+        shim_test_suite = unittest_module.env.vars.get(
+            "TestSuite")
+        if not isinstance(shim_test_case, type):
+            host_unittest = importlib.import_module(
+                "unittest")
+            shim_test_case = host_unittest.TestCase
+            shim_test_suite = host_unittest.TestSuite
+
+        def resolve_module_arg(module):
+            # sys.modules["__main__"] is the host
+            # pyroboros.py module; the program interpreted
+            # code means is the interpreter's __main__.
+            if isinstance(module, types.ModuleType) and \
+                    module.__name__ == "__main__" and \
+                    "__main__" in interp.modules:
+                return interp.modules["__main__"]
+            return module
+
+        def caller_module():
+            record = interp._current_record()
+            while record is not None:
+                name = record.globals_dict.get("__name__") \
+                    if isinstance(record.globals_dict, dict) \
+                    else None
+                if name is not None:
+                    module = interp.modules.get(name)
+                    if isinstance(module, PyModule) and \
+                            module.env.vars is \
+                            record.globals_dict:
+                        return module
+                    if name == "__main__" and \
+                            "__main__" in interp.modules:
+                        return interp.modules["__main__"]
+                    return module
+                record = record.back
+            return interp.modules.get("__main__")
+
+        def module_name_of(obj):
+            if isinstance(obj, PyModule):
+                return obj.name
+            if isinstance(obj, PyFunction):
+                if obj.module_name is not None:
+                    return obj.module_name
+                return obj.closure.root().vars.get(
+                    "__name__", "__main__")
+            if isinstance(obj, PyClass):
+                return obj.namespace.get(
+                    "__module__", "__main__")
+            if isinstance(obj, (_Property, _ClassMethod,
+                                _StaticMethod)):
+                func = obj.fget if isinstance(
+                    obj, _Property) else obj.func
+                return module_name_of(func) \
+                    if func is not None else None
+            if isinstance(obj, types.ModuleType):
+                return obj.__name__
+            return getattr(obj, "__module__", None)
+
+        def module_of(obj):
+            if isinstance(obj, PyModule):
+                return obj
+            if isinstance(obj, types.ModuleType):
+                return resolve_module_arg(obj)
+            name = module_name_of(obj)
+            if name is not None and \
+                    name in interp.modules:
+                return interp.modules[name]
+            try:
+                found = host_inspect.getmodule(obj)
+            except Exception:
+                found = None
+            return resolve_module_arg(found) \
+                if found is not None else None
+
+        def name_of(obj):
+            if isinstance(obj, PyModule):
+                return obj.name
+            if isinstance(obj, PyFunction):
+                return obj.name
+            if isinstance(obj, PyClass):
+                return obj.name
+            if isinstance(obj, (_Property, _ClassMethod,
+                                _StaticMethod)):
+                func = obj.fget if isinstance(
+                    obj, _Property) else obj.func
+                return name_of(func) \
+                    if func is not None else None
+            return getattr(obj, "__name__", None)
+
+        def docstring_of(obj):
+            if isinstance(obj, str):
+                return obj
+            if isinstance(obj, PyModule):
+                doc = obj.env.vars.get("__doc__")
+            elif isinstance(obj, PyFunction):
+                doc = obj.doc
+            elif isinstance(obj, PyClass):
+                doc = obj.namespace.get("__doc__")
+            elif isinstance(obj, _Property):
+                doc = obj.doc
+            elif isinstance(obj, (_ClassMethod,
+                                  _StaticMethod)):
+                doc = docstring_of(obj.func)
+            else:
+                try:
+                    doc = obj.__doc__
+                except Exception:
+                    doc = None
+            if doc is None:
+                return ""
+            return doc if isinstance(doc, str) else str(doc)
+
+        def module_dict(module):
+            if isinstance(module, PyModule):
+                return module.env.vars
+            return module.__dict__
+
+        def module_filename(module):
+            if module is None:
+                return None
+            if isinstance(module, PyModule):
+                filename = module.env.vars.get(
+                    "__file__") or module.name
+            else:
+                filename = getattr(
+                    module, "__file__", None) or \
+                    module.__name__
+            if isinstance(filename, str) and \
+                    filename[-4:] == ".pyc":
+                filename = filename[:-1]
+            return filename
+
+        def source_lines_for(module, obj):
+            filename = module_filename(module)
+            if not filename or filename.startswith("<"):
+                # No readable source (a <test> snippet, a
+                # namespace package): line numbers fall back
+                # to the def/class line, like CPython when
+                # source is unavailable.
+                if isinstance(obj, PyFunction) and \
+                        obj.filename and \
+                        not obj.filename.startswith("<"):
+                    filename = obj.filename
+                elif isinstance(obj, PyClass) and \
+                        obj.filename and \
+                        not obj.filename.startswith("<"):
+                    filename = obj.filename
+                else:
+                    return None
+            try:
+                if module is not None:
+                    lines = host_linecache.getlines(
+                        filename, module_dict(module))
+                else:
+                    lines = host_linecache.getlines(filename)
+            except Exception:
+                return None
+            return lines or None
+
+        def is_routine_or_class(obj):
+            if isinstance(obj, (PyFunction, PyClass,
+                                _Property, _ClassMethod,
+                                _StaticMethod,
+                                _GeneratedMethod)):
+                return True
+            return host_inspect.isroutine(obj) or \
+                host_inspect.isclass(obj) or \
+                isinstance(obj, (property, staticmethod,
+                                 classmethod))
+
+        def from_module(module, obj):
+            if module is None:
+                return True
+            if isinstance(obj, PyFunction):
+                if isinstance(module, PyModule) and \
+                        obj.closure.root().vars is \
+                        module.env.vars:
+                    return True
+                return module_name_of(obj) == \
+                    module_name_of(module)
+            if isinstance(obj, _Property):
+                return True
+            return module_name_of(obj) == \
+                module_name_of(module)
+
+        def call_maybe_interpreted(func, args):
+            if isinstance(func, (PyFunction, PyClass,
+                                 PyInstance)):
+                return interp.call_value(
+                    func, list(args), {}, None)
+            return func(*args)
+
+        def parser_get_doctest(parser, docstring, globs,
+                               name, filename, lineno):
+            if isinstance(parser, (PyInstance, PyClass)):
+                method = interp.get_attr(
+                    parser, "get_doctest", None)
+                return call_maybe_interpreted(
+                    method, [docstring, globs, name,
+                             filename, lineno])
+            return parser.get_doctest(
+                docstring, globs, name, filename, lineno)
+
+        def checker_call(checker, method_name, args):
+            if isinstance(checker, (PyInstance, PyClass)):
+                method = interp.get_attr(
+                    checker, method_name, None)
+                return call_maybe_interpreted(method, args)
+            return getattr(checker, method_name)(*args)
+
+        # -- finder ------------------------------------------
+
+        class DocTestFinder(host.DocTestFinder):
+            def __init__(self, verbose=False, parser=None,
+                         recurse=True, exclude_empty=True):
+                self._parser = parser if parser is not None \
+                    else host.DocTestParser()
+                self._verbose = verbose
+                self._recurse = recurse
+                self._exclude_empty = exclude_empty
+
+            def find(self, obj=None, name=None, module=None,
+                     globs=None, extraglobs=None):
+                if obj is None:
+                    obj = interp.modules.get("__main__")
+                obj = resolve_module_arg(obj)
+                if name is None:
+                    name = name_of(obj)
+                    if name is None:
+                        raise _Raise(ValueError(
+                            "DocTestFinder.find: name must "
+                            "be given when obj.__name__ "
+                            "doesn't exist: %r"
+                            % (type(obj),)))
+                if module is False:
+                    module = None
+                elif module is None:
+                    module = module_of(obj)
+                else:
+                    module = resolve_module_arg(module)
+                source_lines = source_lines_for(module, obj)
+                if globs is None:
+                    globs = {} if module is None else \
+                        dict(module_dict(module))
+                else:
+                    globs = dict(globs)
+                if extraglobs is not None:
+                    globs.update(extraglobs)
+                if "__name__" not in globs:
+                    globs["__name__"] = "__main__"
+                tests = []
+                self._find(tests, obj, name, module,
+                           source_lines, globs, {})
+                tests.sort()
+                return tests
+
+            def _from_module(self, module, obj):
+                return from_module(module, obj)
+
+            def _is_routine(self, obj):
+                return is_routine_or_class(obj)
+
+            def _find(self, tests, obj, name, module,
+                      source_lines, globs, seen):
+                if self._verbose:
+                    print("Finding tests in %s" % name)
+                if id(obj) in seen:
+                    return
+                seen[id(obj)] = 1
+                test = self._get_test(
+                    obj, name, module, globs, source_lines)
+                if test is not None:
+                    tests.append(test)
+                if not self._recurse:
+                    return
+                if isinstance(obj, (PyModule,
+                                    types.ModuleType)):
+                    for valname, val in list(
+                            module_dict(obj).items()):
+                        if is_routine_or_class(val) and \
+                                from_module(module, val):
+                            self._find(
+                                tests, val,
+                                "%s.%s" % (name, valname),
+                                module, source_lines, globs,
+                                seen)
+                    test_dict = module_dict(obj).get(
+                        "__test__") or {}
+                    if isinstance(test_dict, dict):
+                        items = list(test_dict.items())
+                    else:
+                        items = []
+                    for valname, val in items:
+                        if not isinstance(valname, str):
+                            raise _Raise(ValueError(
+                                "DocTestFinder.find: "
+                                "__test__ keys must be "
+                                "strings: %r"
+                                % (type(valname),)))
+                        if not (is_routine_or_class(val) or
+                                isinstance(val, (PyModule,
+                                                 types.ModuleType,
+                                                 str))):
+                            raise _Raise(ValueError(
+                                "DocTestFinder.find: "
+                                "__test__ values must be "
+                                "strings, functions, "
+                                "methods, classes, or "
+                                "modules: %r"
+                                % (type(val),)))
+                        self._find(
+                            tests, val,
+                            "%s.__test__.%s" % (name, valname),
+                            module, source_lines, globs, seen)
+                if isinstance(obj, PyClass):
+                    for valname, val in list(
+                            obj.namespace.items()):
+                        if is_routine_or_class(val) and \
+                                from_module(module, val):
+                            self._find(
+                                tests, val,
+                                "%s.%s" % (name, valname),
+                                module, source_lines, globs,
+                                seen)
+                elif host_inspect.isclass(obj):
+                    for valname, val in list(
+                            obj.__dict__.items()):
+                        if isinstance(val, (staticmethod,
+                                            classmethod)):
+                            val = val.__func__
+                        if (host_inspect.isroutine(val) or
+                                host_inspect.isclass(val) or
+                                isinstance(val, property)) \
+                                and from_module(module, val):
+                            self._find(
+                                tests, val,
+                                "%s.%s" % (name, valname),
+                                module, source_lines, globs,
+                                seen)
+
+            def _get_test(self, obj, name, module, globs,
+                          source_lines):
+                docstring = docstring_of(obj)
+                lineno = self._find_lineno(obj, source_lines)
+                if self._exclude_empty and not docstring:
+                    return None
+                filename = module_filename(module)
+                return parser_get_doctest(
+                    self._parser, docstring, dict(globs),
+                    name, filename, lineno)
+
+            def _find_lineno(self, obj, source_lines):
+                docstring = docstring_of(obj)
+                if isinstance(obj, str):
+                    return None
+                if isinstance(obj, (PyModule,
+                                    types.ModuleType)):
+                    if docstring is None:
+                        return None
+                    lineno = 0
+                elif isinstance(obj, PyClass):
+                    if not docstring:
+                        return None
+                    if source_lines is None:
+                        return None
+                    pattern = getattr(host_re, "compile")(
+                        r"^\s*class\s*%s\b"
+                        % host_re.escape(obj.name))
+                    lineno = None
+                    for index, line in enumerate(
+                            source_lines):
+                        if pattern.match(line):
+                            lineno = index
+                            break
+                    if lineno is None:
+                        lineno = obj.line - 1 \
+                            if obj.line else None
+                else:
+                    func = obj
+                    if isinstance(func, _Property):
+                        func = func.fget
+                    elif isinstance(func, (_ClassMethod,
+                                           _StaticMethod)):
+                        func = func.func
+                    elif isinstance(func, property):
+                        func = func.fget
+                    elif isinstance(func, (staticmethod,
+                                           classmethod)):
+                        func = func.__func__
+                    if isinstance(func, PyFunction):
+                        if not func.doc:
+                            return None
+                        lineno = func.line - 1 \
+                            if func.line else None
+                    elif host_inspect.isfunction(func) and \
+                            getattr(func, "__doc__", None):
+                        lineno = func.__code__ \
+                            .co_firstlineno - 1
+                    elif host_inspect.ismethod(func):
+                        lineno = func.__func__.__code__ \
+                            .co_firstlineno - 1
+                    else:
+                        return None
+                if lineno is None:
+                    return None
+                if source_lines is None:
+                    return lineno + 1
+                pattern = getattr(host_re, "compile")(
+                    r"(^|.*:)\s*\w*" + "[\"']")
+                for index in range(lineno,
+                                   len(source_lines)):
+                    if pattern.match(source_lines[index]):
+                        return index
+                return None
+
+        # -- runner ------------------------------------------
+
+        def unwrap_exc(value):
+            while isinstance(value, (_Raise, _PyroRaised)):
+                value = value.value
+            return value
+
+        def exception_type_of(value):
+            if isinstance(value, PyInstance):
+                return value.cls
+            return type(value)
+
+        def format_exception_only(value):
+            module = _traceback_shim(interp)
+            traceback_exception = module.env.vars[
+                "TracebackException"]
+            te = traceback_exception(
+                exception_type_of(value), value, None,
+                compact=True)
+            return list(te.format_exception_only())
+
+        def format_unexpected(value, wrapper_frames):
+            entries = _traceback_entries(value) or \
+                wrapper_frames
+            if entries:
+                entries = list(entries)
+                # The example frame is the doctest filename;
+                # everything above it is the caller that ran
+                # the doctest, which CPython's traceback
+                # shows as its doctest.py exec frame.  Keep
+                # the example and below, like the traceback
+                # shim keeps interpreted frames only.
+                for index, entry in enumerate(entries):
+                    if isinstance(entry[0], str) and \
+                            entry[0].startswith("<doctest "):
+                        entries = entries[index:]
+                        break
+                else:
+                    while len(entries) > 1 and \
+                            entries[0][2] == "<module>":
+                        entries = entries[1:]
+                module = _traceback_shim(interp)
+                traceback_exception = module.env.vars[
+                    "TracebackException"]
+                te = traceback_exception(
+                    exception_type_of(value), value,
+                    traceback(entries), compact=True)
+                return "".join(te.format())
+            if isinstance(value, PyInstance):
+                module = _traceback_shim(interp)
+                traceback_exception = module.env.vars[
+                    "TracebackException"]
+                te = traceback_exception(
+                    exception_type_of(value), value, None,
+                    compact=True)
+                return "".join(te.format())
+            host_traceback = importlib.import_module(
+                "traceback")
+            return "".join(
+                host_traceback.format_exception(
+                    type(value), value,
+                    value.__traceback__))
+
+        def run_example(source, filename, globs,
+                        compileflags):
+            env = Env()
+            env.vars = globs
+            if "__builtins__" not in globs:
+                globs["__builtins__"] = \
+                    interp._builtins_module()
+            future = importlib.import_module("__future__")
+            if compileflags and compileflags & \
+                    future.annotations.compiler_flag:
+                env.future_annotations = True
+            try:
+                tree = parse(
+                    source, filename,
+                    debug=sys.flags.optimize < 1,
+                    optimize=sys.flags.optimize)
+            except PyroborosError as exc:
+                raise _Raise(_syntax_error_value(
+                    exc, source))
+            for stmt in tree.body:
+                if stmt.kind == "fromimport" and \
+                        stmt.module == "__future__" and \
+                        any(name == "annotations"
+                            for name, _alias, _bind
+                            in stmt.names):
+                    env.future_annotations = True
+                break
+            interp._future_annotations_by_globals[
+                id(globs)] = env.future_annotations
+            record = interp._make_record(
+                filename, 1, "<module>",
+                _FunctionCode(
+                    name="<module>", filename=filename,
+                    firstlineno=1, consts=(None,)),
+                globs, globs)
+            interp._push_record(record)
+            interp._push_scope(globs, globs)
+            entered = False
+            try:
+                interp._frame_enter(record)
+                entered = True
+                for stmt in tree.body:
+                    if stmt.kind == "expr":
+                        # Single mode: an expression
+                        # statement echoes its repr, like
+                        # the interactive interpreter.
+                        value = interp.exec_stmt(stmt, env)
+                        if value is not None:
+                            sys.stdout.write(
+                                interp.to_repr(value) + "\n")
+                            builtins_module = globs.get(
+                                "__builtins__")
+                            if isinstance(builtins_module,
+                                          PyModule):
+                                builtins_module.env.vars[
+                                    "_"] = value
+                            elif isinstance(builtins_module,
+                                            dict):
+                                builtins_module["_"] = value
+                    else:
+                        interp.exec_stmt(stmt, env)
+            except BaseException as exc:
+                if entered:
+                    interp._frame_exit(record, None, exc)
+                raise
+            else:
+                interp._frame_exit(record, None)
+            finally:
+                interp._pop_scope()
+                interp._pop_record(record)
+
+        class DocTestRunner(host.DocTestRunner):
+            def report_failure(self, out, test, example,
+                               got):
+                out(self._failure_header(test, example) +
+                    checker_call(
+                        self._checker, "output_difference",
+                        [example, got, self.optionflags]))
+
+            def report_unexpected_exception(
+                    self, out, test, example, exc_info):
+                _exc_type, value, _tb = exc_info
+                wrapper_frames = getattr(
+                    value, "pyro_frames", None)
+                value = unwrap_exc(value)
+                text = format_unexpected(
+                    value, wrapper_frames)
+                indent = host.__dict__.get("_indent")
+                if indent is None:
+                    indented = "".join(
+                        "    " + line
+                        for line in text.splitlines(True))
+                else:
+                    indented = indent(text)
+                out(self._failure_header(test, example) +
+                    "Exception raised:\n" + indented)
+
+            def _DocTestRunner__run(self, test,
+                                    compileflags, out):
+                failures = tries = 0
+                original_optionflags = self.optionflags
+                success, failure, boom = range(3)
+
+                def check(want, got, flags):
+                    return checker_call(
+                        self._checker, "check_output",
+                        [want, got, flags])
+
+                for examplenum, example in enumerate(
+                        test.examples):
+                    quiet = (
+                        self.optionflags &
+                        host.REPORT_ONLY_FIRST_FAILURE and
+                        failures > 0)
+                    self.optionflags = original_optionflags
+                    if example.options:
+                        for optionflag, val in \
+                                example.options.items():
+                            if val:
+                                self.optionflags |= optionflag
+                            else:
+                                self.optionflags &= \
+                                    ~optionflag
+                    if self.optionflags & host.SKIP:
+                        continue
+                    tries += 1
+                    if not quiet:
+                        self.report_start(out, test, example)
+                    filename = "<doctest %s[%d]>" % (
+                        test.name, examplenum)
+                    exception = None
+                    try:
+                        run_example(
+                            example.source, filename,
+                            test.globs, compileflags)
+                        debugger = getattr(
+                            self, "debugger", None)
+                        if debugger is not None:
+                            debugger.set_continue()
+                    except KeyboardInterrupt:
+                        raise
+                    except BaseException as exc:
+                        wrapper_frames = getattr(
+                            exc, "pyro_frames", None)
+                        value = unwrap_exc(exc)
+                        if isinstance(exc, PyroborosError):
+                            value = _syntax_error_value(
+                                exc, example.source)
+                            wrapper_frames = getattr(
+                                exc, "pyro_frames", None)
+                        if wrapper_frames is not None:
+                            try:
+                                value.pyro_frames = \
+                                    wrapper_frames
+                            except Exception:
+                                pass
+                        exception = (
+                            exception_type_of(value), value,
+                            None)
+                        debugger = getattr(
+                            self, "debugger", None)
+                        if debugger is not None:
+                            debugger.set_continue()
+                    got = self._fakeout.getvalue()
+                    self._fakeout.truncate(0)
+                    outcome = failure
+                    if exception is None:
+                        if check(example.want, got,
+                                 self.optionflags):
+                            outcome = success
+                    else:
+                        formatted = \
+                            format_exception_only(
+                                exception[1])
+                        exc_type = exception[0]
+                        is_syntax = (
+                            isinstance(exc_type, type) and
+                            issubclass(exc_type,
+                                       SyntaxError)) or (
+                            isinstance(exc_type, PyClass) and
+                            any(isinstance(klass, type) and
+                                issubclass(klass, SyntaxError)
+                                for klass in
+                                exc_type._full_mro))
+                        if is_syntax:
+                            qualname = getattr(
+                                exc_type, "__qualname__",
+                                None) or getattr(
+                                    exc_type, "name", "")
+                            module_name = getattr(
+                                exc_type, "__module__",
+                                None) or module_name_of(
+                                    exc_type) or ""
+                            prefixes = (
+                                "%s:" % qualname,
+                                "%s.%s:" % (module_name,
+                                            qualname))
+                            for index, line in enumerate(
+                                    formatted):
+                                if line.startswith(
+                                        prefixes):
+                                    formatted = \
+                                        formatted[index:]
+                                    break
+                        exc_msg = "".join(formatted)
+                        if not quiet:
+                            got += format_unexpected(
+                                exception[1],
+                                getattr(exception[1],
+                                        "pyro_frames", None))
+                        if example.exc_msg is None:
+                            outcome = boom
+                        elif check(example.exc_msg, exc_msg,
+                                   self.optionflags):
+                            outcome = success
+                        elif self.optionflags & \
+                                host.IGNORE_EXCEPTION_DETAIL:
+                            strip = host.__dict__.get(
+                                "_strip_exception_details")
+                            if strip is not None and check(
+                                    strip(example.exc_msg),
+                                    strip(exc_msg),
+                                    self.optionflags):
+                                outcome = success
+                    if outcome is success:
+                        if not quiet:
+                            self.report_success(
+                                out, test, example, got)
+                    elif outcome is failure:
+                        if not quiet:
+                            self.report_failure(
+                                out, test, example, got)
+                        failures += 1
+                    else:
+                        if not quiet:
+                            self.report_unexpected_exception(
+                                out, test, example,
+                                exception)
+                        failures += 1
+                    if failures and self.optionflags & \
+                            host.FAIL_FAST:
+                        break
+                self.optionflags = original_optionflags
+                record_outcome = getattr(
+                    self, "_DocTestRunner__record_outcome",
+                    None)
+                if record_outcome is not None:
+                    record_outcome(test, failures, tries)
+                else:
+                    f2, t2 = self._name2ft.get(
+                        test.name, (0, 0))
+                    self._name2ft[test.name] = (
+                        failures + f2, tries + t2)
+                    self.failures += failures
+                    self.tries += tries
+                return host.TestResults(failures, tries)
+
+        class DebugRunner(host.DebugRunner, DocTestRunner):
+            pass
+
+        # -- testmod / testfile ------------------------------
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "doctest"
+        env.vars["master"] = None
+
+        def merge_master(runner):
+            master = env.vars.get("master")
+            if master is None:
+                env.vars["master"] = runner
+            else:
+                master.merge(runner)
+
+        def testmod(m=None, name=None, globs=None,
+                    verbose=None, report=True, optionflags=0,
+                    extraglobs=None, raise_on_error=False,
+                    exclude_empty=False):
+            if m is None:
+                m = interp.modules.get("__main__")
+            m = resolve_module_arg(m)
+            if not isinstance(m, (PyModule,
+                                  types.ModuleType)):
+                raise _Raise(TypeError(
+                    "testmod: module required; %r" % (m,)))
+            if name is None:
+                name = module_name_of(m)
+            finder = DocTestFinder(
+                exclude_empty=exclude_empty)
+            runner_class = DebugRunner if raise_on_error \
+                else DocTestRunner
+            runner = runner_class(
+                verbose=verbose, optionflags=optionflags)
+            for test in finder.find(
+                    m, name, globs=globs,
+                    extraglobs=extraglobs):
+                runner.run(test)
+            if report:
+                runner.summarize()
+            merge_master(runner)
+            return host.TestResults(
+                runner.failures, runner.tries)
+
+        def normalize_module(module):
+            if isinstance(module, (PyModule,
+                                   types.ModuleType)):
+                return resolve_module_arg(module)
+            if isinstance(module, str):
+                return interp.import_module(module, None)
+            if module is None:
+                return caller_module()
+            raise _Raise(TypeError(
+                "Expected a module, string, or None"))
+
+        def module_relative_path(module, path):
+            if isinstance(path, str) and \
+                    path.startswith("/"):
+                raise _Raise(ValueError(
+                    "Module-relative files may not have "
+                    "absolute paths"))
+            if module is None:
+                base = os.getcwd()
+            elif isinstance(module, PyModule):
+                filename = module.env.vars.get("__file__")
+                if filename:
+                    base = os.path.dirname(
+                        os.path.abspath(filename))
+                elif module.env.vars.get("__path__"):
+                    base = list(
+                        module.env.vars["__path__"])[0]
+                else:
+                    base = os.getcwd()
+            else:
+                filename = getattr(module, "__file__", None)
+                if filename:
+                    base = os.path.dirname(
+                        os.path.abspath(filename))
+                elif getattr(module, "__path__", None):
+                    base = list(module.__path__)[0]
+                else:
+                    base = os.getcwd()
+            parts = path.split("/")
+            return os.path.join(base, *parts)
+
+        def load_testfile(filename, package,
+                          module_relative, encoding):
+            filename = _unwrap(filename)
+            if module_relative:
+                package = normalize_module(package)
+                filename = module_relative_path(
+                    package, filename)
+            with open(filename, encoding=encoding) as \
+                    handle:
+                return handle.read(), filename
+
+        def testfile(filename, module_relative=True,
+                     name=None, package=None, globs=None,
+                     verbose=None, report=True,
+                     optionflags=0, extraglobs=None,
+                     raise_on_error=False, parser=None,
+                     encoding=None):
+            if package and not module_relative:
+                raise _Raise(ValueError(
+                    "Package may only be specified for "
+                    "module-relative paths."))
+            if parser is None:
+                parser = host.DocTestParser()
+            text, filename = load_testfile(
+                filename, package, module_relative,
+                encoding or "utf-8")
+            if name is None:
+                name = os.path.basename(filename)
+            if globs is None:
+                globs = {}
+            else:
+                globs = dict(globs)
+            if extraglobs is not None:
+                globs.update(extraglobs)
+            if "__name__" not in globs:
+                globs["__name__"] = "__main__"
+            runner_class = DebugRunner if raise_on_error \
+                else DocTestRunner
+            runner = runner_class(
+                verbose=verbose, optionflags=optionflags)
+            test = parser_get_doctest(
+                parser, text, globs, name, filename, 0)
+            runner.run(test)
+            if report:
+                runner.summarize()
+            merge_master(runner)
+            return host.TestResults(
+                runner.failures, runner.tries)
+
+        def run_docstring_examples(
+                f, globs, verbose=False, name="NoName",
+                compileflags=None, optionflags=0):
+            finder = DocTestFinder(
+                verbose=verbose, recurse=False)
+            runner = DocTestRunner(
+                verbose=verbose, optionflags=optionflags)
+            for test in finder.find(f, name, globs=globs):
+                runner.run(test, compileflags=compileflags)
+
+        # -- unittest glue -----------------------------------
+
+        class DocTestCase(shim_test_case):
+            def __init__(self, test, optionflags=0,
+                         setUp=None, tearDown=None,
+                         checker=None):
+                shim_test_case.__init__(self)
+                self._dt_optionflags = optionflags
+                self._dt_checker = checker
+                self._dt_test = test
+                self._dt_setUp = setUp
+                self._dt_tearDown = tearDown
+
+            def setUp(self):
+                test = self._dt_test
+                self._dt_globs = test.globs.copy()
+                if self._dt_setUp is not None:
+                    call_maybe_interpreted(
+                        self._dt_setUp, [test])
+
+            def tearDown(self):
+                test = self._dt_test
+                if self._dt_tearDown is not None:
+                    call_maybe_interpreted(
+                        self._dt_tearDown, [test])
+                test.globs.clear()
+                test.globs.update(self._dt_globs)
+
+            def runTest(self):
+                test = self._dt_test
+                old = sys.stdout
+                new = host_io.StringIO()
+                optionflags = self._dt_optionflags
+                if not (optionflags &
+                        host.REPORTING_FLAGS):
+                    optionflags |= env.vars.get(
+                        "_unittest_reportflags",
+                        host.__dict__.get(
+                            "_unittest_reportflags", 0))
+                runner = DocTestRunner(
+                    optionflags=optionflags,
+                    checker=self._dt_checker, verbose=False)
+                try:
+                    runner.DIVIDER = "-" * 70
+                    failures, tries = runner.run(
+                        test, out=new.write,
+                        clear_globs=False)
+                finally:
+                    sys.stdout = old
+                if failures:
+                    raise self.failureException(
+                        self.format_failure(new.getvalue()))
+
+            def format_failure(self, err):
+                test = self._dt_test
+                if test.lineno is None:
+                    lineno = "unknown line number"
+                else:
+                    lineno = "%s" % test.lineno
+                lname = ".".join(
+                    test.name.split(".")[-1:])
+                return ("Failed doctest test for %s\n"
+                        "  File \"%s\", line %s, in %s\n\n%s"
+                        % (test.name, test.filename, lineno,
+                           lname, err))
+
+            def debug(self):
+                self.setUp()
+                runner = DebugRunner(
+                    optionflags=self._dt_optionflags,
+                    checker=self._dt_checker, verbose=False)
+                runner.run(self._dt_test,
+                           clear_globs=False)
+                self.tearDown()
+
+            def id(self):
+                return self._dt_test.name
+
+            def __eq__(self, other):
+                if type(self) is not type(other):
+                    return NotImplemented
+                return self._dt_test == other._dt_test and \
+                    self._dt_optionflags == \
+                    other._dt_optionflags and \
+                    self._dt_setUp == other._dt_setUp and \
+                    self._dt_tearDown == \
+                    other._dt_tearDown and \
+                    self._dt_checker == other._dt_checker
+
+            def __hash__(self):
+                return hash((self._dt_optionflags,
+                             self._dt_setUp,
+                             self._dt_tearDown,
+                             self._dt_checker))
+
+            def __repr__(self):
+                name = self._dt_test.name.split(".")
+                return "%s (%s)" % (
+                    name[-1], ".".join(name[:-1]))
+
+            __str__ = object.__str__
+
+            def shortDescription(self):
+                return "Doctest: " + self._dt_test.name
+
+        class DocFileCase(DocTestCase):
+            def id(self):
+                return "_".join(
+                    self._dt_test.name.split("."))
+
+            def __repr__(self):
+                return self._dt_test.filename
+
+            def format_failure(self, err):
+                return ("Failed doctest test for %s\n"
+                        "  File \"%s\", line 0\n\n%s"
+                        % (self._dt_test.name,
+                           self._dt_test.filename, err))
+
+        class SkipDocTestCase(shim_test_case):
+            def __init__(self, module):
+                shim_test_case.__init__(self)
+                self._dt_module = module
+
+            def runTest(self):
+                self.skipTest(
+                    "doctests skipped with -O2")
+
+            def id(self):
+                return "doctest (%s)" % module_name_of(
+                    self._dt_module)
+
+            def __repr__(self):
+                return "doctest (%s)" % module_name_of(
+                    self._dt_module)
+
+            __str__ = object.__str__
+
+        def DocTestSuite(module=None, globs=None,
+                         extraglobs=None, test_finder=None,
+                         **options):
+            if test_finder is None:
+                test_finder = DocTestFinder()
+            module = normalize_module(module)
+            if isinstance(test_finder, (PyInstance,
+                                        PyClass)):
+                find = interp.get_attr(
+                    test_finder, "find", None)
+                tests = call_maybe_interpreted(
+                    find, [module])
+                # globs/extraglobs for an interpreted
+                # finder are not forwarded; the common
+                # case is the shim finder above.
+            else:
+                tests = test_finder.find(
+                    module, globs=globs,
+                    extraglobs=extraglobs)
+            if not tests and sys.flags.optimize >= 2:
+                suite = shim_test_suite()
+                suite.addTest(SkipDocTestCase(module))
+                return suite
+            tests.sort()
+            suite = shim_test_suite()
+            for test in tests:
+                if len(test.examples) == 0:
+                    continue
+                if not test.filename:
+                    test.filename = module_filename(module)
+                suite.addTest(DocTestCase(test, **options))
+            return suite
+
+        def DocFileTest(path, module_relative=True,
+                        package=None, globs=None, parser=None,
+                        encoding=None, **options):
+            if parser is None:
+                parser = host.DocTestParser()
+            if module_relative:
+                package = normalize_module(package)
+            text, filename = load_testfile(
+                path, package, module_relative,
+                encoding or "utf-8")
+            name = os.path.basename(filename)
+            if globs is None:
+                globs = {}
+            else:
+                globs = dict(globs)
+            if "__name__" not in globs:
+                globs["__name__"] = "__main__"
+            test = parser_get_doctest(
+                parser, text, globs, name, filename, 0)
+            return DocFileCase(test, **options)
+
+        def DocFileSuite(*paths, **kw):
+            suite = shim_test_suite()
+            if kw.get("module_relative", True):
+                kw["package"] = normalize_module(
+                    kw.get("package"))
+            for path in paths:
+                suite.addTest(DocFileTest(path, **kw))
+            return suite
+
+        def set_unittest_reportflags(flags):
+            old = env.vars.get(
+                "_unittest_reportflags",
+                host.__dict__.get(
+                    "_unittest_reportflags", 0))
+            env.vars["_unittest_reportflags"] = flags
+            return old
+
+        for cls, qualname in (
+                (DocTestFinder, "DocTestFinder"),
+                (DocTestRunner, "DocTestRunner"),
+                (DebugRunner, "DebugRunner"),
+                (DocTestCase, "DocTestCase"),
+                (DocFileCase, "DocFileCase"),
+                (SkipDocTestCase, "SkipDocTestCase")):
+            cls.__module__ = "doctest"
+            cls.__qualname__ = qualname
+        for func in (testmod, testfile,
+                     run_docstring_examples, DocTestSuite,
+                     DocFileSuite, DocFileTest,
+                     set_unittest_reportflags):
+            func.__module__ = "doctest"
+            func.__qualname__ = func.__name__
+
+        env.vars.update({
+            "DocTestFinder": DocTestFinder,
+            "DocTestRunner": DocTestRunner,
+            "DebugRunner": DebugRunner,
+            "DocTestCase": DocTestCase,
+            "DocFileCase": DocFileCase,
+            "SkipDocTestCase": SkipDocTestCase,
+            "testmod": testmod,
+            "testfile": testfile,
+            "run_docstring_examples": run_docstring_examples,
+            "DocTestSuite": DocTestSuite,
+            "DocFileSuite": DocFileSuite,
+            "DocFileTest": DocFileTest,
+            "set_unittest_reportflags":
+                set_unittest_reportflags,
+            "unittest": unittest_module,
+        })
+        return PyModule("doctest", env)
+
     # -- imports ------------------------------------------------------------------------
     def module_names(self, module):
         if isinstance(module, PyModule):
@@ -31899,6 +35067,33 @@ class Interpreter:
             # objects (dumps died on the instance bookkeeping).
             # A local pickle.py (checked just above) still wins.
             module = self._pickle_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "unittest" or \
+                dotted.startswith("unittest."):
+            # Same reason: the host loader cannot see
+            # interpreted test classes and silently ran zero
+            # tests.  A local unittest.py (checked just
+            # above) still wins.
+            module, submodules = self._unittest_module()
+            self.modules["unittest"] = module
+            self.modules.update(submodules)
+            if dotted in self.modules:
+                return self.modules[dotted]
+            # An unshimmed submodule (unittest.signals,
+            # unittest.util, ...): the host one.
+            try:
+                submodule = importlib.import_module(dotted)
+            except Exception as exc:
+                raise _Raise(exc)
+            self.modules[dotted] = submodule
+            return submodule
+        if dotted == "doctest":
+            # Same reason: the host finder cannot see
+            # interpreted modules/classes/functions and
+            # testmod() silently ran zero examples.  A local
+            # doctest.py (checked just above) still wins.
+            module = self._doctest_module()
             self.modules[dotted] = module
             return module
         try:
@@ -32264,7 +35459,7 @@ def make_builtins(interp):
             return types.TracebackType
         if isinstance(value, _Cell):
             return types.CellType
-        pyro_class = getattr(value, "_pyroboros_class", None)
+        pyro_class = _pyro_class_of(value)
         if pyro_class is not None:
             return pyro_class
         resolved = _resolve_type(value)
@@ -32379,7 +35574,7 @@ def make_builtins(interp):
                 metaclass.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, PyClass):
             return value.cls.is_subclass_of(cls)
-        pyro_class = getattr(value, "_pyroboros_class", None)
+        pyro_class = _pyro_class_of(value)
         if pyro_class is not None and isinstance(cls, PyClass):
             return pyro_class.is_subclass_of(cls)
         if isinstance(value, PyInstance) and isinstance(cls, type):
@@ -32425,8 +35620,14 @@ def make_builtins(interp):
         if isinstance(cls, PyClass):
             # A host instance whose class was built over the
             # stand-in of cls (an enum member with an
-            # interpreted mixin, say).
-            return _host_class_matches(type(value), cls)
+            # interpreted mixin, say), or a Mock whose spec
+            # is cls (its __class__ is the stand-in).
+            declared = _declared_class(value)
+            if isinstance(declared, PyClass):
+                return declared.is_subclass_of(cls)
+            return _host_class_matches(type(value), cls) or \
+                (isinstance(declared, type) and
+                 _host_class_matches(declared, cls))
         raise TypeError("isinstance() arg 2 must be a type, a "
                         "tuple of types, or a union")
 
