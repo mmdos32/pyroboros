@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.49.0"
+VERSION = "0.50.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -1879,11 +1879,410 @@ class Parser:
         return formatted
 
 
-def parse(source, filename="<pyroboros>"):
+def parse(source, filename="<pyroboros>", debug=True, optimize=0,
+          allow_top_await=False):
     tokens = Lexer(source, filename).tokenize()
     tree = Parser(tokens, filename).parse_program()
     _mangle_tree(tree)
+    _prepare_tree(tree, filename, debug, optimize)
+    _validate_scopes(tree, filename, allow_top_await)
     return tree
+
+
+def _prepare_tree(tree, filename, debug, optimize):
+    """The compile-time transforms CPython applies before a
+    program runs: __debug__ is a constant (True, or False
+    under optimize >= 1) that cannot be assigned to or
+    deleted, assert statements vanish under optimize >= 1,
+    and docstrings vanish under optimize >= 2."""
+
+    def fail(message, line):
+        raise PyroborosError("SyntaxError: " + message, line,
+                             filename)
+
+    def check_target(target, deleting=False):
+        if target.kind == "name":
+            if target.id == "__debug__":
+                fail("cannot delete __debug__" if deleting
+                     else "cannot assign to __debug__",
+                     target.line)
+            return
+        if target.kind in ("tuple", "list"):
+            for elt in target.elts:
+                check_target(elt, deleting)
+            return
+        if target.kind == "starred":
+            check_target(target.value, deleting)
+            return
+        # Attribute/subscript targets: the object and key
+        # expressions still run (and may read __debug__).
+        walk(list(target.fields.values()))
+
+    def check_params(params, line):
+        names = list(params["posonly"]) + list(params["args"]) \
+            + list(params["kwonly"])
+        if params["vararg"]:
+            names.append(params["vararg"])
+        if params["kwarg"]:
+            names.append(params["kwarg"])
+        if "__debug__" in names:
+            fail("cannot assign to __debug__", line)
+
+    def check_pattern(pattern):
+        kind = pattern.kind
+        if kind in ("pat_capture", "pat_star"):
+            if getattr(pattern, "name", None) == "__debug__":
+                fail("cannot assign to __debug__", pattern.line)
+        elif kind == "pat_as":
+            check_pattern(pattern.pattern)
+            if getattr(pattern, "name", None) == "__debug__":
+                fail("cannot assign to __debug__", pattern.line)
+        elif kind in ("pat_seq", "pat_or"):
+            for elt in pattern.elts if kind == "pat_seq" \
+                    else pattern.alts:
+                check_pattern(elt)
+        elif kind == "pat_map":
+            for _key, sub in pattern.items:
+                check_pattern(sub)
+            if getattr(pattern, "rest", None) == "__debug__":
+                fail("cannot assign to __debug__", pattern.line)
+        elif kind == "pat_class":
+            for sub in pattern.pos:
+                check_pattern(sub)
+            for _attr, sub in pattern.kw:
+                check_pattern(sub)
+
+    def walk(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        kind = value.kind
+        if kind == "name":
+            if value.id == "__debug__":
+                value.kind = "const"
+                value.fields = {"value": debug}
+            return
+        if kind in ("def", "class", "typealias"):
+            if getattr(value, "bind_name", value.name) == \
+                    "__debug__" or value.name == "__debug__":
+                fail("cannot assign to __debug__", value.line)
+            for _kind, param_name, _bound in \
+                    getattr(value, "type_params", None) or []:
+                if param_name == "__debug__":
+                    fail("cannot assign to __debug__", value.line)
+        if kind in ("def", "lambda"):
+            check_params(value.params, value.line)
+        if kind == "assign":
+            for target in value.targets:
+                check_target(target)
+            walk(value.value)
+            return
+        if kind == "augassign":
+            check_target(value.target)
+            walk(value.value)
+            return
+        if kind == "annassign":
+            if value.target == "__debug__":
+                fail("cannot assign to __debug__", value.line)
+            walk(value.annotation)
+            walk(value.value)
+            return
+        if kind in ("for", "asyncfor", "generator"):
+            check_target(value.target)
+            walk(value.iter)
+            walk(getattr(value, "ifs", None))
+            walk(getattr(value, "body", None))
+            walk(getattr(value, "orelse", None))
+            return
+        if kind == "with":
+            for context, target in value.items:
+                walk(context)
+                if target is not None:
+                    check_target(target)
+            walk(value.body)
+            return
+        if kind == "handler":
+            if getattr(value, "name", None) == "__debug__":
+                fail("cannot assign to __debug__", value.line)
+            walk(value.type)
+            walk(value.body)
+            return
+        if kind in ("import", "fromimport"):
+            for entry in value.names:
+                bound = entry[2] if len(entry) > 2 else entry[1]
+                if bound == "__debug__":
+                    fail("cannot assign to __debug__", value.line)
+            return
+        if kind == "namedexpr":
+            if value.target == "__debug__":
+                fail("cannot assign to __debug__", value.line)
+            walk(value.value)
+            return
+        if kind == "del":
+            for target in value.targets:
+                check_target(target, deleting=True)
+            return
+        if kind == "match":
+            walk(value.subject)
+            for case in value.cases:
+                check_pattern(case.pattern)
+                walk(case.pattern)
+                walk(case.guard)
+                walk(case.body)
+            return
+        walk(list(value.fields.values()))
+
+    walk(tree)
+    if optimize >= 1:
+        _strip_optimized(tree, optimize)
+
+
+def _strip_optimized(tree, optimize):
+    """Remove assert statements (optimize >= 1) and docstrings
+    (optimize >= 2) from every statement list in the tree,
+    nested scopes included, like CPython."""
+
+    def strip_body(body, docstring_scope):
+        result = []
+        for index, stmt in enumerate(body):
+            if stmt.kind == "assert":
+                continue
+            if optimize >= 2 and docstring_scope and index == 0 \
+                    and stmt.kind == "expr" \
+                    and stmt.value.kind == "const" \
+                    and isinstance(stmt.value.value, str):
+                continue
+            result.append(stmt)
+        return result
+
+    def walk(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        if value.kind in ("module", "def", "class"):
+            value.fields["body"] = strip_body(value.body, True)
+        for field, field_value in list(value.fields.items()):
+            if isinstance(field_value, list) and field_value \
+                    and all(isinstance(item, Node)
+                            for item in field_value):
+                value.fields[field] = strip_body(
+                    field_value, False)
+        walk(list(value.fields.values()))
+
+    walk(tree)
+
+
+def _validate_scopes(tree, filename, allow_top_await=False):
+    """CPython's compile-time scope rules: return/yield only
+    in a function, break/continue only in a loop of the same
+    scope, await/async for/async with only in an async
+    function (or at the top level when the caller allows
+    top-level await).  Violations are SyntaxErrors before
+    anything runs, even in code that would never execute."""
+
+    def fail(message, line):
+        raise PyroborosError("SyntaxError: " + message, line,
+                             filename)
+
+    # context: (function kind, in_loop); function kind is
+    # None at module/class level, "sync", "async", "lambda"
+    # or "comp" (a comprehension inside the enclosing scope).
+    def walk(value, func, in_loop):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item, func, in_loop)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item, func, in_loop)
+            return
+        if not isinstance(value, Node):
+            return
+        kind = value.kind
+        if kind == "return":
+            # A lambda body is a synthetic return statement.
+            if func not in ("sync", "async", "lambda"):
+                fail("'return' outside function", value.line)
+            walk(value.value, func, in_loop)
+            return
+        if kind == "break":
+            if not in_loop:
+                fail("'break' outside loop", value.line)
+            return
+        if kind == "continue":
+            if not in_loop:
+                fail("'continue' not properly in loop",
+                     value.line)
+            return
+        if kind in ("yield", "yieldfrom"):
+            if func == "comp":
+                fail("invalid syntax", value.line)
+            if func not in ("sync", "async", "lambda"):
+                fail("'yield' outside function"
+                     if kind == "yield" else
+                     "'yield from' outside function", value.line)
+            if kind == "yieldfrom" and func == "async":
+                fail("'yield from' inside async function",
+                     value.line)
+            walk(value.value, func, in_loop)
+            return
+        if kind == "await":
+            if func != "async" and not (
+                    func is None and allow_top_await):
+                fail("'await' outside async function"
+                     if func is not None else
+                     "'await' outside function", value.line)
+            walk(value.value, func, in_loop)
+            return
+        if kind == "asyncfor":
+            if func != "async" and not (
+                    func is None and allow_top_await):
+                fail("'async for' outside async function",
+                     value.line)
+            walk(value.target, func, in_loop)
+            walk(value.iter, func, in_loop)
+            walk(value.body, func, True)
+            walk(value.orelse, func, in_loop)
+            return
+        if kind == "with" and getattr(value, "is_async", False):
+            if func != "async" and not (
+                    func is None and allow_top_await):
+                fail("'async with' outside async function",
+                     value.line)
+            walk(value.items, func, in_loop)
+            walk(value.body, func, in_loop)
+            return
+        if kind == "def":
+            walk(value.decorators, func, in_loop)
+            walk(list(value.params["defaults"].values()),
+                 func, in_loop)
+            walk(list(value.params["kwdefaults"].values()),
+                 func, in_loop)
+            walk(list(value.params.get("annotations", {})
+                      .values()), func, in_loop)
+            walk(getattr(value, "return_annotation", None),
+                 func, in_loop)
+            inner = "async" if getattr(value, "is_async", False) \
+                else "sync"
+            if inner == "async":
+                _check_async_generator_return(value, filename)
+            walk(value.body, inner, False)
+            return
+        if kind == "lambda":
+            walk(list(value.params["defaults"].values()),
+                 func, in_loop)
+            walk(list(value.params["kwdefaults"].values()),
+                 func, in_loop)
+            walk(value.body, "lambda", False)
+            return
+        if kind == "class":
+            walk(value.decorators, func, in_loop)
+            walk(value.bases, func, in_loop)
+            walk(list(getattr(value, "keywords", {}).values()),
+                 func, in_loop)
+            walk(value.body, None, False)
+            return
+        if kind == "typealias":
+            walk(value.value, "sync", False)
+            return
+        if kind in ("listcomp", "setcomp", "dictcomp",
+                    "genexp"):
+            # The outermost iterable runs in the enclosing
+            # scope; the rest is the comprehension's own.
+            # Await is allowed there when the enclosing scope
+            # is async (an async comprehension).
+            inner = "async" if func == "async" else "comp"
+            if value.generators:
+                walk(value.generators[0].iter, func, in_loop)
+            walk(value.elt, inner, False)
+            for generator in value.generators:
+                walk(generator.target, inner, False)
+                walk(generator.ifs, inner, False)
+            for generator in value.generators[1:]:
+                walk(generator.iter, inner, False)
+            return
+        if kind in ("for", "while"):
+            walk(getattr(value, "target", None), func, in_loop)
+            walk(getattr(value, "iter", None), func, in_loop)
+            walk(getattr(value, "test", None), func, in_loop)
+            walk(value.body, func, True)
+            walk(value.orelse, func, in_loop)
+            return
+        walk(list(value.fields.values()), func, in_loop)
+
+    walk(tree, None, False)
+
+
+def _check_async_generator_return(node, filename):
+    """An async generator (async def with yield) may not
+    return a value, like CPython."""
+    has_yield = [False]
+    bad_return = []
+
+    def walk(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        if value.kind in ("def", "class", "lambda"):
+            return
+        if value.kind == "yield":
+            has_yield[0] = True
+        if value.kind == "return" and value.value is not None:
+            bad_return.append(value)
+        walk(list(value.fields.values()))
+
+    walk(node.body)
+    if has_yield[0] and bad_return:
+        raise PyroborosError(
+            "SyntaxError: 'return' with value in async "
+            "generator", bad_return[0].line, filename)
+
+
+def _syntax_error_value(exc, source=None):
+    """A parser PyroborosError as the real SyntaxError (or
+    IndentationError/TabError) instance interpreted code can
+    catch, with msg/filename/lineno/text set like CPython.
+    No column is tracked, so offset stays None and tracebacks
+    show no caret (a known limit)."""
+    message = exc.message
+    error_type = SyntaxError
+    for prefix, klass in (("IndentationError: ", IndentationError),
+                          ("TabError: ", TabError),
+                          ("SyntaxError: ", SyntaxError)):
+        if message.startswith(prefix):
+            error_type = klass
+            message = message[len(prefix):]
+            break
+    text = None
+    if source is not None and exc.line:
+        lines = source.split("\n")
+        if 1 <= exc.line <= len(lines):
+            text = lines[exc.line - 1] + "\n"
+    error = error_type(
+        message, (exc.filename, exc.line, None, text))
+    error.pyro_frames = getattr(exc, "pyro_frames", None)
+    return error
 
 
 # --------------------------------------------------------------------------
@@ -1894,7 +2293,7 @@ class Env:
     __slots__ = ("vars", "parent", "global_names", "nonlocal_names",
                  "is_comprehension", "local_names", "is_class",
                  "qualname_prefix", "class_cell",
-                 "future_annotations")
+                 "future_annotations", "locals_obj")
 
     def __init__(self, parent=None):
         self.vars = {}
@@ -1918,6 +2317,10 @@ class Env:
         # from __future__ import annotations in this module:
         # annotations are stored as strings, not evaluated.
         self.future_annotations = False
+        # A non-dict locals mapping handed to the eval/exec
+        # builtins: names are read from (and written to) it
+        # by subscript, like CPython, instead of vars.
+        self.locals_obj = None
 
     def root(self):
         env = self
@@ -6195,7 +6598,7 @@ class _FunctionCode:
 
     _pyroboros_code = True
 
-    __slots__ = ("_co_name", "_co_qualname", "_co_varnames", "_co_argcount", "_co_posonlyargcount", "_co_kwonlyargcount", "_co_filename", "_co_firstlineno", "_co_freevars", "_co_cellvars", "_co_consts", "_co_names", "_co_flags", "_co_nlocals", "_co_stacksize", "_co_code", "_co_linetable", "_co_lnotab", "_co_exceptiontable",)
+    __slots__ = ("_co_name", "_co_qualname", "_co_varnames", "_co_argcount", "_co_posonlyargcount", "_co_kwonlyargcount", "_co_filename", "_co_firstlineno", "_co_freevars", "_co_cellvars", "_co_consts", "_co_names", "_co_flags", "_co_nlocals", "_co_stacksize", "_co_code", "_co_linetable", "_co_lnotab", "_co_exceptiontable", "_co_tree", "_co_mode", "_co_func", "_co_future_annotations", "_co_top_await",)
 
     @property
     def co_name(self):
@@ -6277,7 +6680,8 @@ class _FunctionCode:
                  filename=None, firstlineno=0, varnames=(),
                  flags=0, consts=(None,), freevars=(), cellvars=(),
                  argcount=0, posonlyargcount=0, kwonlyargcount=0,
-                 names=()):
+                 names=(), tree=None, mode=None,
+                 future_annotations=False, top_await=False):
         if func is not None:
             params = func.params
             positional = params["posonly"] + params["args"]
@@ -6337,6 +6741,23 @@ class _FunctionCode:
         self._co_linetable = b""
         self._co_lnotab = b""
         self._co_exceptiontable = b""
+        # The executable payload behind the descriptive
+        # surface: a code object built by the compile builtin
+        # carries its tree and mode so the eval/exec builtins
+        # can run it; a function's code object carries the
+        # function, so running it calls the function with no
+        # arguments, like CPython.
+        self._co_tree = tree
+        self._co_mode = mode
+        # The unbound function: holding a bound method here
+        # would keep its instance alive for as long as the
+        # code object lives, breaking __del__ timing.
+        self._co_func = func._unbound if func is not None \
+            and getattr(func, "bound_self", None) is not None \
+            and getattr(func, "_unbound", None) is not None \
+            else func
+        self._co_future_annotations = future_annotations
+        self._co_top_await = top_await
 
     def co_lines(self):
         yield (0, 0, self.co_firstlineno)
@@ -6374,7 +6795,14 @@ class _FunctionCode:
                     "%r is an invalid keyword argument for "
                     "replace()" % key)
             values[fields[key]] = value
-        return _FunctionCode(**values)
+        result = _FunctionCode(**values)
+        result._co_tree = self._co_tree
+        result._co_mode = self._co_mode
+        result._co_func = self._co_func
+        result._co_future_annotations = \
+            self._co_future_annotations
+        result._co_top_await = self._co_top_await
+        return result
 
     def __dir__(self):
         return [
@@ -11801,6 +12229,13 @@ class Interpreter:
         # sys._current_frames().
         self._thread_frames = {}
         self.builtins = make_builtins(self)
+        # The builtins module object (its __dict__ is the
+        # builtins dict itself), built on first use.
+        self._builtins_module_cache = None
+        # id(globals dict) -> the module's future-annotations
+        # flag, so the compile builtin can inherit it from
+        # the caller's module like CPython.
+        self._future_annotations_by_globals = {}
         _install_threading_hook(self)
 
     @property
@@ -12360,18 +12795,62 @@ class Interpreter:
         self._note_context(error)
         raise _Raise(error)
 
+    def _builtins_module(self):
+        """The builtins module as interpreted code sees it:
+        its namespace is the builtins dict itself, so
+        builtins.len is len and assigning builtins.len
+        changes what the name len means, like CPython."""
+        module = self._builtins_module_cache
+        if module is None:
+            env = Env()
+            env.vars = self.builtins
+            module = PyModule("builtins", env)
+            self._builtins_module_cache = module
+        return module
+
     # -- entry points ---------------------------------------------------------
     def run(self, source, filename="<pyroboros>", env=None):
         if env is None:
             env = Env()
             env.vars["__name__"] = "__main__"
             env.vars["__file__"] = filename
-        if env.vars.get("__name__") == "__main__":
+        is_main = env.vars.get("__name__") == "__main__"
+        if is_main:
             # So `import __main__` and pickle's global lookup
             # find the interpreted main module, like CPython's
             # sys.modules["__main__"], instead of the host's.
             self.modules["__main__"] = PyModule("__main__", env)
-        tree = parse(source, filename)
+        # The module dunders CPython sets before the body
+        # runs.  An imported local module already carries its
+        # own __package__/__spec__/__loader__/__cached__ (see
+        # import_module); the main module gets CPython's
+        # script values.
+        env.vars.setdefault(
+            "__builtins__",
+            self._builtins_module() if is_main else self.builtins)
+        env.vars.setdefault("__package__", None if is_main else "")
+        env.vars.setdefault("__spec__", None)
+        env.vars.setdefault("__cached__", None)
+        if "__loader__" not in env.vars:
+            if filename and not filename.startswith("<"):
+                machinery = importlib.import_module(
+                    "importlib.machinery")
+                env.vars["__loader__"] = \
+                    machinery.SourceFileLoader(
+                        env.vars.get("__name__", "__main__"),
+                        filename)
+            elif filename in ("<string>", "<stdin>"):
+                machinery = importlib.import_module(
+                    "importlib.machinery")
+                env.vars["__loader__"] = \
+                    machinery.BuiltinImporter
+            else:
+                env.vars["__loader__"] = None
+        if is_main:
+            env.vars.setdefault("__annotations__", {})
+        tree = parse(source, filename,
+                     debug=sys.flags.optimize < 1,
+                     optimize=sys.flags.optimize)
         if "__doc__" not in env.vars:
             env.vars["__doc__"] = _docstring_of(tree.body)
         for stmt in tree.body:
@@ -12384,6 +12863,8 @@ class Interpreter:
                         for name, _alias, _bind in stmt.names):
                 env.future_annotations = True
             break
+        self._future_annotations_by_globals[id(env.vars)] = \
+            env.future_annotations
         old_filename = getattr(self, "filename", None)
         self.filename = filename
         record = self._make_record(
@@ -13878,9 +14359,15 @@ class Interpreter:
                                                      _Continue)):
                         propagating = new_exc
                     raise
-            except PyroborosError:
+            except (PyroborosError, _Return, _Break,
+                    _Continue):
                 raise
-            except Exception as exc:  # host exception from primitives
+            except BaseException as exc:
+                # A host exception from primitives or library
+                # code, SystemExit/KeyboardInterrupt included:
+                # catchable like CPython.
+                if isinstance(exc, _PyroRaised):
+                    exc = exc.value
                 self._note_raised(exc)
                 self._tb_arrive(
                     exc, getattr(exc, "pyro_frames", None))
@@ -15044,14 +15531,17 @@ class Interpreter:
                 value = exc
                 matchable = False
                 with_exit = True
-            elif isinstance(exc, Exception):
+            elif isinstance(exc, _PyroRaised):
+                value = exc.value
+                matchable = True
+                with_exit = True
+            elif isinstance(exc, BaseException):
+                # Host exceptions, SystemExit and
+                # KeyboardInterrupt included: catchable and
+                # passed to __exit__, like CPython.
                 value = exc
                 matchable = True
                 with_exit = True
-            else:  # KeyboardInterrupt, SystemExit, ...
-                value = exc
-                matchable = False
-                with_exit = False
             if kind == "except":
                 if not matchable:
                     continue
@@ -16693,9 +17183,11 @@ class Interpreter:
                         wrapped.pyro_frames = \
                             retry_exc.pyro_frames
                         raise wrapped
-                    if isinstance(retry_exc, PyroborosError):
+                    if isinstance(retry_exc, (PyroborosError,
+                                              _Return, _Break,
+                                              _Continue)):
                         raise
-                    if isinstance(retry_exc, Exception):
+                    if isinstance(retry_exc, BaseException):
                         original = getattr(
                             retry_exc, "_pyro_original", None)
                         if original is None:
@@ -16729,9 +17221,10 @@ class Interpreter:
                     wrapped = _Raise(exc.value)
                     wrapped.pyro_frames = exc.pyro_frames
                     raise wrapped
-                if isinstance(exc, PyroborosError):
+                if isinstance(exc, (PyroborosError, _Return,
+                                    _Break, _Continue)):
                     raise
-                if isinstance(exc, Exception):
+                if isinstance(exc, BaseException):
                     self._note_raised(exc)
                     # A converted StopIteration/GeneratorExit
                     # subclass comes back as the original
@@ -17068,6 +17561,8 @@ class Interpreter:
                     self.error("SyntaxError: no binding for nonlocal %r"
                                % name, target)
                 outer.vars[name] = value
+            elif env.locals_obj is not None:
+                self.set_item(env.locals_obj, name, value, target)
             else:
                 env.vars[name] = value
             return
@@ -17129,6 +17624,15 @@ class Interpreter:
                         "it is not associated with a value in enclosing "
                         "scope" % name, target)
                 del outer.vars[name]
+            elif env.locals_obj is not None:
+                try:
+                    self.del_item(env.locals_obj, name, target)
+                except _Raise as exc:
+                    if self.exception_matches(exc.value, KeyError):
+                        self.error(
+                            "NameError: name %r is not defined"
+                            % name, target)
+                    raise
             elif env.local_names is not None and name in env.local_names:
                 if name not in env.vars:
                     self.error(
@@ -17180,6 +17684,41 @@ class Interpreter:
             except Exception as exc:
                 self._raise_from_host(exc)
 
+    def _builtin_lookup(self, name, root_vars, node):
+        """A builtin name through the module's __builtins__,
+        like CPython: the builtins module or its dict normally,
+        a restricted dict/mapping when the program replaced
+        __builtins__ (the eval/exec sandbox), and a TypeError
+        for anything else.  A missing __builtins__ falls back
+        to the real builtins, as after deleting it."""
+        if "__builtins__" not in root_vars:
+            if name in self.builtins:
+                return self.builtins[name]
+            self.error("NameError: name %r is not defined" % name,
+                       node)
+        value = root_vars["__builtins__"]
+        if isinstance(value, PyModule):
+            namespace = value.env.vars
+        elif isinstance(value, types.ModuleType):
+            namespace = vars(value)
+        elif isinstance(value, dict):
+            namespace = value
+        elif isinstance(value, PyInstance) and \
+                isinstance(_payload(value), dict):
+            namespace = _payload(value)
+        else:
+            try:
+                return self.get_item(value, name, node)
+            except _Raise as exc:
+                if self.exception_matches(exc.value, KeyError):
+                    self.error(
+                        "NameError: name %r is not defined" % name,
+                        node)
+                raise
+        if name in namespace:
+            return namespace[name]
+        self.error("NameError: name %r is not defined" % name, node)
+
     def lookup_name(self, name, env, node):
         # CPython scoping: locals are decided for the whole body, a
         # class namespace is visible only to code directly in the
@@ -17189,9 +17728,7 @@ class Interpreter:
             root = env.root()
             if name in root.vars:
                 return root.vars[name]
-            if name in self.builtins:
-                return self.builtins[name]
-            self.error("NameError: name %r is not defined" % name, node)
+            return self._builtin_lookup(name, root.vars, node)
         if name in env.nonlocal_names:
             outer = self._nonlocal_env(env, name)
             if outer is not None and name in outer.vars:
@@ -17225,6 +17762,18 @@ class Interpreter:
                 previous = current
                 current = current.parent
                 continue
+            if first and current.locals_obj is not None:
+                # A locals mapping handed to the eval/exec
+                # builtins, read by subscript like CPython;
+                # only the eval/exec frame itself sees it, a
+                # function defined there does not.
+                try:
+                    return self.get_item(
+                        current.locals_obj, name, node)
+                except _Raise as exc:
+                    if not self.exception_matches(
+                            exc.value, KeyError):
+                        raise
             if name in current.vars:
                 if name == "super" and not first and \
                         current.local_names is not None and \
@@ -17251,9 +17800,7 @@ class Interpreter:
             first = False
             previous = current
             current = current.parent
-        if name in self.builtins:
-            return self.builtins[name]
-        self.error("NameError: name %r is not defined" % name, node)
+        return self._builtin_lookup(name, env.root().vars, node)
 
     # -- evaluation ---------------------------------------------------------------
     def evaluate(self, node, env):
@@ -30605,9 +31152,33 @@ class Interpreter:
         package_init = os.path.join(self.base_dir, *parts, "__init__.py")
         if os.path.isfile(path) or os.path.isfile(package_init):
             filename = path if os.path.isfile(path) else package_init
+            is_package = os.path.isfile(package_init) and \
+                not os.path.isfile(path)
             env = Env()
             env.vars["__name__"] = dotted
             env.vars["__file__"] = filename
+            env.vars["__package__"] = dotted if is_package \
+                else dotted.rpartition(".")[0]
+            machinery = importlib.import_module(
+                "importlib.machinery")
+            loader = machinery.SourceFileLoader(dotted, filename)
+            env.vars["__loader__"] = loader
+            spec = machinery.ModuleSpec(
+                dotted, loader, origin=filename,
+                is_package=is_package)
+            if is_package:
+                spec.submodule_search_locations = [
+                    os.path.dirname(os.path.abspath(filename))]
+                env.vars["__path__"] = \
+                    spec.submodule_search_locations
+            env.vars["__spec__"] = spec
+            cache_tag = sys.implementation.cache_tag
+            stem = os.path.splitext(
+                os.path.basename(filename))[0]
+            env.vars["__cached__"] = os.path.join(
+                os.path.dirname(os.path.abspath(filename)),
+                "__pycache__",
+                "%s.%s.pyc" % (stem, cache_tag))
             module = PyModule(dotted, env)
             self.modules[dotted] = module
             with open(filename, "r", encoding="utf-8") as handle:
@@ -30616,8 +31187,21 @@ class Interpreter:
             self.base_dir = os.path.dirname(os.path.abspath(filename))
             try:
                 self.run(source, filename, env)
+            except PyroborosError as exc:
+                # A syntax error in an imported module is a
+                # catchable SyntaxError in the importer, like
+                # CPython, not an interpreter crash.
+                raise _Raise(_syntax_error_value(exc, source))
             finally:
                 self.base_dir = old_base
+            return module
+        if dotted == "builtins":
+            # The host builtins module holds host functions;
+            # interpreted code must see Pyroboros's own
+            # builtins (builtins.len is len).  A local
+            # builtins.py still wins (checked above).
+            module = self._builtins_module()
+            self.modules[dotted] = module
             return module
         if dotted == "typing":
             # Same reason: the host get_origin/get_args cannot
@@ -31688,49 +32272,613 @@ def make_builtins(interp):
                             % value.cls.name)
         return reversed(value)
 
+    # -- the compile/eval/exec builtins -------------------------------------
+    # All interpreted by Pyroboros itself: source goes through
+    # the hand-written lexer/parser, code objects carry their
+    # tree, and syntax errors are real SyntaxError instances
+    # the program can catch.
+
+    def _value_type_name(value):
+        if isinstance(value, PyInstance):
+            return value.cls.name
+        if isinstance(value, PyClass):
+            return "type"
+        return type(value).__name__
+
+    def _index_value(value):
+        if isinstance(value, PyInstance):
+            method = value.cls.lookup("__index__")
+            if method is not None:
+                result = interp.call_value(
+                    interp.bind_maybe(method, value), [], {}, None)
+                return _index_value(result)
+            payload = _payload(value)
+            if isinstance(payload, int):
+                return int(payload)
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, int):
+            return value
+        raise _Raise(TypeError(
+            "%r object cannot be interpreted as an integer"
+            % _value_type_name(value)))
+
+    def _source_text(source, builtin_name):
+        """Source as text: str, or bytes/bytearray decoded
+        honouring a coding cookie in the first two lines,
+        like CPython.  Anything else is a TypeError."""
+        if isinstance(source, PyInstance):
+            payload = _payload(source)
+            if isinstance(payload, (str, bytes, bytearray)):
+                source = payload
+        if isinstance(source, str):
+            text = source
+        elif isinstance(source, (bytes, bytearray)):
+            raw = bytes(source)
+            encoding = "utf-8"
+            for line in raw.split(b"\n", 2)[:2]:
+                stripped = line.strip()
+                if not stripped.startswith(b"#"):
+                    continue
+                marker = stripped.find(b"coding")
+                if marker < 0:
+                    continue
+                rest = stripped[marker + 6:].lstrip(b" \t")
+                if rest[:1] in (b":", b"="):
+                    rest = rest[1:].lstrip(b" \t")
+                    name = bytearray()
+                    for byte in rest:
+                        char = chr(byte)
+                        if char.isalnum() or char in "-_.":
+                            name.append(byte)
+                        else:
+                            break
+                    if name:
+                        encoding = bytes(name).decode("ascii")
+                break
+            try:
+                text = raw.decode(encoding)
+            except LookupError:
+                raise _Raise(SyntaxError(
+                    "unknown encoding: %s" % encoding))
+            except UnicodeDecodeError as exc:
+                raise _Raise(SyntaxError(
+                    "(unicode error) %r codec can't decode "
+                    "byte %#04x in position %d: %s"
+                    % (exc.encoding, raw[exc.start], exc.start,
+                       exc.reason)))
+        elif type(source).__module__ == "ast":
+            raise _Raise(TypeError(
+                "AST objects are not supported by the "
+                "Pyroboros %s builtin" % builtin_name))
+        else:
+            raise _Raise(TypeError(
+                "%s() arg 1 must be a string, bytes or code "
+                "object" % builtin_name
+                if builtin_name in ("eval", "exec") else
+                "compile" + "() arg 1 must be a string, bytes "
+                "or AST object"))
+        if "\x00" in text:
+            raise _Raise(SyntaxError(
+                "source code string cannot contain null bytes"))
+        return text
+
+    def _parse_mode(text, filename, mode, debug=True,
+                    optimize=0, allow_top_await=False):
+        try:
+            tree = parse(text, filename, debug=debug,
+                         optimize=optimize,
+                         allow_top_await=allow_top_await)
+        except PyroborosError as exc:
+            raise _Raise(_syntax_error_value(exc, text))
+        if mode == "eval":
+            if len(tree.body) != 1 or \
+                    tree.body[0].kind != "expr":
+                line = tree.body[0].line if tree.body else 1
+                raise _Raise(SyntaxError(
+                    "invalid syntax", (filename, line, None,
+                                       None)))
+        elif mode == "single":
+            lines = {stmt.line for stmt in tree.body}
+            if len(tree.body) > 1 and len(lines) > 1:
+                raise _Raise(SyntaxError(
+                    "multiple statements found while compiling "
+                    "a single statement",
+                    (filename, tree.body[1].line, None, None)))
+        return tree
+
+    def _has_top_await(tree):
+        found = [False]
+
+        def walk(value):
+            if found[0]:
+                return
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    walk(item)
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    walk(item)
+                return
+            if not isinstance(value, Node):
+                return
+            if value.kind in ("def", "class", "lambda",
+                              "typealias"):
+                return
+            if value.kind in ("await", "asyncfor") or (
+                    value.kind == "with"
+                    and getattr(value, "is_async", False)):
+                found[0] = True
+                return
+            walk(list(value.fields.values()))
+
+        walk(tree)
+        return found[0]
+
+    def _tree_consts(tree, mode):
+        consts = []
+
+        def add(value):
+            for existing in consts:
+                if type(existing) is type(value) and \
+                        existing == value:
+                    return
+            consts.append(value)
+
+        def walk(value):
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    walk(item)
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    walk(item)
+                return
+            if not isinstance(value, Node):
+                return
+            if value.kind == "const":
+                add(value.value)
+                return
+            if value.kind in ("def", "lambda"):
+                walk(value.decorators
+                     if value.kind == "def" else [])
+                walk(list(value.params["defaults"].values()))
+                walk(list(value.params["kwdefaults"].values()))
+                return
+            if value.kind == "class":
+                walk(value.decorators)
+                walk(value.bases)
+                walk(list(getattr(value, "keywords", {})
+                          .values()))
+                return
+            walk(list(value.fields.values()))
+
+        walk(tree)
+        if mode in ("exec", "single"):
+            add(None)
+        return tuple(consts)
+
+    def _tree_names(tree):
+        names = []
+
+        def add(name):
+            if name and name not in names:
+                names.append(name)
+
+        def add_target(target):
+            if target.kind == "name":
+                add(target.id)
+            elif target.kind in ("tuple", "list"):
+                for elt in target.elts:
+                    add_target(elt)
+            elif target.kind == "starred":
+                add_target(target.value)
+            else:
+                walk(target)
+
+        def walk(value):
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    walk(item)
+                return
+            if isinstance(value, dict):
+                for item in value.values():
+                    walk(item)
+                return
+            if not isinstance(value, Node):
+                return
+            kind = value.kind
+            if kind == "name":
+                add(value.id)
+                return
+            if kind == "attr":
+                walk(value.value)
+                add(value.attr)
+                return
+            if kind in ("def", "class", "typealias"):
+                add(getattr(value, "bind_name", value.name))
+                walk(getattr(value, "decorators", []))
+                walk(getattr(value, "bases", []))
+                walk(list(getattr(value, "keywords", {})
+                          .values()))
+                params = getattr(value, "params", None)
+                if params:
+                    walk(list(params["defaults"].values()))
+                    walk(list(params["kwdefaults"].values()))
+                return
+            if kind == "lambda":
+                walk(list(value.params["defaults"].values()))
+                walk(list(value.params["kwdefaults"].values()))
+                return
+            if kind == "assign":
+                for target in value.targets:
+                    add_target(target)
+                walk(value.value)
+                return
+            if kind == "annassign":
+                add(value.target)
+                walk(value.annotation)
+                walk(value.value)
+                return
+            if kind in ("import", "fromimport"):
+                for entry in value.names:
+                    add(entry[2] if len(entry) > 2
+                        else entry[1] or entry[0].split(".")[0])
+                return
+            if kind == "handler":
+                add(getattr(value, "name", None))
+                walk(value.type)
+                walk(value.body)
+                return
+            walk(list(value.fields.values()))
+
+        walk(tree)
+        return tuple(names)
+
+    _COMPILE_FLAGS = 0x10 | 0x200 | 0x400 | 0x1000 | 0x2000 \
+        | 0x4000 | 0x20000 | 0x40000 | 0x80000 | 0x100000 \
+        | 0x200000 | 0x400000 | 0x800000 | 0x1000000
+
+    def _compile_builtin(*args, **kwargs):
+        params = ["source", "filename", "mode", "flags",
+                  "dont_inherit", "optimize"]
+        values = {}
+        if len(args) > len(params):
+            raise _Raise(TypeError(
+                "compile" + "() takes at most 6 arguments "
+                "(%d given)" % len(args)))
+        for param, value in zip(params, args):
+            values[param] = value
+        for key, value in kwargs.items():
+            if key not in params:
+                raise _Raise(TypeError(
+                    "compile" + "() got an unexpected keyword "
+                    "argument %r" % key))
+            if key in values:
+                raise _Raise(TypeError(
+                    "compile" + "() got multiple values for "
+                    "argument %r" % key))
+            values[key] = value
+        for index, param in enumerate(params[:3]):
+            if param not in values:
+                raise _Raise(TypeError(
+                    "compile" + "() missing required argument "
+                    "%r (pos %d)" % (param, index + 1)))
+        source = values["source"]
+        filename = values["filename"]
+        mode = values["mode"]
+        flags = _index_value(values.get("flags", 0))
+        dont_inherit = values.get("dont_inherit", False)
+        optimize = _index_value(values.get("optimize", -1))
+        if isinstance(mode, PyInstance) and \
+                isinstance(_payload(mode), str):
+            mode = _payload(mode)
+        if not isinstance(mode, str):
+            raise _Raise(TypeError(
+                "compile" + "() argument 'mode' must be str, "
+                "not %s" % _value_type_name(mode)))
+        if mode not in ("exec", "eval", "single"):
+            raise _Raise(ValueError(
+                "compile" + "() mode must be 'exec', 'eval' "
+                "or 'single'"))
+        if flags & ~_COMPILE_FLAGS:
+            raise _Raise(ValueError(
+                "compile" + "(): unrecognised flags"))
+        if flags & 0x400:
+            raise _Raise(TypeError(
+                "PyCF_ONLY_AST is not supported by the "
+                "Pyroboros compile builtin"))
+        if optimize not in (-1, 0, 1, 2):
+            raise _Raise(ValueError(
+                "compile" + "(): invalid optimize value"))
+        if optimize == -1:
+            optimize = sys.flags.optimize
+        # filename: str, bytes or os.PathLike, like CPython.
+        if isinstance(filename, PyInstance):
+            payload = _payload(filename)
+            if isinstance(payload, (str, bytes)):
+                filename = payload
+            else:
+                method = filename.cls.lookup("__fspath__")
+                if method is not None:
+                    filename = interp.call_value(
+                        interp.bind_maybe(method, filename),
+                        [], {}, None)
+                    if isinstance(filename, PyInstance):
+                        filename = _payload(filename)
+        if isinstance(filename, bytes):
+            filename = os.fsdecode(filename)
+        elif hasattr(filename, "__fspath__"):
+            filename = os.fspath(filename)
+            if isinstance(filename, bytes):
+                filename = os.fsdecode(filename)
+        if not isinstance(filename, str):
+            raise _Raise(TypeError(
+                "expected str, bytes or os.PathLike object, "
+                "not %s" % _value_type_name(filename)))
+        text = _source_text(source, "compile")
+        future_annotations = bool(flags & 0x1000000)
+        if not future_annotations and not interp.truthy(
+                dont_inherit):
+            caller_globals = interp.current_globals()
+            future_annotations = \
+                interp._future_annotations_by_globals.get(
+                    id(caller_globals), False)
+        allow_top_await = bool(flags & 0x2000)
+        tree = _parse_mode(
+            text, filename, mode, debug=optimize < 1,
+            optimize=optimize, allow_top_await=allow_top_await)
+        top_await = allow_top_await and _has_top_await(tree)
+        return _FunctionCode(
+            name="<module>", qualname="<module>",
+            filename=filename, firstlineno=1,
+            consts=_tree_consts(tree, mode),
+            names=_tree_names(tree),
+            flags=0x80 if top_await else 0,
+            tree=tree, mode=mode,
+            future_annotations=future_annotations,
+            top_await=top_await)
+
+    def _validate_globals(globals_dict):
+        if globals_dict is None:
+            return None
+        if isinstance(globals_dict, PyInstance) and \
+                isinstance(_payload(globals_dict), dict):
+            return _payload(globals_dict)
+        if isinstance(globals_dict, dict):
+            return globals_dict
+        raise _Raise(TypeError(
+            "globals must be a real dict; try "
+            "eval" + "(expr, {}, mapping)"))
+
     def _eval_env(globals_dict, locals_dict):
-        """Env + scope for eval/exec: with no dicts given, the
-        caller's globals and locals, like CPython."""
-        env = Env()
+        """Env + scope for the eval/exec builtins.
+
+        Returns (env, scope_globals, locals_provider, sync)
+        where sync, when not None, copies the env back to
+        the caller's live locals after a module-level exec
+        with no dicts given.  A provided globals dict is
+        live (functions defined there see it as __globals__)
+        and gains __builtins__ when it has none, like
+        CPython; a distinct locals mapping is read and
+        written by subscript and is not visible inside
+        functions defined by the evaluated code."""
         if globals_dict is None and locals_dict is None:
             caller_globals = interp.current_globals()
             caller_locals = interp.current_locals()
+            env = Env()
+            if caller_locals is caller_globals:
+                env.vars = caller_globals
+                return env, caller_globals, caller_globals, None
             env.vars.update(caller_globals)
             env.vars.update(caller_locals)
             return env, caller_globals, dict(caller_locals), \
                 caller_locals
-        if globals_dict:
-            env.vars.update(globals_dict)
-        if locals_dict:
-            env.vars.update(locals_dict)
         scope_globals = globals_dict if globals_dict is not None \
             else interp.current_globals()
-        scope_locals = locals_dict if locals_dict is not None \
-            else scope_globals
-        return env, scope_globals, scope_locals, None
+        if "__builtins__" not in scope_globals:
+            scope_globals["__builtins__"] = interp.builtins
+        globals_env = Env()
+        globals_env.vars = scope_globals
+        if locals_dict is None or locals_dict is scope_globals:
+            return globals_env, scope_globals, scope_globals, \
+                None
+        env = Env(globals_env)
+        env.locals_obj = locals_dict
+        provider = locals_dict if isinstance(locals_dict, dict) \
+            else env.vars
+        return env, scope_globals, provider, None
 
-    def _eval_record(scope_globals, scope_locals, live_locals):
-        # eval/exec run in their own <module> frame, like
-        # CPython, with the caller as f_back.  At module level
-        # its locals are the live module dict.
-        provider = scope_globals if live_locals is scope_globals \
-            else scope_locals
-        # CPython's eval/exec frame reports f_lineno 0 at the
-        # 'call' event and line 1 from then on.
-        record = interp._make_record(
-            "<string>", 0, "<module>",
-            _FunctionCode(name="<module>", filename="<string>",
-                          firstlineno=1),
-            scope_globals, provider)
-        return record, provider
+    def _display_value(value):
+        hook = sys.displayhook
+        if hook is sys.__displayhook__:
+            if value is not None:
+                print(interp.to_repr(value))
+                interp.builtins["_"] = value
+        else:
+            # A custom displayhook is called even for None,
+            # like CPython's single mode.
+            interp.call_value(hook, [value], {}, None)
 
-    def _evaluate_builtin(source, globals_dict=None, locals_dict=None):
-        # Interpreted by Pyroboros itself, never by the host evaluator.
-        env, scope_globals, scope_locals, live_locals = _eval_env(
+    def _run_top_await(code, env, scope_globals):
+        """Run a top-level-await code object: the body becomes
+        an async function whose bound names start from the
+        globals/locals values and are written back when the
+        coroutine finishes, like CPython."""
+        tree = code._co_tree
+        mode = code._co_mode
+        bound, _globals, _nonlocals = _analyze_scope(
+            tree.body, None)
+        bound = sorted(bound)
+        # Names already present start as parameters (so reads
+        # see the current value); the rest are declared
+        # global (so a read before assignment is a NameError
+        # and the store lands in globals, to be moved to a
+        # distinct locals mapping by the sync step).
+        params = {"posonly": [], "args": [], "defaults": {},
+                  "vararg": None, "kwonly": [], "kwdefaults": {},
+                  "kwarg": None, "annotations": {}}
+        defaults = {}
+        global_names = []
+        preexisting = set(scope_globals)
+        for name in bound:
+            present = False
+            value = None
+            if env.locals_obj is not None:
+                try:
+                    value = interp.get_item(
+                        env.locals_obj, name, None)
+                    present = True
+                except _Raise as exc:
+                    if not interp.exception_matches(
+                            exc.value, KeyError):
+                        raise
+            if not present and name in scope_globals:
+                value = scope_globals[name]
+                present = True
+            if present:
+                params["args"].append(name)
+                defaults[name] = value
+            else:
+                global_names.append(name)
+        body = []
+        if global_names:
+            body.append(Node("global", 1, names=global_names))
+        if mode == "eval":
+            body.append(Node(
+                "return", tree.body[0].line,
+                value=tree.body[0].value))
+        elif mode == "single":
+            for stmt in tree.body:
+                if stmt.kind == "expr":
+                    body.append(Node(
+                        "expr", stmt.line,
+                        value=Node(
+                            "call", stmt.line,
+                            func=Node("name", stmt.line,
+                                      id="__pyroboros_display__"),
+                            args=[stmt.value], kwargs=[])))
+                else:
+                    body.append(stmt)
+        else:
+            body.extend(tree.body)
+
+        def sync(snapshot):
+            for name in bound:
+                if name in snapshot:
+                    value = snapshot[name]
+                elif name in scope_globals:
+                    value = scope_globals[name]
+                    if env.locals_obj is not None and \
+                            name not in preexisting:
+                        del scope_globals[name]
+                else:
+                    continue
+                if env.locals_obj is not None:
+                    interp.set_item(
+                        env.locals_obj, name, value, None)
+                else:
+                    scope_globals[name] = value
+
+        env.vars["__pyroboros_display__"] = _display_value
+        env.vars["__pyroboros_sync__"] = sync
+        wrapped = [Node(
+            "try", 1, body=body, handlers=[], orelse=[],
+            finalbody=[Node(
+                "expr", 1,
+                value=Node(
+                    "call", 1,
+                    func=Node("name", 1,
+                              id="__pyroboros_sync__"),
+                    args=[Node(
+                        "call", 1,
+                        func=Node("name", 1, id="locals"),
+                        args=[], kwargs=[])],
+                    kwargs=[]))])]
+        def_node = Node(
+            "def", 1, name="<module>", params=params,
+            body=wrapped, decorators=[], is_async=True,
+            type_params=[], return_annotation=None)
+        func = interp.make_function(
+            def_node, env, "<module>", defaults=defaults,
+            kwdefaults={})
+        return interp.call_value(func, [], {}, None)
+
+    def _run_code(code, globals_dict, locals_dict,
+                  want_result=True):
+        """Run a code object from the compile builtin (or a
+        function's __code__) with the given globals/locals,
+        returning the eval result, the display result for
+        single mode (None), a coroutine for top-level await,
+        or None for exec mode."""
+        if code._co_tree is None and code._co_func is not None:
+            func = code._co_func
+            if globals_dict is not None:
+                # The code runs with the given globals: clone
+                # the closure chain with its root replaced.
+                chain = []
+                current = func.closure
+                while current is not None:
+                    chain.append(current)
+                    current = current.parent
+                parent = None
+                for old in reversed(chain):
+                    new = Env(parent)
+                    if old.parent is None:
+                        new.vars = globals_dict
+                        if "__builtins__" not in globals_dict:
+                            globals_dict["__builtins__"] = \
+                                interp.builtins
+                    else:
+                        new.vars = old.vars
+                    new.global_names = set(old.global_names)
+                    new.nonlocal_names = set(old.nonlocal_names)
+                    new.is_class = old.is_class
+                    new.local_names = old.local_names
+                    new.qualname_prefix = old.qualname_prefix
+                    new.class_cell = old.class_cell
+                    new.future_annotations = \
+                        old.future_annotations
+                    parent = new
+                clone = PyFunction(
+                    interp, func.name, func.params, func.body,
+                    parent, func.defaults, func.kwdefaults)
+                clone.qualname = func.qualname
+                clone.is_async = func.is_async
+                clone.filename = func.filename
+                clone.line = func.line
+                clone.annotations = func.annotations
+                clone.type_params = func.type_params
+                clone.doc = func.doc
+                clone.module_name = func.module_name
+                clone.local_names = func.local_names
+                clone.global_names = func.global_names
+                clone.nonlocal_names = func.nonlocal_names
+                clone.free_names = func.free_names
+                clone.owner_class = func.owner_class
+                func = clone
+            result = interp.call_value(func, [], {}, None)
+            return result if want_result else None
+        if code._co_tree is None:
+            raise _Raise(TypeError(
+                "code object is not executable"))
+        env, scope_globals, provider, sync = _eval_env(
             globals_dict, locals_dict)
-        tree = parse(source, "<eval>")
-        record, provider = _eval_record(
-            scope_globals, scope_locals, live_locals)
+        # With no dicts given inside a function, the env is a
+        # merged copy of the caller's globals and locals;
+        # only names the evaluated code actually bound are
+        # written back to the caller's locals afterwards.
+        before = dict(env.vars) if sync is not None else None
+        root = env.root()
+        old_future = root.future_annotations
+        root.future_annotations = \
+            code._co_future_annotations
+        record = interp._make_record(
+            code.co_filename, 0, "<module>", code,
+            scope_globals, provider)
+        old_filename = getattr(interp, "filename", None)
+        interp.filename = code.co_filename
         interp._push_record(record)
         interp._push_scope(scope_globals, provider)
         entered = False
@@ -31740,50 +32888,181 @@ def make_builtins(interp):
             record.line = 1
             if record.trace is not None:
                 interp._trace_line(record, 1)
-            if len(tree.body) == 1 and tree.body[0].kind == "expr":
-                result = interp.evaluate(tree.body[0].value, env)
+            if code._co_top_await:
+                result = _run_top_await(code, env, scope_globals)
+            elif code._co_mode == "eval":
+                result = interp.evaluate(
+                    code._co_tree.body[0].value, env)
+            elif code._co_mode == "single":
+                result = None
+                for stmt in code._co_tree.body:
+                    if stmt.kind == "expr":
+                        _display_value(
+                            interp.evaluate(stmt.value, env))
+                    else:
+                        interp.exec_stmt(stmt, env)
             else:
-                result = interp.exec_body(tree.body, env)
+                interp.exec_body(code._co_tree.body, env)
+                result = None
         except BaseException as exc:
             if entered:
                 interp._frame_exit(record, None, exc)
             raise
         else:
             interp._frame_exit(record, result)
-            return result
+            if sync is not None:
+                for key, value in env.vars.items():
+                    if key not in before or \
+                            before[key] is not value:
+                        sync[key] = value
+            # The exec builtin returns None (a top-level
+            # await coroutine excepted); eval returns the
+            # value, which is None for exec/single code.
+            if want_result or code._co_top_await:
+                return result
+            return None
         finally:
             interp._pop_scope()
             interp._pop_record(record)
+            interp.filename = old_filename
+            root.future_annotations = old_future
 
-    def _execute_builtin(source, globals_dict=None, locals_dict=None):
-        env, scope_globals, scope_locals, live_locals = _eval_env(
-            globals_dict, locals_dict)
-        record, provider = _eval_record(
-            scope_globals, scope_locals, live_locals)
-        interp._push_record(record)
-        interp._push_scope(scope_globals, provider)
-        entered = False
-        try:
-            interp._frame_enter(record)
-            entered = True
-            record.line = 1
-            interp.exec_body(parse(source, "<exec>").body, env)
-        except BaseException as exc:
-            if entered:
-                interp._frame_exit(record, None, exc)
-            raise
+    def _eval_exec_args(args, kwargs, builtin_name):
+        if kwargs:
+            raise _Raise(TypeError(
+                "%s() takes no keyword arguments" % builtin_name))
+        if not args:
+            raise _Raise(TypeError(
+                "%s expected at least 1 argument, got 0"
+                % builtin_name))
+        if len(args) > 3:
+            raise _Raise(TypeError(
+                "%s expected at most 3 arguments, got %d"
+                % (builtin_name, len(args))))
+        source = args[0]
+        globals_dict = _validate_globals(
+            args[1] if len(args) > 1 else None)
+        locals_dict = args[2] if len(args) > 2 else None
+        return source, globals_dict, locals_dict
+
+    def _is_code_object(value):
+        # Also a code object built by a nested Pyroboros,
+        # recognised by its marker class attribute.
+        return isinstance(value, _FunctionCode) or (
+            isinstance(value, PyInstance)
+            and value.cls.lookup("_pyroboros_code") is True)
+
+    def _evaluate_builtin(*args, **kwargs):
+        source, globals_dict, locals_dict = _eval_exec_args(
+            args, kwargs, "eval")
+        if _is_code_object(source):
+            return _run_code(source, globals_dict, locals_dict)
+        text = _source_text(source, "eval")
+        tree = _parse_mode(text, "<string>", "eval")
+        code = _FunctionCode(
+            name="<module>", qualname="<module>",
+            filename="<string>", firstlineno=1,
+            consts=_tree_consts(tree, "eval"),
+            names=_tree_names(tree), tree=tree, mode="eval")
+        return _run_code(code, globals_dict, locals_dict)
+
+    def _execute_builtin(*args, **kwargs):
+        source, globals_dict, locals_dict = _eval_exec_args(
+            args, kwargs, "exec")
+        if _is_code_object(source):
+            return _run_code(source, globals_dict, locals_dict,
+                             want_result=False)
+        text = _source_text(source, "exec")
+        tree = _parse_mode(text, "<string>", "exec")
+        code = _FunctionCode(
+            name="<module>", qualname="<module>",
+            filename="<string>", firstlineno=1,
+            consts=_tree_consts(tree, "exec"),
+            names=_tree_names(tree), tree=tree, mode="exec")
+        return _run_code(code, globals_dict, locals_dict,
+                         want_result=False)
+
+    def _breakpoint_builtin(*args, **kwargs):
+        hook = sys.breakpointhook
+        if hook is not sys.__breakpointhook__:
+            return interp.call_value(
+                hook, list(args), kwargs, None)
+        # The default hook honours PYTHONBREAKPOINT, read at
+        # call time like CPython: "0" disables it, a dotted
+        # path names another hook, anything else (or unset)
+        # enters the debugger.
+        setting = os.environ.get("PYTHONBREAKPOINT")
+        if setting == "0":
+            return None
+        if setting:
+            module_name, _dot, attr = setting.rpartition(".")
+            if module_name and attr:
+                module = interp.import_module(module_name, None)
+                target = interp.get_attr(module, attr, None)
+                return interp.call_value(
+                    target, list(args), kwargs, None)
+        pdb = importlib.import_module("pdb")
+        return pdb.set_trace()
+
+    def _build_class_builtin(func, name, *bases,
+                             metaclass=None, **kwds):
+        if isinstance(name, PyInstance) and \
+                isinstance(_payload(name), str):
+            name = _payload(name)
+        if not isinstance(name, str):
+            raise _Raise(TypeError(
+                "__build_class__: name is not a string"))
+        if isinstance(func, PyFunction):
+            if func.bound_self is not None:
+                raise _Raise(TypeError(
+                    "__build_class__: func must be a function"))
+            module_name = func.closure.root().vars.get(
+                "__name__", "__main__")
+        elif isinstance(func, types.FunctionType):
+            module_name = func.__globals__.get(
+                "__name__", "__main__")
         else:
-            interp._frame_exit(record, None)
-        finally:
-            interp._pop_scope()
-            interp._pop_record(record)
-        if globals_dict is not None:
-            globals_dict.update(env.vars)
-        elif live_locals is scope_globals:
-            # Module-level exec: assignments land in the live
-            # module dict and are visible afterwards.
-            live_locals.update(env.vars)
-        return None
+            raise _Raise(TypeError(
+                "__build_class__: func must be a function"))
+        if metaclass is None:
+            metaclass = interp._metaclass_of(list(bases))
+        namespace = {}
+        if isinstance(metaclass, PyClass):
+            prepare = metaclass.lookup("__prepare__")
+            if prepare is not None:
+                namespace = interp.call_value(
+                    interp._bind_for_class(prepare, metaclass),
+                    [name, tuple(bases)], kwds, None)
+        elif isinstance(metaclass, type):
+            prepare = getattr(metaclass, "__prepare__", None)
+            if prepare is not None:
+                prepare_bases = tuple(
+                    _host_base(base) for base in bases) \
+                    if issubclass(metaclass, type) \
+                    else tuple(bases)
+                namespace = prepare(
+                    name, prepare_bases, **kwds)
+        if not isinstance(namespace, dict):
+            namespace = dict(namespace)
+        # The body runs with the namespace as its locals in
+        # CPython; a plain function's locals are its own, so
+        # its assignments do not land in the namespace --
+        # only what __prepare__ put there (and the dunders
+        # below) becomes the class body.
+        interp.call_value(func, [], {}, None)
+        namespace.setdefault("__module__", module_name)
+        namespace.setdefault("__qualname__", name)
+        class_cell = namespace.pop("__classcell__", None)
+        cls = interp.make_class(
+            name, list(bases) or [OBJECT_CLASS], namespace,
+            metaclass, kwds, None)
+        if class_cell is not None:
+            try:
+                class_cell.cell_contents = cls
+            except Exception:
+                pass
+        return cls
+
 
     # Host builtins that take a value: an interpreted
     # __abs__/__round__/... wins, a host-type subclass
@@ -31945,6 +33224,15 @@ def make_builtins(interp):
         "all": _all, "any": _any, "slice": slice,
         "memoryview": memoryview,
         "eval": _evaluate_builtin, "exec": _execute_builtin,
+        "compile": _compile_builtin,
+        "breakpoint": _breakpoint_builtin,
+        "__build_class__": _build_class_builtin,
+        "__debug__": _host_builtins.__debug__,
+        "__name__": "builtins",
+        "__doc__": _host_builtins.__doc__,
+        "__package__": "",
+        "__loader__": _host_builtins.__loader__,
+        "__spec__": _host_builtins.__spec__,
         "__import__": lambda name, *a, **k: interp.import_module(name, None),
         "range": _range, "int": _int, "float": _float, "bool": _bool,
         "list": _list, "tuple": _tuple, "dict": _dict, "set": _set,
@@ -31989,8 +33277,32 @@ def make_builtins(interp):
             "SystemExit", "TypeError", "ValueError", "ZeroDivisionError",
             "FileNotFoundError", "PermissionError", "TimeoutError",
             "GeneratorExit", "StopAsyncIteration",
-            "ConnectionError", "ModuleNotFoundError", "IndentationError"):
+            "ConnectionError", "ModuleNotFoundError", "IndentationError",
+            "BlockingIOError", "BrokenPipeError", "BufferError",
+            "BytesWarning", "ChildProcessError",
+            "ConnectionAbortedError", "ConnectionRefusedError",
+            "ConnectionResetError", "DeprecationWarning",
+            "EncodingWarning", "EnvironmentError",
+            "FileExistsError", "FloatingPointError",
+            "FutureWarning", "IOError", "ImportWarning",
+            "InterruptedError", "IsADirectoryError",
+            "NotADirectoryError", "PendingDeprecationWarning",
+            "ProcessLookupError", "ReferenceError",
+            "ResourceWarning", "RuntimeWarning", "SyntaxWarning",
+            "SystemError", "TabError", "UnicodeDecodeError",
+            "UnicodeEncodeError", "UnicodeError",
+            "UnicodeTranslateError", "UnicodeWarning",
+            "UserWarning", "Warning"):
         builtins[exc_name] = getattr(_host_builtins, exc_name)
+    # The site builtins CPython installs in every program:
+    # exit/quit, copyright/credits/license and help.  The
+    # host objects themselves, so their reprs and texts are
+    # CPython's own.
+    for _site_name in ("exit", "quit", "copyright", "credits",
+                       "license", "help"):
+        if hasattr(_host_builtins, _site_name):
+            builtins[_site_name] = getattr(
+                _host_builtins, _site_name)
     return builtins
 
 
@@ -32103,6 +33415,15 @@ def repl():
     interp = Interpreter()
     env = Env()
     env.vars["__name__"] = "__main__"
+    env.vars["__doc__"] = None
+    env.vars["__package__"] = None
+    env.vars["__spec__"] = None
+    env.vars["__cached__"] = None
+    env.vars["__annotations__"] = {}
+    env.vars["__builtins__"] = interp._builtins_module()
+    machinery = importlib.import_module("importlib.machinery")
+    env.vars["__loader__"] = machinery.BuiltinImporter
+    interp.modules["__main__"] = PyModule("__main__", env)
     print("Pyroboros %s -- Python, written in Python. "
           "Ctrl-D to exit." % VERSION)
     buffer = []
@@ -32124,7 +33445,15 @@ def repl():
         if not source.strip():
             continue
         try:
-            tree = parse(source, "<stdin>")
+            tree = parse(source, "<stdin>",
+                         debug=sys.flags.optimize < 1,
+                         optimize=sys.flags.optimize)
+            for stmt in tree.body:
+                if stmt.kind == "fromimport" and \
+                        stmt.module == "__future__" and any(
+                            name == "annotations"
+                            for name, _alias, _bind in stmt.names):
+                    env.future_annotations = True
             record = interp._make_record(
                 "<stdin>", 1, "<module>",
                 _FunctionCode(name="<module>",
@@ -32137,7 +33466,22 @@ def repl():
             try:
                 interp._frame_enter(record)
                 entered = True
-                result = interp.exec_body(tree.body, env)
+                # Single-mode display: every top-level
+                # expression statement goes through
+                # sys.displayhook, like CPython's REPL.
+                for stmt in tree.body:
+                    if stmt.kind == "expr":
+                        value = interp.evaluate(stmt.value, env)
+                        hook = sys.displayhook
+                        if hook is sys.__displayhook__:
+                            if value is not None:
+                                print(interp.to_repr(value))
+                                interp.builtins["_"] = value
+                        else:
+                            interp.call_value(
+                                hook, [value], {}, None)
+                    else:
+                        interp.exec_stmt(stmt, env)
             except BaseException as exc:
                 if entered:
                     interp._frame_exit(record, None, exc)
@@ -32147,8 +33491,6 @@ def repl():
             finally:
                 interp._pop_scope()
                 interp._pop_record(record)
-            if result is not None:
-                print(interp.to_repr(result))
         except (_Raise, PyroborosError) as exc:
             print(format_error(exc, interp), file=sys.stderr)
             if isinstance(exc, _Raise) and \
@@ -32212,6 +33554,9 @@ def main(argv=None):
     except _Raise as exc:
         if isinstance(exc.value, SystemExit):
             return exc.value.code or 0
+        if isinstance(exc.value, KeyboardInterrupt):
+            print(format_error(exc, interp), file=sys.stderr)
+            return 130
         if isinstance(exc.value, PyInstance) and any(
                 isinstance(klass, type) and
                 issubclass(klass, SystemExit)

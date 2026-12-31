@@ -10207,6 +10207,220 @@ class SubAt(MyTemplate):
 print(Sub("hi %name").substitute(name="x"), Sub.tag,
       SubAt("hi @name").substitute(name="y"), SubAt.tag)
 """,
+    # the missing builtins: compile/eval/exec code objects,
+    # catchable SyntaxError, sandbox __builtins__, warnings,
+    # site builtins, breakpoint, __build_class__
+    """
+code = compile('x + 1', 'f.py', 'eval')
+print(eval(code, {'x': 41}))
+print(code.co_name, code.co_filename, code.co_firstlineno,
+      code.co_flags)
+ns = {}
+print(exec(compile('y = 3', 'f.py', 'exec'), ns), ns['y'])
+print(eval(compile('1 + 2', 'f.py', 'single')))
+for args in [('x=1\\ny=2', 'f', 'single'), ('', 'f', 'eval'),
+             ('return 1', 'f', 'exec'), ('break', 'f', 'exec'),
+             ('await x', 'f', 'eval'), ('1', 'f', 'bogus')]:
+    try:
+        compile(*args)
+        print('compiled', args[2])
+    except Exception as e:
+        print(type(e).__name__, getattr(e, 'msg', e))
+""",
+    """
+ns = {}
+exec(compile('assert False\\nx = __debug__', 'f', 'exec',
+             optimize=1), ns)
+print(ns['x'], __debug__)
+ns = {}
+exec(compile('\"\"\"doc\"\"\"\\ndef f():\\n    \"\"\"fdoc\"\"\"\\n'
+             '    return 1', 'f', 'exec', optimize=2), ns)
+print(ns['f'].__doc__)
+try:
+    exec(compile('assert False', 'f', 'exec', optimize=0), {})
+except AssertionError:
+    print('assert kept')
+print(eval(compile(b'40 + 2', 'f', 'eval')))
+ns = {}
+exec(compile(b'# coding: latin-1\\nx = "\\xe9"', 'f', 'exec'), ns)
+print(ns['x'])
+""",
+    """
+print(eval('1 + 2', {'__builtins__': {}}))
+try:
+    eval('len([1])', {'__builtins__': {}})
+except NameError as e:
+    print('NameError', e)
+print(eval('len([1])', {'__builtins__': {'len': lambda x: 99}}))
+ns = {}
+exec('import math\\nz = math.floor(2.5)', ns)
+print(ns['z'], type(ns['__builtins__']).__name__)
+loc = {}
+exec('y = 7', {}, loc)
+print(loc)
+g = {'x': 1}
+exec('x = 2\\ny = 3', g, loc)
+print(g.get('x'), loc)
+try:
+    eval('1', [])
+except TypeError as e:
+    print('TypeError', e)
+try:
+    eval(123)
+except TypeError as e:
+    print('TypeError', e)
+""",
+    """
+def g():
+    return 42
+print(eval(g.__code__), exec(g.__code__))
+x = 10
+def h():
+    return x
+print(eval(h.__code__, {'x': 99}))
+def f(a):
+    return a
+try:
+    eval(f.__code__)
+except TypeError as e:
+    print('TypeError', 'missing' in str(e))
+code = compile('40 + 2', 'a.py', 'eval').replace(
+    co_filename='b.py')
+print(code.co_filename, eval(code))
+for src in ('x +', 'def broken(:'):
+    try:
+        eval(src)
+    except SyntaxError as e:
+        print('SyntaxError', e.filename, e.lineno)
+try:
+    exec('__debug__ = False')
+except SyntaxError as e:
+    print('SyntaxError', e.msg)
+""",
+    """
+import builtins
+print(builtins.len is len, builtins.eval is eval,
+      builtins.compile is compile)
+print(builtins.__name__, builtins.__package__)
+print('UserWarning' in dir(builtins),
+      'compile' in dir(builtins),
+      'breakpoint' in dir(builtins))
+from builtins import len as blen
+print(blen is len)
+print(__builtins__ is builtins
+      or __builtins__ is builtins.__dict__)
+print(eval('__name__', {}))
+print(__name__, __package__, __spec__)
+""",
+    """
+for name in ('BlockingIOError', 'BrokenPipeError',
+             'BufferError', 'ChildProcessError',
+             'ConnectionAbortedError', 'FileExistsError',
+             'FloatingPointError', 'IOError',
+             'IsADirectoryError', 'NotADirectoryError',
+             'ProcessLookupError', 'ReferenceError',
+             'SystemError', 'TabError', 'UnicodeDecodeError',
+             'UnicodeEncodeError', 'UnicodeError', 'Warning',
+             'UserWarning', 'DeprecationWarning',
+             'FutureWarning', 'RuntimeWarning',
+             'SyntaxWarning', 'EnvironmentError'):
+    print(name, issubclass(eval(name), BaseException))
+print(IOError is OSError, EnvironmentError is OSError)
+try:
+    b'\\xff'.decode('utf-8')
+except UnicodeDecodeError as e:
+    print('ude', e.encoding)
+import warnings
+class MyWarn(UserWarning):
+    pass
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    warnings.warn('careful', MyWarn)
+    print(len(w), w[0].category.__name__,
+          str(w[0].message))
+print(issubclass(MyWarn, Warning))
+""",
+    """
+print(repr(exit), repr(quit))
+print(type(copyright).__name__, type(license).__name__,
+      type(help).__name__)
+try:
+    exit(3)
+except SystemExit as e:
+    print('exit', e.code)
+import sys, os
+sys.breakpointhook = lambda *a, **k: print('hook', a, k)
+breakpoint(1, x=2)
+sys.breakpointhook = sys.__breakpointhook__
+os.environ['PYTHONBREAKPOINT'] = '0'
+breakpoint()
+print('after')
+del os.environ['PYTHONBREAKPOINT']
+""",
+    """
+def body():
+    x = 1
+C = __build_class__(body, 'C')
+print(C.__qualname__, C.__module__, hasattr(C, 'x'))
+class Base:
+    pass
+D = __build_class__(body, 'D', Base)
+print(issubclass(D, Base))
+class Meta(type):
+    @classmethod
+    def __prepare__(mcls, name, bases, **kw):
+        return {'x': 1}
+E = __build_class__(lambda: None, 'E', metaclass=Meta)
+print(E.x, E.__qualname__)
+for bad in (lambda: __build_class__(42, 'X'),
+            lambda: __build_class__(body, 42)):
+    try:
+        bad()
+    except TypeError as e:
+        print('TypeError', e)
+""",
+    """
+import ast, asyncio
+async def coro():
+    return 42
+ns = {'coro': coro}
+result = eval(compile('x = await coro()\\nx + 1', 'f', 'exec',
+                      ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), ns)
+print(asyncio.run(result), ns.get('x'))
+print(asyncio.run(eval(
+    compile('await coro()', 'f', 'eval',
+            ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), {'coro': coro})))
+print(compile('await coro()', 'f', 'eval',
+              ast.PyCF_ALLOW_TOP_LEVEL_AWAIT).co_flags)
+import sys
+seen = []
+sys.displayhook = lambda v: seen.append(v)
+eval(compile('40 + 2', 'f', 'single'))
+eval(compile('None', 'f', 'single'))
+print(seen)
+sys.displayhook = sys.__displayhook__
+""",
+    """
+import __future__
+code = compile('def h(x: Undefined): pass', 'f', 'exec',
+               __future__.annotations.compiler_flag)
+ns = {}
+exec(code, ns)
+print(ns['h'].__annotations__)
+try:
+    exec(compile('def g(x: Undefined): pass', 'f', 'exec'), {})
+except NameError:
+    print('NameError')
+from pathlib import Path
+print(compile('1', Path('p.py'), 'eval').co_filename)
+print(compile('1', b'b.py', 'eval').co_filename)
+print(eval(compile(source='6 * 7', filename='f', mode='eval')))
+x = 10
+def f(a):
+    b = a + 1
+    return eval('x + b'), sorted(eval('locals()'))
+print(f(1))
+""",
 ]
 
 

@@ -44,7 +44,8 @@ Everything is hand-written in a single file, `pyroboros.py`:
 No `ast`, no `tokenize`, no `eval`/`exec`/`compile` from the host
 Python — a test enforces this. The host only provides primitive values
 (`int`, `str`, `list`, ...) and the standard library. Even the builtin
-`eval()` inside interpreted programs is implemented by Pyroboros itself.
+`compile()`/`eval()`/`exec()` inside interpreted programs are
+implemented by Pyroboros itself.
 
 ## Usage
 
@@ -55,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.49.0
+## What works in v0.50.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -929,6 +930,37 @@ python3 pyroboros.py examples/demo.py
   `throw()`/`close()`/cancellation into one, collect the
   same way.
 
+- Every builtin name CPython provides, including the ones
+  that used to be missing: the full exception and warning
+  hierarchy (`UserWarning`, `UnicodeDecodeError`,
+  `IsADirectoryError`, ... -- subclassing a warning and
+  passing it to `warnings.warn` works), `__debug__` as a
+  compile-time constant that cannot be assigned to,
+  `breakpoint()` (honouring `sys.breakpointhook` and
+  `PYTHONBREAKPOINT`), `__build_class__`, and the site
+  builtins `exit`/`quit`/`copyright`/`credits`/`license`/
+  `help`. `compile()` is real: `eval`/`exec`/`single`
+  modes, bytes source with coding cookies, `optimize`
+  (asserts and docstrings stripped, `__debug__` folded),
+  future-annotations inheritance and
+  `PyCF_ALLOW_TOP_LEVEL_AWAIT` (the result is a coroutine
+  the real `asyncio` drives); the code objects it returns
+  run under `eval()`/`exec()`, as does a function's
+  `__code__`. Syntax errors from `compile`/`eval`/`exec`
+  (and from an imported local module) are real, catchable
+  `SyntaxError` instances with `msg`/`filename`/`lineno`,
+  and scope violations (`return`/`break`/`await` outside
+  their scope) are `SyntaxError`s before anything runs.
+  A provided globals dict is live and gains `__builtins__`
+  like CPython, a restricted `__builtins__` really
+  sandboxes name lookup, a distinct locals mapping is read
+  and written by subscript, `import builtins` returns
+  Pyroboros's own builtins (`builtins.len is len`), and
+  modules carry CPython's dunders (`__package__`,
+  `__spec__`, `__loader__`, `__cached__`, `__builtins__`).
+  A host-raised `SystemExit`/`KeyboardInterrupt` (from
+  `sys.exit()` or `exit()`) is catchable like CPython.
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -949,9 +981,11 @@ python3 pyroboros.py examples/demo.py
   does not close it, `inspect.FrameInfo.positions` is
   `None` and
   tracebacks carry no caret anchors under the failing
-  expression (no column tracking), code objects are
-  descriptive rather
-  than executable (`co_code` is empty), `gi_yieldfrom`
+  expression (no column tracking), code objects carry no
+  bytecode (`co_code` is empty and `co_consts` is not
+  constant-folded), `compile()` with `PyCF_ONLY_AST` or an
+  AST source is not supported, the default `breakpoint()`
+  hook enters the host debugger, `gi_yieldfrom`
   is always `None`, and a custom exception class instance
   crossing host library code is not caught by a host
   `except` naming that class -- host exception types are).
@@ -963,7 +997,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-498 differential tests: every snippet must print exactly what CPython
+508 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
