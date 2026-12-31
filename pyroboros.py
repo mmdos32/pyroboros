@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.50.0"
+VERSION = "0.51.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -8879,6 +8879,57 @@ def _set_owner_class(value, cls):
             func.owner_class = cls
 
 
+_ZERO_ARG_SUPER_CACHE = {}
+
+
+def _code_uses_zero_arg_super(code):
+    if "__class__" in code.co_freevars:
+        return True
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType) and \
+                _code_uses_zero_arg_super(const):
+            return True
+    return False
+
+
+def _uses_zero_arg_super(host_cls):
+    """True when a plain Python method of host_cls (or an
+    ancestor) calls zero-argument super(): the compiler loads
+    the implicit __class__ cell, so the method only works
+    when self is a real instance of that class --
+    html.parser.HTMLParser.__init__/reset and
+    email.message.EmailMessage.set_content are the visible
+    cases.  Bound to the PyInstance wrapper, super() raises
+    "super(type, obj): obj must be an instance or subtype of
+    type", so such a base needs a real payload instance for
+    its methods to run on, like a solid host type."""
+    cached = _ZERO_ARG_SUPER_CACHE.get(id(host_cls))
+    if cached is not None and cached[0] is host_cls:
+        return cached[1]
+    result = False
+    for owner in host_cls.__mro__[:-1]:
+        for value in owner.__dict__.values():
+            funcs = []
+            if isinstance(value, types.FunctionType):
+                funcs.append(value)
+            elif isinstance(value, (classmethod, staticmethod)):
+                funcs.append(value.__func__)
+            elif isinstance(value, property):
+                funcs.extend(
+                    func for func in
+                    (value.fget, value.fset, value.fdel)
+                    if func is not None)
+            if any(isinstance(func, types.FunctionType) and
+                   _code_uses_zero_arg_super(func.__code__)
+                   for func in funcs):
+                result = True
+                break
+        if result:
+            break
+    _ZERO_ARG_SUPER_CACHE[id(host_cls)] = (host_cls, result)
+    return result
+
+
 class PyClass:
     def __init__(self, name, bases, namespace, metaclass=None,
                  is_metaclass=False):
@@ -8891,6 +8942,8 @@ class PyClass:
         self.orig_bases = None
         self._interp = None
         self._standin = None
+        self._payload_class = None
+        self._plain_host_base = False
         self.filename = None
         self.line = 0
         # Defining __eq__ without __hash__ makes instances
@@ -9063,7 +9116,15 @@ class PyClass:
         build self.__class__(...) and name type(self)
         (subnets, supernet, __repr__, __reduce__), which
         only a real instance answers correctly; bound to
-        the wrapper they leak PyInstance and crash."""
+        the wrapper they leak PyInstance and crash.  The
+        same holds for a plain host base whose methods call
+        zero-argument super() (html.parser.HTMLParser,
+        email.message.EmailMessage): super() rejects the
+        wrapper, so instances carry a payload of a real
+        host subclass of the base (see _payload_class_for)
+        whose attribute access delegates back to the
+        interpreted subclass, so handle_starttag and other
+        overrides dispatch like CPython."""
         for entry in self._full_mro[1:]:
             if not isinstance(entry, type) or \
                     entry is _host_builtins.object:
@@ -9077,7 +9138,47 @@ class PyClass:
                               types.FunctionType)
                    for klass in entry.__mro__[:-1]):
                 return entry
+            if type(entry) is type and \
+                    _uses_zero_arg_super(entry):
+                self._plain_host_base = True
+                return entry
         return None
+
+    def _payload_class_for(self, host_base):
+        """The real host subclass of a plain host base that
+        instances carry as payload: named like the
+        interpreted subclass, with attribute access
+        delegating to it (see _plain_payload_getattribute),
+        so host methods bound to the payload dispatch to
+        interpreted overrides and super() inside them sees
+        a real instance."""
+        if self._payload_class is None:
+            namespace = {
+                "__module__": self.namespace.get(
+                    "__module__", "__main__"),
+                "__qualname__": self.namespace.get(
+                    "__qualname__", self.name),
+                "_pyroboros_plain_payload": True,
+                "__getattribute__":
+                    _plain_payload_getattribute,
+                "__getattr__": _plain_payload_getattr,
+                "__setattr__": _plain_payload_setattr,
+                "__delattr__": _plain_payload_delattr,
+                "__repr__": _plain_payload_repr,
+                "__str__": _plain_payload_str,
+            }
+            self._payload_class = _host_builtins.type(
+                self.name, (host_base,), namespace)
+            def cleanup(_ref, key=id(self._payload_class)):
+                _PLAIN_PAYLOAD_CLASSES.pop(key, None)
+            try:
+                _PLAIN_PAYLOAD_CLASSES[
+                    id(self._payload_class)] = (
+                    weakref.ref(self._payload_class, cleanup),
+                    weakref.ref(self))
+            except TypeError:
+                pass
+        return self._payload_class
 
     @staticmethod
     def _base_mro(base):
@@ -10218,6 +10319,193 @@ def _unwrap(value):
     return value if payload is _MISSING else payload
 
 
+def _unwrap_deep(value, _seen=None):
+    """_unwrap through plain containers: a dict/list/tuple/
+    set holding host-type subclass instances becomes the
+    same container holding their payloads, for retrying a
+    host call that rejected the wrapper inside the
+    container (os.environ.update({MyStr: MyStr})).  A
+    container with nothing to unwrap -- or a cycle -- is
+    returned as given, so identity is kept where the host
+    call would have stored the items themselves."""
+    payload = _payload(value)
+    if payload is not _MISSING:
+        return payload
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        if _seen is None:
+            _seen = set()
+        if id(value) in _seen:
+            return value
+        _seen = _seen | {id(value)}
+        if isinstance(value, dict):
+            items = [(_unwrap_deep(key, _seen),
+                      _unwrap_deep(item, _seen))
+                     for key, item in value.items()]
+            if all(new_key is key and new_item is item
+                   for (new_key, new_item), (key, item)
+                   in zip(items, value.items())):
+                return value
+            return dict(items)
+        items = [_unwrap_deep(item, _seen) for item in value]
+        if all(new is old for new, old in zip(items, value)):
+            return value
+        if isinstance(value, list):
+            return items
+        if isinstance(value, tuple):
+            return tuple(items)
+        if isinstance(value, frozenset):
+            return frozenset(items)
+        return set(items)
+    return value
+
+
+# Payloads of a plain host base (html.parser.HTMLParser,
+# email.message.EmailMessage), keyed by id to the interpreted
+# subclass instance that owns them: host methods run bound to
+# the payload (a real host subclass instance, so their
+# zero-argument super() works), and the payload class's
+# attribute access delegates here so an interpreted override
+# (handle_starttag, reset, a class attribute) is what host
+# code reaches, like CPython.  Keyed by id with weak
+# references both ways -- a payload whose host base defines
+# __eq__ without __hash__ cannot be a weak-dict key -- and
+# the payload's weakref callback drops the entry, so an id
+# is never reused under a stale owner.
+_PLAIN_PAYLOAD_OWNERS = {}
+_PLAIN_PAYLOAD_CLASSES = {}
+
+
+def _plain_payload_owner(payload):
+    entry = _PLAIN_PAYLOAD_OWNERS.get(id(payload))
+    if entry is None or entry[0]() is not payload:
+        return None
+    return entry[1]()
+
+
+def _wrap_plain_payload(payload):
+    """The interpreted instance for a plain host base's
+    payload -- the registered owner, or a new instance
+    adopting a payload host code built through type(self)
+    (an EmailMessage subclass's parts, built by
+    set_content/add_alternative) -- or None when payload
+    is not one."""
+    if not getattr(type(payload), "_pyroboros_plain_payload",
+                   False):
+        return None
+    owner = _plain_payload_owner(payload)
+    if owner is not None:
+        return owner
+    entry = _PLAIN_PAYLOAD_CLASSES.get(id(type(payload)))
+    if entry is None or entry[0]() is not type(payload):
+        return None
+    cls = entry[1]()
+    if cls is None:
+        return None
+    instance = PyInstance(cls)
+    _adopt_payload(instance, payload)
+    return instance
+
+
+def _register_plain_payload(instance, payload):
+    def cleanup(_ref, key=id(payload)):
+        _PLAIN_PAYLOAD_OWNERS.pop(key, None)
+    try:
+        _PLAIN_PAYLOAD_OWNERS[id(payload)] = (
+            weakref.ref(payload, cleanup),
+            weakref.ref(instance))
+    except TypeError:
+        pass
+
+
+def _plain_payload_defining_entry(cls, name):
+    """The first MRO entry defining name, interpreted or
+    host, or None."""
+    for entry in cls._full_mro:
+        if isinstance(entry, PyClass):
+            if name in entry.namespace or \
+                    name in entry.own_slots:
+                return entry
+        elif isinstance(entry, type) and \
+                name in entry.__dict__:
+            return entry
+    return None
+
+
+def _plain_payload_getattribute(payload, name):
+    if name in ("__class__", "__dict__", "__weakref__",
+                "_pyroboros_plain_payload"):
+        return object.__getattribute__(payload, name)
+    owner = _plain_payload_owner(payload)
+    if owner is None:
+        return object.__getattribute__(payload, name)
+    entry = _plain_payload_defining_entry(owner.cls, name)
+    if isinstance(entry, PyClass):
+        # Defined by the interpreted subclass: its method,
+        # descriptor or class attribute is the answer,
+        # unless an instance attribute shadows a non-data
+        # descriptor, like CPython.  The payload and the
+        # instance share one __dict__, so the normal lookup
+        # answers the shadowing case itself.
+        value = entry.namespace.get(name, _MISSING)
+        if name in owner.dict and not isinstance(
+                value, _Property) and not (
+                value is not _MISSING and
+                _is_host_data_descriptor(value)):
+            return object.__getattribute__(payload, name)
+        return _host_get_attr(owner, name)
+    try:
+        return object.__getattribute__(payload, name)
+    except AttributeError:
+        # A __getattr__ hook or a metaclass attribute on the
+        # interpreted side may still answer.
+        return _host_get_attr(owner, name)
+
+
+def _plain_payload_getattr(payload, name):
+    owner = _plain_payload_owner(payload)
+    if owner is not None:
+        return _host_get_attr(owner, name)
+    raise AttributeError(name)
+
+
+def _plain_payload_setattr(payload, name, value):
+    owner = _plain_payload_owner(payload)
+    if owner is None:
+        object.__setattr__(payload, name, value)
+        return
+    # Through the interpreted instance, so a __setattr__
+    # hook, property or data descriptor on the subclass
+    # runs for host assignments too; the shared __dict__
+    # keeps the value where both sides read it.
+    owner.__setattr__(name, value)
+
+
+def _plain_payload_delattr(payload, name):
+    owner = _plain_payload_owner(payload)
+    if owner is None:
+        object.__delattr__(payload, name)
+        return
+    owner.__delattr__(name)
+
+
+def _plain_payload_repr(payload):
+    owner = _plain_payload_owner(payload)
+    if owner is not None and _interpreted_overrides(
+            owner.cls, ("__repr__",)):
+        return owner.__repr__()
+    host_base = type(payload).__bases__[0]
+    return host_base.__repr__(payload)
+
+
+def _plain_payload_str(payload):
+    owner = _plain_payload_owner(payload)
+    if owner is not None and _interpreted_overrides(
+            owner.cls, ("__str__",)):
+        return owner.__str__()
+    host_base = type(payload).__bases__[0]
+    return host_base.__str__(payload)
+
+
 # Payloads of the random shim's Random/SystemRandom, keyed
 # weakly to the interpreted subclass instance that owns them:
 # the shim's methods run bound to the payload (a plain Python
@@ -10264,6 +10552,9 @@ def _adopt_payload(instance, payload):
             _RANDOM_OWNERS[payload] = weakref.ref(instance)
         except TypeError:
             pass
+    if getattr(type(payload), "_pyroboros_plain_payload",
+               False):
+        _register_plain_payload(instance, payload)
     return payload
 
 
@@ -10765,6 +11056,17 @@ def _is_host_data_descriptor(value):
     return any("__set__" in klass.__dict__ or
                "__delete__" in klass.__dict__
                for klass in type(value).__mro__)
+
+
+def _is_c_data_descriptor(value):
+    """A C getset/member descriptor (xml.etree.Element.text,
+    a __slots__ member): it stores the assigned object raw
+    in a C slot host code later reads as the real str/int,
+    so a host-type subclass instance assigned there arrives
+    as its payload, unlike a plain attribute, which keeps
+    the instance itself."""
+    return type(value).__name__ in (
+        "getset_descriptor", "member_descriptor")
 
 
 def _host_get_attr(instance, name):
@@ -17118,7 +17420,7 @@ class Interpreter:
                                         func)
             try:
                 result = func(*args, **kwargs)
-            except TypeError as exc:
+            except (TypeError, KeyError) as exc:
                 # A bound host method (date.strftime(MyStr),
                 # 'a,b'.split(MyStr), Formatter().format(
                 # MyStr), PurePath.match(MyStr)) type-checks
@@ -17132,11 +17434,19 @@ class Interpreter:
                 # with payloads.  A genuine TypeError still
                 # surfaces, with the subclass named where the
                 # retry's message names the payload type.
+                # KeyError retries too: a dispatch table keyed
+                # by type (email's content manager in
+                # EmailMessage.set_content(MyStr)) misses the
+                # wrapper class where CPython finds the str
+                # subclass through its MRO, and a container
+                # argument unwraps deeply
+                # (os.environ.update({MyStr: MyStr})).  A
+                # genuine KeyError surfaces as first raised,
+                # with the subclass instance as its key.
                 payload_args = [
                     arg for arg in list(args) +
                     list(kwargs.values())
-                    if isinstance(arg, PyInstance) and
-                    arg.host_value is not _MISSING]
+                    if _unwrap_deep(arg) is not arg]
                 if isinstance(func, type) or not payload_args or \
                         (isinstance(func, types.FunctionType)
                          and os.path.abspath(
@@ -17166,11 +17476,27 @@ class Interpreter:
                     raise wrapped
                 try:
                     result = func(
-                        *[_unwrap(arg) for arg in args],
+                        *[_unwrap_deep(arg) for arg in args],
                         **{key: value if key == "key" else
-                           _unwrap(value)
+                           _unwrap_deep(value)
                            for key, value in kwargs.items()})
                 except BaseException as retry_exc:
+                    if isinstance(exc, KeyError) and \
+                            isinstance(retry_exc, KeyError):
+                        # The retry missed too: the first
+                        # KeyError is CPython's, keyed by the
+                        # subclass instance itself.
+                        retry_exc = exc
+                    elif isinstance(retry_exc, KeyError) and \
+                            len(args) == 1 and \
+                            retry_exc.args == (
+                                _unwrap_deep(args[0]),) and \
+                            _unwrap_deep(args[0]) is not args[0]:
+                        # os.environ.__delitem__(MyStr) on a
+                        # missing key: CPython's KeyError is
+                        # keyed by the subclass instance, not
+                        # the payload the retry looked up.
+                        retry_exc = KeyError(args[0])
                     if profile_record is not None:
                         self._profile_event(
                             profile_record, "c_exception", func)
@@ -17373,7 +17699,7 @@ class Interpreter:
                 # payload itself) still gets a default payload,
                 # so the instance always carries its value.
                 _adopt_payload(instance, self._host_new(
-                    host_base, [], {}, node))
+                    host_base, [], {}, node, cls))
         else:
             instance = PyInstance(cls)
             if host_base is not None:
@@ -17383,7 +17709,7 @@ class Interpreter:
                 # fills.  Both receive the original arguments,
                 # exactly like CPython's type_call.
                 _adopt_payload(instance, self._host_new(
-                    host_base, args, kwargs, node))
+                    host_base, args, kwargs, node, cls))
         # Exception subclasses keep their args like real
         # exceptions, indirect subclasses included; a
         # StopIteration subclass also keeps .value.
@@ -17466,10 +17792,23 @@ class Interpreter:
                            for key, value in kwargs.items()}
         return host_args, host_kwargs
 
-    def _host_new(self, host_base, args, kwargs, node):
+    def _host_new(self, host_base, args, kwargs, node,
+                  cls=None):
         host_args, host_kwargs = self._host_call_args(
             host_base, args, kwargs)
         try:
+            if cls is not None and cls._plain_host_base:
+                # A plain host base (html.parser.HTMLParser):
+                # the payload is an instance of a real host
+                # subclass named like the interpreted one, so
+                # zero-argument super() inside the base's
+                # methods works and type(self) names the
+                # subclass, while attribute access delegates
+                # back to the interpreted overrides.
+                payload_class = cls._payload_class_for(
+                    host_base)
+                return payload_class.__new__(
+                    payload_class, *host_args, **host_kwargs)
             if host_base.__module__ == "pathlib":
                 # PurePath.__new__ alone leaves an unusable
                 # path (no _raw_paths until __init__): any
@@ -17667,8 +18006,12 @@ class Interpreter:
                 return
             payload = _payload(obj)
             if payload is not _MISSING:
+                def delete_payload(item_key):
+                    del payload[item_key]
                 try:
-                    del payload[self._index_key(payload, key, node)]
+                    self._host_subscript(
+                        delete_payload,
+                        self._index_key(payload, key, node))
                     return
                 except _Raise:
                     raise
@@ -17677,8 +18020,12 @@ class Interpreter:
             self.error("TypeError: %r object does not support "
                        "item deletion" % obj.cls.name, node)
         else:
+            def delete_item(item_key):
+                del obj[item_key]
             try:
-                del obj[self._index_key(obj, key, node)]
+                self._host_subscript(
+                    delete_item,
+                    self._index_key(obj, key, node))
             except _Raise:
                 raise
             except Exception as exc:
@@ -18573,6 +18920,11 @@ class Interpreter:
                                    frozenset)):
                         self._note_raised(exc)
                         raise _Raise(exc)
+                    if _unwrap_deep(left) is not left:
+                        try:
+                            return _unwrap_deep(left) in payload
+                        except Exception:
+                            pass
                     self.error(
                         "TypeError: argument of type %r is not "
                         "iterable" % right.cls.name, node)
@@ -18629,6 +18981,21 @@ class Interpreter:
                 return left in right
             except _Raise:
                 raise
+            except TypeError as exc:
+                # A C mapping's __contains__ (os.environ)
+                # type-checks the key against the real
+                # str/bytes and rejects a subclass instance
+                # where CPython accepts it: retry with the
+                # payload, like a subscript.
+                if _unwrap_deep(left) is left or getattr(
+                        exc, "_pyro_original", None) is not None:
+                    self._note_raised(exc)
+                    raise _Raise(exc)
+                try:
+                    return _unwrap_deep(left) in right
+                except Exception as retry_exc:
+                    self._note_raised(retry_exc)
+                    raise _Raise(retry_exc)
             except Exception as exc:
                 self._note_raised(exc)
                 raise _Raise(exc)
@@ -18930,9 +19297,13 @@ class Interpreter:
                 # the subclass, like the payload-tuple
                 # adaptation below.
                 host_base = cls._host_base
-                func = cls if result[0] is host_base else result[0]
-                args = tuple(cls if arg is host_base else arg
-                             for arg in result[1])
+                payload_class = cls._payload_class
+                func = cls if result[0] is host_base or \
+                    result[0] is payload_class else result[0]
+                args = tuple(
+                    cls if arg is host_base or
+                    arg is payload_class else arg
+                    for arg in result[1])
                 result = (func, args) + tuple(result[2:])
             return result
         getstate = cls.find("__getstate__")
@@ -18979,10 +19350,13 @@ class Interpreter:
                 self._note_raised(exc)
                 raise _Raise(exc)
             func, args = rv[0], rv[1]
-            if func is host_base:
+            payload_class = cls._payload_class
+            if func is host_base or func is payload_class:
                 func = cls
-            args = tuple(cls if arg is host_base else arg
-                         for arg in args)
+            args = tuple(
+                cls if arg is host_base or
+                arg is payload_class else arg
+                for arg in args)
             if len(rv) >= 3:
                 return (func, args, state) + tuple(rv[3:])
             return (func, args)
@@ -19006,10 +19380,14 @@ class Interpreter:
                     self._note_raised(exc)
                     raise _Raise(exc)
                 func, args = rv[0], rv[1]
-                if func is host_base:
+                payload_class = cls._payload_class
+                if func is host_base or \
+                        func is payload_class:
                     func = cls
-                args = tuple(cls if arg is host_base else arg
-                             for arg in args)
+                args = tuple(
+                    cls if arg is host_base or
+                    arg is payload_class else arg
+                    for arg in args)
                 if len(rv) >= 3:
                     return (func, args, state) + tuple(rv[3:])
                 return (func, args)
@@ -19811,6 +20189,21 @@ class Interpreter:
         int.from_bytes, datetime.now, ...) as an instance of
         the interpreted subclass, like CPython."""
         host_base = cls._host_base
+        if cls._plain_host_base:
+            # A plain host base's payload is a real host
+            # subclass instance: a method returning self
+            # answers the interpreted instance itself, and
+            # one building type(self)(...) answers a new
+            # interpreted instance carrying that payload.
+            owner = _plain_payload_owner(result)
+            if owner is not None and owner.cls is cls:
+                return owner
+            if host_base is not None and isinstance(
+                    result, host_base):
+                instance = PyInstance(cls)
+                _adopt_payload(instance, result)
+                return instance
+            return result
         if host_base is not None and (
                 type(result) is host_base or
                 # pathlib's concrete classes: Path.__new__
@@ -19940,6 +20333,54 @@ class Interpreter:
             return self.instantiate(obj.cls, [obj], {}, None)
         return None
 
+    def _wrap_plain_result(self, result, _seen=None):
+        """A plain host base method's result with payload
+        instances presented as the interpreted instances
+        they are: a method returning self, a part built
+        through type(self) (EmailMessage.set_content's
+        parts in get_payload()/iter_parts()), or a plain
+        container/generator holding them.  Containers are
+        copied only when an item changes, so identity is
+        kept for ordinary results."""
+        wrapped = _wrap_plain_payload(result)
+        if wrapped is not None:
+            return wrapped
+        if isinstance(result, (list, tuple, dict, set,
+                               frozenset)):
+            if _seen is None:
+                _seen = set()
+            if id(result) in _seen:
+                return result
+            _seen = _seen | {id(result)}
+            if isinstance(result, dict):
+                items = [
+                    (self._wrap_plain_result(key, _seen),
+                     self._wrap_plain_result(item, _seen))
+                    for key, item in result.items()]
+                if all(new_key is key and new_item is item
+                       for (new_key, new_item), (key, item)
+                       in zip(items, result.items())):
+                    return result
+                return dict(items)
+            items = [self._wrap_plain_result(item, _seen)
+                     for item in result]
+            if all(new is old
+                   for new, old in zip(items, result)):
+                return result
+            if isinstance(result, list):
+                return items
+            if isinstance(result, tuple):
+                return tuple(items)
+            if isinstance(result, frozenset):
+                return frozenset(items)
+            return set(items)
+        if isinstance(result, types.GeneratorType):
+            def wrapped_items(items=result):
+                for item in items:
+                    yield self._wrap_plain_result(item)
+            return wrapped_items()
+        return result
+
     def _host_base_method(self, obj, name, function):
         """A plain Python method of the solid host base
         (Counter.most_common/copy/__repr__, ...) bound to the
@@ -19982,6 +20423,19 @@ class Interpreter:
                 if copied is not None:
                     return copied
             result = function(payload, *args, **kwargs)
+            if result is payload:
+                # A host method returning self (a fluent
+                # interface) answers the interpreted
+                # instance, not its payload.
+                return obj
+            if obj.cls._plain_host_base and \
+                    obj.cls._payload_class is not None and \
+                    type(result) is obj.cls._payload_class:
+                # type(self)(...) inside the host method
+                # built a new payload; it is a new subclass
+                # instance, like CPython.
+                return self._wrap_payload_result(
+                    obj.cls, result)
             if name == "copy" and self._preserves_subclass(
                     obj.cls):
                 return self._wrap_payload_result(obj.cls, result)
@@ -19997,13 +20451,18 @@ class Interpreter:
                 # names the subclass, as _instance_reduce_ex
                 # already adapts for copy/pickle.
                 host_base = obj.cls._host_base
-                func = obj.cls if result[0] is host_base \
-                    else result[0]
+                payload_class = obj.cls._payload_class
+                func = obj.cls if result[0] is host_base or \
+                    result[0] is payload_class else result[0]
                 reduce_args = tuple(
-                    obj.cls if arg is host_base else arg
+                    obj.cls if arg is host_base or
+                    arg is payload_class else arg
                     for arg in result[1])
                 return (func, reduce_args) + tuple(result[2:])
-            return self._preserving_result(obj, name, result)
+            result = self._preserving_result(obj, name, result)
+            if obj.cls._plain_host_base:
+                return self._wrap_plain_result(result)
+            return result
         method.__name__ = getattr(function, "__name__", name)
         method.__qualname__ = getattr(
             function, "__qualname__", method.__name__)
@@ -20033,6 +20492,8 @@ class Interpreter:
                         return copied
                 result = function(obj.host_value, *args[1:],
                                   **kwargs)
+                if result is obj.host_value:
+                    return obj
                 if name == "copy" and \
                         self._preserves_subclass(obj.cls):
                     return self._wrap_payload_result(
@@ -20040,8 +20501,11 @@ class Interpreter:
                 if name in ("__repr__", "__str__") and \
                         isinstance(result, str):
                     return _payload_text(obj, result)
-                return self._preserving_result(
+                result = self._preserving_result(
                     obj, name, result)
+                if obj.cls._plain_host_base:
+                    return self._wrap_plain_result(result)
+                return result
             return function(*args, **kwargs)
         unbound.__name__ = getattr(function, "__name__", name)
         unbound.__qualname__ = getattr(
@@ -20100,7 +20564,21 @@ class Interpreter:
             return host_repr
         if name == "__hash__":
             return lambda: hash(payload)
-        value = getattr(payload, name)
+        # Bind the raw host attribute itself, not
+        # getattr(payload, name): a plain host base's payload
+        # delegates attribute access to the interpreted
+        # subclass, so super().reset() would find the
+        # subclass's reset override again and recurse.
+        if isinstance(raw, types.FunctionType):
+            value = types.MethodType(raw, payload)
+        elif isinstance(raw, staticmethod):
+            value = raw.__func__
+        elif isinstance(raw, classmethod):
+            value = raw.__get__(None, type(payload))
+        elif hasattr(raw, "__get__"):
+            value = raw.__get__(payload, type(payload))
+        else:
+            value = raw
         if isinstance(raw, classmethod) or \
                 type(raw).__name__ == "classmethod_descriptor":
             bound = value
@@ -20596,7 +21074,7 @@ class Interpreter:
                             cls_arg._host_base is not None:
                         _adopt_payload(instance, self._host_new(
                             cls_arg._host_base, list(args),
-                            kwargs, node))
+                            kwargs, node, cls_arg))
                     return instance
                 return host_new
             for owner in obj._host_base.__mro__:
@@ -20793,7 +21271,7 @@ class Interpreter:
                                 cls_arg._host_base is not None:
                             _adopt_payload(created, self._host_new(
                                 cls_arg._host_base, list(args),
-                                kwargs, node))
+                                kwargs, node, cls_arg))
                         return created
                     return host_new
                 if instance.host_value is not _MISSING:
@@ -20908,7 +21386,8 @@ class Interpreter:
                                 _adopt_payload(created, \
                                     self._host_new(
                                         cls_arg._host_base,
-                                        list(a), k, node))
+                                        list(a), k, node,
+                                        cls_arg))
                             return created
                         return host_new
                     host_value = getattr(base, name)
@@ -21091,10 +21570,34 @@ class Interpreter:
                 _is_exception_value(obj):
             self._set_chain_attr(obj, name, value, node)
             return
+        # A C data descriptor on the host object
+        # (Element.text/.tail/.tag) stores the value raw
+        # where host code reads a real str, so a subclass
+        # instance arrives as its payload; a plain attribute
+        # keeps the instance itself.  A host property setter
+        # rejecting the wrapper with TypeError retries with
+        # the payload, like a bound host method.
+        if _payload(value) is not _MISSING:
+            for owner in type(obj).__mro__:
+                if name in owner.__dict__:
+                    if _is_c_data_descriptor(
+                            owner.__dict__[name]):
+                        value = _unwrap(value)
+                    break
         try:
             setattr(obj, name, value)
         except _Raise:
             raise
+        except TypeError as exc:
+            if _unwrap(value) is value or getattr(
+                    exc, "_pyro_original", None) is not None:
+                self._note_raised(exc)
+                raise _Raise(exc)
+            try:
+                setattr(obj, name, _unwrap(value))
+            except Exception as retry_exc:
+                self._note_raised(retry_exc)
+                raise _Raise(retry_exc)
         except Exception as exc:
             self._note_raised(exc)
             raise _Raise(exc)
@@ -21143,7 +21646,11 @@ class Interpreter:
                     if hasattr(raw, "__set__") or \
                             hasattr(raw, "__delete__"):
                         try:
-                            setattr(obj.host_value, name, value)
+                            setattr(
+                                obj.host_value, name,
+                                _unwrap(value)
+                                if _is_c_data_descriptor(raw)
+                                else value)
                         except Exception as exc:
                             self._note_raised(exc)
                             raise _Raise(exc)
@@ -21368,6 +21875,37 @@ class Interpreter:
             raise wrapped
         raise _Raise(exc)
 
+    def _host_subscript(self, operation, key, *rest):
+        """A host subscript operation (obj[key], obj[key] = v,
+        del obj[key]) with one payload retry: a C mapping
+        like os.environ type-checks its key/value against
+        the real str/bytes and rejects a subclass instance
+        where CPython accepts it, while a plain dict stores
+        the instance itself -- so the first attempt keeps
+        identity, and only a TypeError retries with payloads
+        (deeply, for a container value).  A missing key on
+        the retry still raises KeyError keyed by the
+        subclass instance, like CPython."""
+        try:
+            return operation(key, *rest)
+        except TypeError as exc:
+            if getattr(exc, "_pyro_original", None) is not None:
+                raise
+            unwrapped_key = _unwrap_deep(key)
+            unwrapped_rest = tuple(
+                _unwrap_deep(item) for item in rest)
+            if unwrapped_key is key and all(
+                    new is old for new, old
+                    in zip(unwrapped_rest, rest)):
+                raise
+            try:
+                return operation(unwrapped_key,
+                                 *unwrapped_rest)
+            except KeyError as retry_exc:
+                if retry_exc.args == (unwrapped_key,):
+                    raise KeyError(key)
+                raise
+
     def get_item(self, obj, key, node):
         if isinstance(obj, PyClass):
             # C[int] goes through __class_getitem__, which CPython
@@ -21521,8 +22059,9 @@ class Interpreter:
                                 self.bind_maybe(missing, obj),
                                 [key], {}, node)
                         return result
-                    return payload[self._index_key(payload, key,
-                                                   node)]
+                    return self._host_subscript(
+                        lambda item_key: payload[item_key],
+                        self._index_key(payload, key, node))
                 except KeyError:
                     raise _Raise(KeyError(key))
                 except _Raise:
@@ -21532,7 +22071,9 @@ class Interpreter:
             self.error("TypeError: %r object is not subscriptable"
                        % obj.cls.name, node)
         try:
-            return obj[self._index_key(obj, key, node)]
+            return self._host_subscript(
+                lambda item_key: obj[item_key],
+                self._index_key(obj, key, node))
         except _Raise:
             # Dict/set lookup through an interpreted
             # __hash__/__eq__ that raised.
@@ -21549,9 +22090,13 @@ class Interpreter:
                 return
             payload = _payload(obj)
             if payload is not _MISSING:
+                def assign_payload(item_key, item_value):
+                    payload[item_key] = item_value
                 try:
-                    payload[self._index_key(payload, key, node)] = \
-                        value
+                    self._host_subscript(
+                        assign_payload,
+                        self._index_key(payload, key, node),
+                        value)
                     return
                 except _Raise:
                     raise
@@ -21559,8 +22104,12 @@ class Interpreter:
                     self._raise_from_host(exc)
             self.error("TypeError: %r object does not support item "
                        "assignment" % obj.cls.name, node)
+        def assign_item(item_key, item_value):
+            obj[item_key] = item_value
         try:
-            obj[self._index_key(obj, key, node)] = value
+            self._host_subscript(
+                assign_item,
+                self._index_key(obj, key, node), value)
         except _Raise:
             raise
         except Exception as exc:
@@ -26584,7 +27133,7 @@ class Interpreter:
                     else:
                         _adopt_payload(instance, interp._host_new(
                             cls._host_base, list(args),
-                            kwargs or {}, None))
+                            kwargs or {}, None, cls))
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -26611,12 +27160,21 @@ class Interpreter:
 
         def reconstructor(cls, base, recon_state):
             """copyreg._reconstructor, the protocol 0/1 form."""
+            if base is OBJECT_CLASS:
+                # The interpreted object class stands for the
+                # host object in the reduce tuple; the host
+                # reconstructor needs the real thing (an
+                # EmailPolicy at protocol 0/1).  A builtin
+                # wrapper base (str for a header ValueTerminal)
+                # likewise resolves to the host type.
+                base = object
+            base = _resolve_type(base)
             if isinstance(cls, PyClass):
                 instance = PyInstance(cls)
                 if cls._host_base is not None:
                     if base is object or recon_state is None:
                         _adopt_payload(instance, interp._host_new(
-                            cls._host_base, [], {}, None))
+                            cls._host_base, [], {}, None, cls))
                     else:
                         try:
                             payload = cls._host_base.__new__(
@@ -27127,7 +27685,7 @@ class Interpreter:
                     else:
                         _adopt_payload(instance, interp._host_new(
                             cls._host_base, list(args),
-                            kwargs or {}, None))
+                            kwargs or {}, None, cls))
                 if _is_exception_value(instance):
                     instance.dict.setdefault("args", ())
                     instance.dict.setdefault("__cause__", None)
@@ -27153,12 +27711,21 @@ class Interpreter:
 
         def reconstructor(cls, base, recon_state):
             """copyreg._reconstructor, the protocol 0/1 form."""
+            if base is OBJECT_CLASS:
+                # The interpreted object class stands for the
+                # host object in the reduce tuple; the host
+                # reconstructor needs the real thing (an
+                # EmailPolicy at protocol 0/1).  A builtin
+                # wrapper base (str for a header ValueTerminal)
+                # likewise resolves to the host type.
+                base = object
+            base = _resolve_type(base)
             if isinstance(cls, PyClass):
                 instance = PyInstance(cls)
                 if cls._host_base is not None:
                     if base is object or recon_state is None:
                         _adopt_payload(instance, interp._host_new(
-                            cls._host_base, [], {}, None))
+                            cls._host_base, [], {}, None, cls))
                     else:
                         try:
                             payload = cls._host_base.__new__(
@@ -27832,6 +28399,16 @@ class Interpreter:
                 return NotImplemented
             if obj is Ellipsis or obj is NotImplemented:
                 return NotImplemented
+            wrapped = _wrap_plain_payload(obj)
+            if wrapped is not None:
+                # A plain host base's payload sitting in
+                # host-built state (an EmailMessage
+                # subclass's parts): it pickles as the
+                # interpreted subclass instance it is, not
+                # by the payload class's name, which no
+                # module holds.
+                return interp._instance_reduce_ex(
+                    wrapped, proto)
             # Host values: their own reduce protocol.  A bound
             # method reduces to getattr, a class to a global.
             reductor = getattr(obj, "__reduce_ex__", None)

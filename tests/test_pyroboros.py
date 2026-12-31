@@ -10421,6 +10421,271 @@ def f(a):
     return eval('x + b'), sorted(eval('locals()'))
 print(f(1))
 """,
+    # html.parser / email subclassing: a plain host base
+    # whose methods call zero-argument super() carries a
+    # real payload, and overrides dispatch like CPython
+    """
+from html.parser import HTMLParser
+class P(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.events = []
+    def handle_starttag(self, tag, attrs):
+        self.events.append(('start', tag, attrs,
+                            self.get_starttag_text(),
+                            self.getpos()))
+    def handle_endtag(self, tag):
+        self.events.append(('end', tag))
+    def handle_data(self, data):
+        self.events.append(('data', data))
+    def handle_comment(self, data):
+        self.events.append(('comment', data))
+    def handle_decl(self, decl):
+        self.events.append(('decl', decl))
+    def handle_entityref(self, name):
+        self.events.append(('entity', name))
+    def handle_charref(self, name):
+        self.events.append(('charref', name))
+p = P()
+p.feed("<!DOCTYPE html><p class='x'>hi &amp; &#65;</p><!--c-->")
+p.close()
+for event in p.events:
+    print(event)
+print(type(p).__name__, isinstance(p, HTMLParser),
+      p.convert_charrefs)
+print(sorted(k for k in vars(p) if not k.startswith('_')))
+""",
+    """
+from html.parser import HTMLParser
+class P(HTMLParser):
+    CDATA_CONTENT_ELEMENTS = ('script', 'style', 'xmp')
+    @property
+    def marker(self):
+        return 'prop'
+    def reset(self):
+        print('reset override')
+        return super().reset()
+    def handle_data(self, data):
+        print('data', repr(data), self.marker,
+              self.CDATA_CONTENT_ELEMENTS)
+class Sub(P):
+    pass
+s = Sub()
+s.feed('<xmp>a<b</xmp>')
+s.close()
+print(type(s).__name__, isinstance(s, P),
+      'feed' in dir(s), 'handle_data' in dir(s))
+import weakref
+print(weakref.ref(s)() is s, hash(s) == hash(s), bool(s))
+class R(HTMLParser):
+    def __repr__(self):
+        return 'R-repr'
+    def __getattr__(self, name):
+        return 'ga:' + name
+r = R()
+print(repr(r), str(r), r.missing_attr)
+""",
+    """
+from email.message import EmailMessage
+class MyStr(str):
+    pass
+class M(EmailMessage):
+    def describe(self):
+        return 'M:' + str(self['Subject'])
+m = M()
+m['Subject'] = MyStr('hi')
+m['From'] = 'a@b.c'
+m.set_content(MyStr('body'))
+print(m.describe(), m.get_content().strip(),
+      type(m).__name__, isinstance(m, EmailMessage))
+m.add_alternative(MyStr('<b>hi</b>'), subtype='html')
+print([type(part).__name__ for part in m.iter_parts()])
+print([part.describe() for part in m.iter_parts()])
+print([part.get_content_type() for part in m.iter_parts()],
+      m.is_multipart())
+""",
+    """
+from email.message import EmailMessage
+class MyStr(str):
+    pass
+class MyBytes(bytes):
+    pass
+m = EmailMessage()
+m['Subject'] = MyStr('hi')
+m['From'] = 'a@b.c'
+m['To'] = 'd@e.f'
+m.set_content(MyStr('body'), subtype=MyStr('plain'))
+print(m.get_content().strip())
+m.add_attachment(MyBytes(b'data'),
+                 maintype=MyStr('application'),
+                 subtype=MyStr('octet-stream'),
+                 filename=MyStr('x.bin'))
+parts = list(m.iter_attachments())
+print(len(parts), parts[0].get_filename(),
+      parts[0].get_content())
+print(m.as_string().splitlines()[0])
+fresh = EmailMessage()
+try:
+    fresh.set_content(MyBytes(b'x'))
+except TypeError as e:
+    print('TypeError', e)
+""",
+    # os.environ / xml.etree subclass values: a C mapping
+    # or C descriptor rejects the wrapper, so the payload
+    # retries / arrives, while a plain dict keeps identity
+    """
+import os
+class MyStr(str):
+    pass
+os.environ[MyStr('PYRO_TEST_X')] = MyStr('hello')
+print(os.environ[MyStr('PYRO_TEST_X')],
+      os.environ.get(MyStr('PYRO_TEST_X')),
+      os.getenv(MyStr('PYRO_TEST_X')),
+      MyStr('PYRO_TEST_X') in os.environ)
+os.environ.update({MyStr('PYRO_TEST_Y'): MyStr('2')})
+print(os.environ.setdefault(MyStr('PYRO_TEST_Y'),
+                            MyStr('3')),
+      os.environ.pop(MyStr('PYRO_TEST_Y')))
+del os.environ[MyStr('PYRO_TEST_X')]
+print(os.environ.get('PYRO_TEST_X'))
+try:
+    os.environ[MyStr('PYRO_TEST_MISSING')]
+except KeyError as e:
+    print('KeyError', e, type(e.args[0]).__name__)
+try:
+    del os.environ[MyStr('PYRO_TEST_MISSING')]
+except KeyError as e:
+    print('KeyError', e, type(e.args[0]).__name__)
+try:
+    os.environ[MyStr('PYRO_TEST_X')] = 123
+except TypeError as e:
+    print('TypeError', e)
+""",
+    """
+import os
+class MyBytes(bytes):
+    pass
+class MyStr(str):
+    pass
+class MyInt(int):
+    pass
+os.environb[MyBytes(b'PYRO_TEST_B')] = MyBytes(b'1')
+print(os.environb[MyBytes(b'PYRO_TEST_B')],
+      os.environb.get(MyBytes(b'PYRO_TEST_B')))
+del os.environb[MyBytes(b'PYRO_TEST_B')]
+print(os.environb.get(b'PYRO_TEST_B'))
+d = {}
+key = MyStr('k')
+d[key] = MyInt(7)
+print(list(d)[0] is key, type(d[key]).__name__, d[key])
+try:
+    d.pop(MyStr('missing'))
+except KeyError as e:
+    print('KeyError', e, type(e.args[0]).__name__)
+import types
+ns = types.SimpleNamespace()
+ns.x = MyStr('kept')
+print(type(ns.x).__name__, ns.x)
+""",
+    """
+import xml.etree.ElementTree as ET
+import io
+class MyStr(str):
+    pass
+root = ET.fromstring(MyStr('<a x="1"><b>hi</b></a>'))
+print(root.tag, root.attrib,
+      root.find(MyStr('b')).text,
+      [child.tag for child in root.iter(MyStr('b'))])
+el = ET.Element(MyStr('c'))
+el.tag = MyStr('d')
+el.text = MyStr('t')
+el.tail = MyStr('tail')
+el.set(MyStr('k'), MyStr('v'))
+root.append(el)
+print(ET.tostring(root))
+print(el.get(MyStr('k')), el.get(MyStr('nope'),
+                                  MyStr('default')))
+el.text = None
+buffer = io.BytesIO()
+ET.ElementTree(root).write(buffer)
+print(buffer.getvalue())
+""",
+    """
+from html.parser import HTMLParser
+from email.message import EmailMessage
+import copy, pickle
+class P(HTMLParser):
+    def handle_data(self, data):
+        print('data', data)
+p = P()
+p.feed('<p>x</p>')
+p2 = copy.copy(p)
+print('copy', type(p2).__name__)
+p2.feed('<p>y</p>')
+p2.close()
+for proto in range(6):
+    p3 = pickle.loads(pickle.dumps(p, protocol=proto))
+    print('pickle', proto, type(p3).__name__)
+    p3.feed('<p>z</p>')
+    p3.close()
+class M(EmailMessage):
+    pass
+m = M()
+m['Subject'] = 'hi'
+m.set_content('body')
+m.add_alternative('<b>hi</b>', subtype='html')
+m2 = copy.deepcopy(m)
+print('deepcopy', type(m2).__name__,
+      [type(part).__name__ for part in m2.iter_parts()])
+for proto in range(6):
+    m3 = pickle.loads(pickle.dumps(m, protocol=proto))
+    print('pickle', proto, type(m3).__name__, m3['Subject'],
+          [type(part).__name__
+           for part in m3.iter_parts()])
+""",
+    """
+import configparser
+from string import Template
+class C(configparser.ConfigParser):
+    pass
+c = C()
+c.read_string('[s]\\na = 1\\n')
+c.set('s', 'b', '2')
+print(c['s']['a'], c['s']['b'], list(c.items('s')))
+c.add_section('t')
+print(c.sections())
+class T(Template):
+    delimiter = '@'
+print(T('hi @name').substitute(name='x'))
+import logging
+class H(logging.Handler):
+    def emit(self, record):
+        print('emit', record.getMessage())
+handler = H()
+logger = logging.getLogger('pyro-test')
+logger.handlers = [handler]
+logger.setLevel(logging.INFO)
+logger.propagate = False
+logger.info('hello')
+print(handler.level)
+""",
+    """
+from email.message import EmailMessage
+import pickle
+m = EmailMessage()
+m['Subject'] = 'hi'
+m.set_content('body')
+for proto in range(6):
+    m2 = pickle.loads(pickle.dumps(m, protocol=proto))
+    print(proto, type(m2).__name__, m2['Subject'],
+          m2.get_content().strip())
+from email.policy import EmailPolicy
+policy = EmailPolicy()
+for proto in range(6):
+    print('policy', proto,
+          type(pickle.loads(pickle.dumps(
+              policy, protocol=proto))).__name__)
+""",
 ]
 
 

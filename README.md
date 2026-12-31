@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.50.0
+## What works in v0.51.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -961,6 +961,32 @@ python3 pyroboros.py examples/demo.py
   A host-raised `SystemExit`/`KeyboardInterrupt` (from
   `sys.exit()` or `exit()`) is catchable like CPython.
 
+- Subclassing plain host classes whose methods call
+  zero-argument `super()` -- `html.parser.HTMLParser`
+  (`handle_starttag`/`handle_data`/... dispatch, `feed` in
+  chunks, `convert_charrefs=False`, `getpos()`,
+  `get_starttag_text()`, a `reset()` override calling
+  `super().reset()`, class-attribute and property
+  overrides) and `email.message.EmailMessage`
+  (`set_content`/`add_alternative` parts are subclass
+  instances, `copy`/`pickle` at every protocol) -- works
+  like CPython: instances carry a real host subclass
+  payload whose attribute access delegates back to the
+  interpreted overrides. Subclass instances also survive
+  the C-level containers that used to reject them:
+  `os.environ`/`os.environb` subscript get/set/delete,
+  `in`, `update`/`setdefault`/`pop` with a `str`/`bytes`
+  subclass (a missing key's `KeyError` is still keyed by
+  the subclass instance, and a plain `dict` still stores
+  the instance itself), `xml.etree.ElementTree` element
+  `text`/`tail`/`tag` assigned a `str` subclass
+  (`tostring`/`write` work), and
+  `EmailMessage.set_content`/`add_attachment` with
+  subclass content, maintype, subtype and filename (the
+  content-manager dispatch that raised `KeyError` on the
+  wrapper now retries with the payload, as bound host
+  methods already did on `TypeError`).
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -988,7 +1014,13 @@ python3 pyroboros.py examples/demo.py
   hook enters the host debugger, `gi_yieldfrom`
   is always `None`, and a custom exception class instance
   crossing host library code is not caught by a host
-  `except` naming that class -- host exception types are).
+  `except` naming that class -- host exception types are,
+  an ElementTree element's `text`/`tail`/`tag` assigned a
+  `str` subclass reads back as a plain `str`, and at the
+  nested self-hosting level an `HTMLParser` subclass's
+  handler overrides are not dispatched, though
+  `EmailMessage` subclassing and the `os.environ`/
+  ElementTree/email subclass values work there).
   PEP 695 type parameters/aliases are implemented in Pyroboros
   itself (the host `typing` objects evaluate eagerly);
   `isinstance` and `typing.get_origin`/`get_args` recognise
@@ -997,7 +1029,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-508 differential tests: every snippet must print exactly what CPython
+518 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
