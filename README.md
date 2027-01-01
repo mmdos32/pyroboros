@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.55.0
+## What works in v0.56.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1098,6 +1098,31 @@ python3 pyroboros.py examples/demo.py
   `types.GeneratorType.send(g, None)`) validate argument
   counts and keywords with CPython's messages.
 
+- `SyntaxWarning`s like CPython, issued at compile time
+  for whole programs, imported local modules, the REPL and
+  `compile()`/`eval()`/`exec()` of source strings:
+  invalid escape sequences in `str`/`bytes` literals
+  (once per literal, f-string literal parts and format
+  specs included, raw strings exempt, invalid octal
+  escapes named as such, and octal escapes now decode
+  like CPython), `"is"`/`"is not"` with a literal
+  (`int`/`str`/`bytes`/`float`/`complex`/`tuple`,
+  negatives and constant-folded literals included,
+  `None`/`True`/`False`/`...` and list/set/dict displays
+  exempt, `not x is 1` reading as `"is not"`), `assert`
+  of a non-empty tuple, and tuple indices into a literal
+  (`(1, 2)[0, 1]`).  Escape warnings come first in source
+  order, then the rest in CPython's code-generation order
+  (a class body before its bases, a `while` test and a
+  `finally` block twice), and the warnings machinery is
+  CPython's own: `-W always`/`ignore`/`error`,
+  `warnings.simplefilter` and
+  `catch_warnings(record=True)` all behave as they do
+  for CPython, an `error` filter raises a `SyntaxError`
+  with CPython's message, filename, line, offset and
+  text, and malformed escapes (`'\x4'`, `'\N{NOPE}'`)
+  are `SyntaxError`s with CPython's messages too
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1145,7 +1170,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-558 differential tests: every snippet must print exactly what CPython
+571 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

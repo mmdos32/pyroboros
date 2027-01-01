@@ -28,7 +28,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.55.0"
+VERSION = "0.56.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -53,6 +53,23 @@ class PyroborosError(Exception):
         self.line = line
         self.filename = filename
         self.pyro_frames = None
+        # Source position for SyntaxErrors CPython points at
+        # precisely (a SyntaxWarning turned error, a malformed
+        # escape): 1-based column, end line/column and the
+        # source line text.  ``text`` stays the _MISSING-like
+        # sentinel None-with-no-offset distinction: offset None
+        # means no precise position was recorded.
+        self.offset = None
+        self.end_line = None
+        self.end_offset = None
+        self.text = None
+        # Index into the source being parsed, when known, so
+        # parse() can tell which collected SyntaxWarnings
+        # CPython would already have issued before this error.
+        self.pos = None
+        self.end_pos = None
+        self.text_span = None
+        self.source_line = None
 
 
 class _Return(Exception):
@@ -106,12 +123,16 @@ OPERATORS = [
 
 
 class Token:
-    __slots__ = ("kind", "value", "line")
+    __slots__ = ("kind", "value", "line", "pos", "end")
 
-    def __init__(self, kind, value, line):
+    def __init__(self, kind, value, line, pos=None, end=None):
         self.kind = kind      # NAME NUMBER STRING OP NEWLINE INDENT DEDENT EOF
         self.value = value
         self.line = line
+        # Index of the token's first character in the source
+        # (and one past its last), for SyntaxWarning positions.
+        self.pos = pos
+        self.end = end
 
     def __repr__(self):
         return "Token(%s, %r, line %d)" % (self.kind, self.value, self.line)
@@ -123,8 +144,46 @@ _ESCAPES = {
 }
 
 
-def _decode_escapes(text, line, filename):
+def _decode_escapes(text, line, filename, is_bytes=False,
+                    collect=None):
+    """Decode the escapes in a string/bytes literal's raw
+    content, like CPython.  ``collect(message, index)``, when
+    given, is called for the first invalid escape sequence
+    only (CPython warns once per literal); the caller turns
+    it into a SyntaxWarning at the literal's position.
+    Malformed \\x/\\u/\\U/\\N escapes are SyntaxErrors with
+    CPython's messages, the position in the message being
+    the index into the literal's content."""
     out = []
+    warned = [False]
+
+    def warn(message, index):
+        if collect is not None and not warned[0]:
+            warned[0] = True
+            collect(message, index)
+
+    def fail(message, index=0):
+        exc = PyroborosError("SyntaxError: " + message, line,
+                             filename)
+        exc.pos = index
+        raise exc
+
+    def hex_escape(start, count, label):
+        digits = text[start:start + count]
+        valid = 0
+        while valid < len(digits) and \
+                digits[valid] in "0123456789abcdefABCDEF":
+            valid += 1
+        if valid < count:
+            if is_bytes:
+                fail("(value error) invalid \\x escape at "
+                     "position %d" % (start - 2), start - 2)
+            fail("(unicode error) 'unicodeescape' codec can't "
+                 "decode bytes in position %d-%d: truncated "
+                 "%s escape" % (start - 2, start - 2 + 1 + valid,
+                                label), start - 2)
+        return int(digits, 16)
+
     i = 0
     while i < len(text):
         ch = text[i]
@@ -135,43 +194,98 @@ def _decode_escapes(text, line, filename):
         nxt = text[i + 1]
         if nxt == "\n":
             i += 2
-        elif nxt in _ESCAPES:
+        elif nxt in _ESCAPES and nxt != "0":
             out.append(_ESCAPES[nxt])
             i += 2
+        elif nxt in "01234567":
+            # Octal escape: one to three digits.  A value
+            # above \\377 warns (and wraps in bytes).
+            j = i + 1
+            while j < len(text) and j < i + 4 and \
+                    text[j] in "01234567":
+                j += 1
+            digits = text[i + 1:j]
+            value = int(digits, 8)
+            if value > 0o377:
+                warn("invalid octal escape sequence '\\%s'"
+                     % digits, i)
+            out.append(chr(value & 0xFF if is_bytes else value))
+            i = j
         elif nxt == "x":
-            out.append(chr(int(text[i + 2:i + 4], 16)))
+            out.append(chr(hex_escape(i + 2, 2, "\\xXX")))
             i += 4
-        elif nxt == "u":
-            out.append(chr(int(text[i + 2:i + 6], 16)))
+        elif nxt == "u" and not is_bytes:
+            out.append(chr(hex_escape(i + 2, 4, "\\uXXXX")))
             i += 6
-        elif nxt == "U":
-            out.append(chr(int(text[i + 2:i + 10], 16)))
+        elif nxt == "U" and not is_bytes:
+            value = hex_escape(i + 2, 8, "\\UXXXXXXXX")
+            if value > 0x10FFFF:
+                fail("(unicode error) 'unicodeescape' codec "
+                     "can't decode bytes in position %d-%d: "
+                     "illegal Unicode character" % (i, i + 9), i)
+            out.append(chr(value))
             i += 10
-        elif nxt == "N" and i + 2 < len(text) and text[i + 2] == "{":
+        elif nxt == "N" and not is_bytes:
+            if i + 2 >= len(text) or text[i + 2] != "{":
+                fail("(unicode error) 'unicodeescape' codec "
+                     "can't decode bytes in position %d-%d: "
+                     "malformed \\N character escape"
+                     % (i, i + 1), i)
             end = text.find("}", i + 3)
+            if end < 0 or end == i + 3:
+                fail("(unicode error) 'unicodeescape' codec "
+                     "can't decode bytes in position %d-%d: "
+                     "malformed \\N character escape"
+                     % (i, (end if end >= 0 else len(text) - 1)),
+                     i)
             import unicodedata
-            out.append(unicodedata.lookup(text[i + 3:end]))
+            try:
+                out.append(unicodedata.lookup(text[i + 3:end]))
+            except KeyError:
+                fail("(unicode error) 'unicodeescape' codec "
+                     "can't decode bytes in position %d-%d: "
+                     "unknown Unicode character name"
+                     % (i, end), i)
             i = end + 1
         else:
+            # An unrecognised escape keeps both characters.
+            # CPython warns only when the escaped character
+            # is ASCII (a backslash before a non-ASCII
+            # character is silently kept).
+            if ord(nxt) < 128:
+                warn("invalid escape sequence '\\%s'" % nxt, i)
             out.append("\\" + nxt)
             i += 2
     return "".join(out)
 
 
 class Lexer:
-    def __init__(self, source, filename="<pyroboros>"):
+    def __init__(self, source, filename="<pyroboros>",
+                 start_line=1, start_pos=0):
         self.src = source.replace("\r\n", "\n").replace("\r", "\n")
         self.filename = filename
         self.i = 0
-        self.line = 1
+        self.line = start_line
+        # Where this source sits inside the whole program's
+        # source (an f-string field is lexed on its own):
+        # token positions are reported in the whole source.
+        self.start_pos = start_pos
         self.tokens = []
+        # Invalid-escape SyntaxWarnings found while lexing,
+        # as (pos, message, line, end_pos) entries; parse()
+        # issues them in source order before the AST
+        # warnings, like CPython's parser before its
+        # compiler.
+        self.syntax_warnings = []
         self.indent_stack = [0]
         self.bracket_depth = 0
         self.at_line_start = True
         self.logical_line_has_tokens = False
 
     def error(self, message):
-        raise PyroborosError(message, self.line, self.filename)
+        exc = PyroborosError(message, self.line, self.filename)
+        exc.pos = self.start_pos + self.i
+        raise exc
 
     def peek_char(self, ahead=0):
         pos = self.i + ahead
@@ -179,8 +293,12 @@ class Lexer:
             return self.src[pos]
         return ""
 
-    def emit(self, kind, value=None):
-        self.tokens.append(Token(kind, value, self.line))
+    def emit(self, kind, value=None, pos=None, end=None):
+        if pos is None:
+            pos = self.start_pos + self.i
+        if end is None:
+            end = self.start_pos + self.i
+        self.tokens.append(Token(kind, value, self.line, pos, end))
         if kind not in ("NEWLINE", "INDENT", "DEDENT"):
             self.logical_line_has_tokens = True
 
@@ -272,7 +390,9 @@ class Lexer:
                 self.i += 1
             else:
                 break
-        self.emit("NAME", self.src[start:self.i])
+        self.emit("NAME", self.src[start:self.i],
+                  self.start_pos + start,
+                  self.start_pos + self.i)
 
     def _lex_number(self):
         start = self.i
@@ -283,7 +403,9 @@ class Lexer:
                                         or self.peek_char() == "_"):
                 self.i += 1
             text = src[start:self.i].replace("_", "")
-            self.emit("NUMBER", int(text, 0))
+            self.emit("NUMBER", int(text, 0),
+                      self.start_pos + start,
+                      self.start_pos + self.i)
             return
         seen_dot = False
         seen_exp = False
@@ -317,15 +439,90 @@ class Lexer:
             self.i += 1
             if self.peek_char() == "_" or self.peek_char().isalpha():
                 self.error("SyntaxError: invalid decimal literal")
-            self.emit("NUMBER", complex(text + "j"))
+            self.emit("NUMBER", complex(text + "j"),
+                      self.start_pos + start,
+                      self.start_pos + self.i)
         elif self.peek_char() == "_" or self.peek_char().isalpha():
             self.error("SyntaxError: invalid decimal literal")
         elif seen_dot or seen_exp:
-            self.emit("NUMBER", float(text))
+            self.emit("NUMBER", float(text),
+                      self.start_pos + start,
+                      self.start_pos + self.i)
         else:
-            self.emit("NUMBER", int(text))
+            self.emit("NUMBER", int(text),
+                      self.start_pos + start,
+                      self.start_pos + self.i)
+
+    def _scan_string_literal(self, start):
+        """Index just past the string literal starting at
+        ``start`` (prefix included), or None when it is
+        unterminated.  An f-string's fields may contain
+        nested literals reusing the same quote (CPython
+        3.12), so brace depth is tracked and nested
+        literals inside a field are skipped whole."""
+        src = self.src
+        i = start
+        prefix = ""
+        while i < len(src) and src[i] in "fFrRbB" \
+                and self._string_prefix_at(i):
+            prefix += src[i].lower()
+            i += 1
+        if i >= len(src) or src[i] not in "\"'":
+            return None
+        quote = src[i]
+        triple = src[i:i + 3] == quote * 3
+        i += 3 if triple else 1
+        depth = 0
+        while i < len(src):
+            ch = src[i]
+            if ch == "\\":
+                # An escaped quote must not end the string;
+                # a backslash still escapes it in a raw
+                # string (both characters are kept).
+                if src[i + 1:i + 2] == "\n" and not triple \
+                        and "r" in prefix and not depth:
+                    return None
+                i += 2
+                continue
+            if depth and (ch in "\"'" or (
+                    ch in "fFrRbB"
+                    and self._string_prefix_at(i))):
+                nested = self._scan_string_literal(i)
+                if nested is None:
+                    return None
+                i = nested
+                continue
+            if not depth:
+                if triple and src[i:i + 3] == quote * 3:
+                    return i + 3
+                if not triple and ch == quote:
+                    return i + 1
+                if not triple and ch == "\n":
+                    return None
+            if "f" in prefix:
+                if ch == "{":
+                    if not depth and src[i + 1:i + 2] == "{":
+                        i += 2
+                        continue
+                    depth += 1
+                elif ch == "}":
+                    if not depth and src[i + 1:i + 2] == "}":
+                        i += 2
+                        continue
+                    if depth:
+                        depth -= 1
+            i += 1
+        return None
+
+    def _string_prefix_at(self, i):
+        src = self.src
+        j = i
+        while j < len(src) and src[j] in "fFrRbB":
+            j += 1
+        return j < len(src) and src[j] in "\"'"
 
     def _lex_string(self):
+        start = self.i
         prefix = ""
         while self.peek_char() in "fFrRbB" and self._string_prefix_ahead():
             prefix += self.peek_char().lower()
@@ -333,56 +530,65 @@ class Lexer:
         quote = self.peek_char()
         start_line = self.line
         triple = self.src[self.i:self.i + 3] == quote * 3
-        self.i += 3 if triple else 1
-        chars = []
-        while True:
-            ch = self.peek_char()
-            if ch == "":
-                self.error("SyntaxError: unterminated string")
-            if triple and self.src[self.i:self.i + 3] == quote * 3:
-                self.i += 3
-                break
-            if not triple and ch == quote:
-                self.i += 1
-                break
-            if not triple and ch == "\n":
-                self.error("SyntaxError: unterminated string")
-            if ch == "\\" and "r" not in prefix:
-                # Keep the escape pair for _decode_escapes, but an escaped
-                # quote must not end the string.
-                chars.append(ch)
-                if self.peek_char(1):
-                    if self.peek_char(1) == "\n":
-                        self.line += 1
-                    chars.append(self.peek_char(1))
-                    self.i += 2
-                else:
-                    self.i += 1
-                continue
-            if ch == "\n":
-                self.line += 1
-            chars.append(ch)
-            self.i += 1
-        raw = "".join(chars)
+        content_start = self.i + (3 if triple else 1)
+        end_index = self._scan_string_literal(start)
+        if end_index is None:
+            self.error("SyntaxError: unterminated string")
+        raw = self.src[content_start:
+                       end_index - (3 if triple else 1)]
+        self.line = start_line + self.src[start:end_index] \
+            .count("\n")
+        self.i = end_index
+        pos = self.start_pos + start
+        end = self.start_pos + self.i
         if "f" in prefix:
-            self.tokens.append(Token("STRING", ("f", raw), start_line))
+            # The parser splits the raw content into literal
+            # parts and fields; it needs to know whether the
+            # literal parts are raw, where the content sits
+            # in the source, and how long the closing quote
+            # is, for SyntaxWarning positions.
+            self.tokens.append(Token(
+                "STRING",
+                ("f", raw, "r" in prefix,
+                 self.start_pos + content_start,
+                 3 if triple else 1),
+                start_line, pos, end))
             self.logical_line_has_tokens = True
-        elif "b" in prefix:
-            value = _decode_escapes(raw, start_line, self.filename)
-            self.tokens.append(
-                Token("STRING", value.encode("latin-1"), start_line))
-            self.logical_line_has_tokens = True
-        elif "r" in prefix:
-            self.tokens.append(Token("STRING", raw, start_line))
-            self.logical_line_has_tokens = True
-        else:
-            value = _decode_escapes(raw, start_line, self.filename)
-            self.tokens.append(Token("STRING", value, start_line))
-            self.logical_line_has_tokens = True
+            return
+
+        def collect(message, _index):
+            # (sort pos, message, line, error pos, error end
+            # pos, is-escape) -- see parse().
+            self.syntax_warnings.append(
+                (pos, message, start_line, pos, end, True))
+
+        try:
+            if "b" in prefix and "r" not in prefix:
+                value = _decode_escapes(
+                    raw, start_line, self.filename,
+                    is_bytes=True, collect=collect)
+                value = value.encode("latin-1")
+            elif "r" in prefix:
+                value = raw.encode("latin-1") \
+                    if "b" in prefix else raw
+            else:
+                value = _decode_escapes(
+                    raw, start_line, self.filename,
+                    collect=collect)
+        except PyroborosError as exc:
+            # A malformed escape points at the whole literal,
+            # like CPython.
+            exc.pos = pos
+            exc.end_pos = end
+            raise
+        self.tokens.append(
+            Token("STRING", value, start_line, pos, end))
+        self.logical_line_has_tokens = True
 
     def _lex_operator(self):
         for op in OPERATORS:
             if self.src.startswith(op, self.i):
+                start = self.i
                 self.i += len(op)
                 if op in "([{":
                     self.bracket_depth += 1
@@ -390,7 +596,8 @@ class Lexer:
                     self.bracket_depth -= 1
                     if self.bracket_depth < 0:
                         self.error("SyntaxError: unmatched %r" % op)
-                self.emit("OP", op)
+                self.emit("OP", op, self.start_pos + start,
+                          self.start_pos + self.i)
                 return
         self.error("SyntaxError: unexpected character %r" % self.peek_char())
 
@@ -401,12 +608,19 @@ class Lexer:
 # --------------------------------------------------------------------------
 
 class Node:
-    __slots__ = ("kind", "line", "fields")
+    __slots__ = ("kind", "line", "fields",
+                 "warn_pos", "warn_end_pos")
 
     def __init__(self, kind, line=0, **fields):
         self.kind = kind
         self.line = line
         self.fields = fields
+        # Source span, recorded only where a SyntaxWarning
+        # points at the node (compare/assert/subscript).
+        # Not called pos: a class pattern's fields already
+        # use that name for its positional sub-patterns.
+        self.warn_pos = None
+        self.warn_end_pos = None
 
     def __getattr__(self, name):
         try:
@@ -432,10 +646,17 @@ def _mangle_name(class_name, name):
 
 
 class Parser:
-    def __init__(self, tokens, filename="<pyroboros>"):
+    def __init__(self, tokens, filename="<pyroboros>",
+                 syntax_warnings=None):
         self.tokens = tokens
         self.pos = 0
         self.filename = filename
+        # Invalid-escape SyntaxWarnings from f-string literal
+        # parts (and nested field literals), shared with the
+        # sub-parsers f-string fields spawn; parse() issues
+        # them with the lexer's, in source order.
+        self.syntax_warnings = syntax_warnings \
+            if syntax_warnings is not None else []
 
     # -- token helpers ------------------------------------------------------
     def peek(self, ahead=0):
@@ -482,8 +703,10 @@ class Parser:
 
     def error(self, message):
         tok = self.peek()
-        raise PyroborosError("SyntaxError: " + message, tok.line,
+        exc = PyroborosError("SyntaxError: " + message, tok.line,
                              self.filename)
+        exc.pos = tok.pos
+        raise exc
 
     # -- program / statements ----------------------------------------------
     def parse_program(self):
@@ -611,7 +834,11 @@ class Parser:
                 msg = None
                 if self.accept_op(","):
                     msg = self.parse_expression()
-                return Node("assert", tok.line, test=test, msg=msg)
+                node = Node("assert", tok.line, test=test, msg=msg)
+                node.warn_pos = tok.pos
+                node.warn_end_pos = self.tokens[self.pos - 1].end \
+                    if self.pos else tok.end
+                return node
             if word in ("global", "nonlocal"):
                 self.advance()
                 names = [self.expect_name().value]
@@ -1399,6 +1626,7 @@ class Parser:
         return self.parse_comparison()
 
     def parse_comparison(self):
+        start = self.peek()
         expr = self.parse_bitor()
         ops = []
         comparators = []
@@ -1425,8 +1653,12 @@ class Parser:
                 break
             comparators.append(self.parse_bitor())
         if ops:
-            return Node("compare", expr.line, left=expr, ops=ops,
+            node = Node("compare", start.line, left=expr, ops=ops,
                         comparators=comparators)
+            node.warn_pos = start.pos
+            node.warn_end_pos = self.tokens[self.pos - 1].end \
+                if self.pos else start.end
+            return node
         return expr
 
     def _binary_level(self, sub, ops):
@@ -1478,7 +1710,10 @@ class Parser:
         return expr
 
     def parse_postfix(self):
+        start = self.peek()
         expr = self.parse_atom()
+        value_end = self.tokens[self.pos - 1].end \
+            if self.pos else start.end
         while True:
             tok = self.peek()
             if tok.kind == "OP" and tok.value == ".":
@@ -1493,7 +1728,15 @@ class Parser:
                 self.advance()
                 index = self.parse_subscript()
                 self.expect_op("]")
-                expr = Node("subscript", tok.line, value=expr, slice=index)
+                node = Node("subscript", tok.line, value=expr,
+                            slice=index)
+                # The tuple-indices SyntaxWarning points at
+                # the subscripted value, like CPython.
+                node.warn_pos = start.pos
+                node.warn_end_pos = value_end
+                expr = node
+                value_end = self.tokens[self.pos - 1].end \
+                    if self.pos else value_end
             else:
                 return expr
 
@@ -1584,11 +1827,15 @@ class Parser:
         if tok.kind == "STRING":
             parts = []
             while self.peek().kind == "STRING":
-                value = self.advance().value
+                part_tok = self.advance()
+                value = part_tok.value
                 if isinstance(value, tuple) and value[0] == "f":
-                    parts.append(self.parse_fstring(value[1], tok.line))
+                    parts.append(self.parse_fstring(
+                        value[1], part_tok.line, value[2],
+                        value[3], part_tok.end, value[4]))
                 else:
-                    parts.append(Node("const", tok.line, value=value))
+                    parts.append(Node("const", part_tok.line,
+                                      value=value))
             if len(parts) == 1:
                 return parts[0]
             return Node("joinstr", tok.line, parts=parts)
@@ -1751,27 +1998,72 @@ class Parser:
                 end += 1
         return len(raw)
 
-    def parse_fstring(self, raw, line):
-        """Turn f-string raw text into a joinstr node, parsing {expr} parts
-        with our own lexer/parser."""
+    def parse_fstring(self, raw, line, is_raw=False,
+                      base_pos=None, end_pos=None, quote_len=1):
+        """Turn f-string raw text into a joinstr node, parsing
+        {expr} parts with our own lexer/parser.  Literal parts
+        decode escapes (unless raw) and collect an
+        invalid-escape SyntaxWarning per part, at the line
+        the escape is on, like CPython; a warning turned
+        error points at the closing quote, also like
+        CPython."""
         parts = []
         buf = []
+        buf_index = []
+
+        def flush_buf():
+            if not buf:
+                return
+            text = "".join(buf)
+            part_line = line + raw.count("\n", 0, buf_index[0])
+            if is_raw:
+                value = text
+            else:
+                def collect(message, index):
+                    sort_pos = base_pos + buf_index[index] \
+                        if base_pos is not None else None
+                    warn_line = line + raw.count(
+                        "\n", 0, buf_index[index])
+                    error_pos = end_pos - quote_len \
+                        if end_pos is not None else sort_pos
+                    self.syntax_warnings.append(
+                        (sort_pos, message, warn_line, error_pos,
+                         end_pos, True,
+                         (line, line + raw.count("\n"))))
+
+                try:
+                    value = _decode_escapes(
+                        text, part_line, self.filename,
+                        collect=collect)
+                except PyroborosError as exc:
+                    index = exc.pos or 0
+                    if index < len(buf_index):
+                        exc.line = line + raw.count(
+                            "\n", 0, buf_index[index])
+                    exc.pos = end_pos - quote_len \
+                        if end_pos is not None else None
+                    exc.end_pos = end_pos
+                    exc.text_span = (line,
+                                     line + raw.count("\n"))
+                    raise
+            parts.append(Node("const", part_line, value=value,
+                              fstring=True))
+            buf.clear()
+            buf_index.clear()
+
         i = 0
         while i < len(raw):
             ch = raw[i]
             if ch == "{" and raw[i + 1:i + 2] == "{":
                 buf.append("{")
+                buf_index.append(i)
                 i += 2
             elif ch == "}" and raw[i + 1:i + 2] == "}":
                 buf.append("}")
+                buf_index.append(i)
                 i += 2
             elif ch == "{":
-                if buf:
-                    parts.append(Node(
-                        "const", line,
-                        value=_decode_escapes("".join(buf), line,
-                                              self.filename)))
-                    buf = []
+                flush_buf()
                 depth = 1
                 j = i + 1
                 while j < len(raw) and depth:
@@ -1785,27 +2077,45 @@ class Parser:
                         depth -= 1
                     j += 1
                 inner = raw[i + 1:j - 1]
-                parts.append(self._parse_fstring_field(inner, line))
+                field_line = line + raw.count("\n", 0, i)
+                inner_pos = base_pos + i + 1 \
+                    if base_pos is not None else None
+                parts.append(self._parse_fstring_field(
+                    inner, field_line, inner_pos, is_raw,
+                    end_pos, quote_len))
                 i = j
             else:
                 buf.append(ch)
+                buf_index.append(i)
                 i += 1
-        if buf:
-            parts.append(Node("const", line,
-                              value=_decode_escapes("".join(buf), line,
-                                                    self.filename)))
+        flush_buf()
         if not parts:
-            return Node("const", line, value="")
+            return Node("const", line, value="", fstring=True)
         if len(parts) == 1:
             return parts[0]
-        return Node("joinstr", line, parts=parts)
+        return Node("joinstr", line, parts=parts, fstring=True)
 
-    def _parse_fstring_field(self, inner, line):
+    def _parse_fstring_field(self, inner, line, inner_pos=None,
+                             is_raw=False, end_pos=None,
+                             quote_len=1):
         # Split expr [=] [!conversion] [:format-spec] at top
         # level.  The debug "=" (f"{x=}") prints the expression
         # text as written, spaces included, then the value --
         # repr() by default, unless a conversion or a format
         # spec (even an empty one after ":") says otherwise.
+        def value(expr_src, conversion, spec, spec_idx,
+                  debug_prefix=None):
+            spec_pos = inner_pos + spec_idx \
+                if inner_pos is not None \
+                and spec_idx is not None else None
+            spec_line = line + inner.count(
+                "\n", 0, spec_idx) if spec_idx is not None \
+                else line
+            return self._fstring_value(
+                expr_src, conversion, spec, line, debug_prefix,
+                inner_pos, spec_pos, spec_line, is_raw,
+                end_pos, quote_len)
+
         depth = 0
         idx = 0
         while idx < len(inner):
@@ -1825,31 +2135,32 @@ class Parser:
                 while rest < len(inner) and inner[rest] in " \t":
                     rest += 1
                 prefix = inner[:rest]
-                conversion, spec = self._fstring_tail(inner, rest,
-                                                      line)
-                return self._fstring_value(inner[:idx], conversion,
-                                           spec, line, prefix)
+                conversion, spec, spec_idx = self._fstring_tail(
+                    inner, rest, line)
+                return value(inner[:idx], conversion, spec,
+                             spec_idx, prefix)
             elif depth == 0 and ch == ":" and \
                     inner[idx + 1:idx + 2] != "=":
-                return self._fstring_value(inner[:idx], None,
-                                           inner[idx + 1:], line)
+                return value(inner[:idx], None,
+                             inner[idx + 1:], idx + 1)
             elif depth == 0 and ch == "!" and \
                     inner[idx + 1:idx + 2] in ("r", "s", "a"):
                 conversion = inner[idx + 1]
-                _conv, spec = self._fstring_tail(inner, idx + 2,
-                                                 line, conversion)
-                return self._fstring_value(inner[:idx], conversion,
-                                           spec, line)
+                _conv, spec, spec_idx = self._fstring_tail(
+                    inner, idx + 2, line, conversion)
+                return value(inner[:idx], conversion, spec,
+                             spec_idx)
             idx += 1
-        return self._fstring_value(inner, None, None, line)
+        return value(inner, None, None, None)
 
     def _fstring_tail(self, inner, idx, line, conversion=None):
         """[!conversion] [:format-spec] from idx; returns
-        (conversion, spec) with spec None when no colon."""
+        (conversion, spec, spec_index) with spec None when
+        no colon."""
         while idx < len(inner) and inner[idx] in " \t":
             idx += 1
         if idx >= len(inner):
-            return conversion, None
+            return conversion, None, None
         if inner[idx] == "!" and conversion is None:
             if inner[idx + 1:idx + 2] not in ("r", "s", "a"):
                 self.error("SyntaxError: f-string: missing "
@@ -1857,21 +2168,36 @@ class Parser:
             return self._fstring_tail(inner, idx + 2, line,
                                       inner[idx + 1])
         if inner[idx] == ":":
-            return conversion, inner[idx + 1:]
+            return conversion, inner[idx + 1:], idx + 1
         self.error("SyntaxError: f-string: expecting '!', or ':', "
                    "or '}'")
 
     def _fstring_value(self, expr_src, conversion, spec, line,
-                       debug_prefix=None):
-        tokens = Lexer(expr_src.strip(), self.filename).tokenize()
-        sub = Parser(tokens, self.filename)
+                       debug_prefix=None, expr_pos=None,
+                       spec_pos=None, spec_line=None,
+                       is_raw=False, end_pos=None, quote_len=1):
+        stripped = expr_src.strip()
+        leading = len(expr_src) - len(expr_src.lstrip())
+        start_line = line + expr_src[:leading].count("\n")
+        start_pos = expr_pos + leading \
+            if expr_pos is not None else 0
+        lexer = Lexer(stripped, self.filename,
+                      start_line=start_line, start_pos=start_pos)
+        try:
+            tokens = lexer.tokenize()
+        finally:
+            self.syntax_warnings.extend(lexer.syntax_warnings)
+        sub = Parser(tokens, self.filename,
+                     self.syntax_warnings)
         expr = sub.parse_expression()
         if debug_prefix is not None and conversion is None and \
                 spec is None:
             conversion = "r"
         spec_node = None
         if spec:
-            spec_node = self.parse_fstring(spec, line)
+            spec_node = self.parse_fstring(
+                spec, spec_line if spec_line is not None else line,
+                is_raw, spec_pos, end_pos, quote_len)
         formatted = Node("formatted", line, value=expr,
                          conversion=conversion, spec=spec_node)
         if debug_prefix is not None:
@@ -1880,13 +2206,456 @@ class Parser:
         return formatted
 
 
+def _const_value(node):
+    """(True, value) when CPython's AST optimizer would fold
+    this expression to a constant, else (False, None).  Only
+    literal arithmetic on literal values is folded, with
+    size guards so a huge literal power/repeat is not
+    computed here (CPython declines to fold those too,
+    though its exact thresholds differ in the extremes)."""
+    if not isinstance(node, Node):
+        return False, None
+    kind = node.kind
+    if kind == "const":
+        if node.fields.get("fstring"):
+            return False, None
+        return True, node.value
+    if kind == "tuple":
+        values = []
+        for elt in node.elts:
+            ok, value = _const_value(elt)
+            if not ok:
+                return False, None
+            values.append(value)
+        return True, tuple(values)
+    if kind == "joinstr":
+        if node.fields.get("fstring"):
+            return False, None
+        parts = []
+        for part in node.parts:
+            ok, value = _const_value(part)
+            if not ok or not isinstance(value, (str, bytes)):
+                return False, None
+            parts.append(value)
+        if parts and all(isinstance(p, str) for p in parts):
+            return True, "".join(parts)
+        if parts and all(isinstance(p, bytes) for p in parts):
+            return True, b"".join(parts)
+        return False, None
+    if kind == "unary" and node.op in ("+", "-", "~"):
+        ok, value = _const_value(node.operand)
+        if not ok or not isinstance(value, (int, float, complex)):
+            return False, None
+        if node.op == "~" and not isinstance(value, int):
+            return False, None
+        try:
+            if node.op == "+":
+                return True, +value
+            if node.op == "-":
+                return True, -value
+            return True, ~value
+        except Exception:
+            return False, None
+    if kind == "binop":
+        lok, left = _const_value(node.left)
+        rok, right = _const_value(node.right)
+        if not lok or not rok:
+            return False, None
+        op = node.op
+        # Size guards before computing anything big.
+        if op == "**" and isinstance(left, int) \
+                and isinstance(right, int) and right > 0 \
+                and abs(left) > 1 \
+                and right * abs(left).bit_length() > 72:
+            return False, None
+        if op in ("<<", ">>") and isinstance(right, int) \
+                and abs(right) > 1024:
+            return False, None
+        if op == "*" and isinstance(left, (str, bytes, tuple)) \
+                and isinstance(right, int) \
+                and len(left) * max(right, 0) > 4096:
+            return False, None
+        if op == "*" and isinstance(right, (str, bytes, tuple)) \
+                and isinstance(left, int) \
+                and len(right) * max(left, 0) > 4096:
+            return False, None
+        try:
+            if op == "+":
+                result = left + right
+            elif op == "-":
+                result = left - right
+            elif op == "*":
+                result = left * right
+            elif op == "/":
+                result = left / right
+            elif op == "//":
+                result = left // right
+            elif op == "%":
+                result = left % right
+            elif op == "**":
+                result = left ** right
+            elif op == "<<":
+                result = left << right
+            elif op == ">>":
+                result = left >> right
+            elif op == "|":
+                result = left | right
+            elif op == "&":
+                result = left & right
+            elif op == "^":
+                result = left ^ right
+            else:
+                return False, None
+        except Exception:
+            return False, None
+        if isinstance(result, int) \
+                and result.bit_length() > 4096:
+            return False, None
+        if isinstance(result, (str, bytes, tuple)) \
+                and len(result) > 8192:
+            return False, None
+        return True, result
+    if kind == "subscript":
+        vok, value = _const_value(node.value)
+        iok, index = _const_value(node.slice)
+        if vok and iok and isinstance(value, (str, bytes, tuple)) \
+                and isinstance(index, int) \
+                and not isinstance(index, bool):
+            try:
+                return True, value[index]
+            except Exception:
+                return False, None
+        return False, None
+    return False, None
+
+
+def _literal_type_name(node):
+    """The type name CPython's "is" with a literal warning
+    uses for this operand, or None when it is not a literal
+    it warns about (None/True/False/... and list/set/dict
+    displays do not warn)."""
+    ok, value = _const_value(node)
+    if not ok or isinstance(value, bool) \
+            or value is None or value is Ellipsis:
+        return None
+    if isinstance(value, (int, float, complex, str, bytes, tuple)):
+        return type(value).__name__
+    return None
+
+
+def _ast_syntax_warnings(tree):
+    """SyntaxWarnings from the tree -- "is"/"is not" with a
+    literal, assert of a tuple, tuple indices into a literal
+    -- in the order CPython's compiler issues them (which
+    is code-generation order: a class body before its bases,
+    a while test twice, a finally block twice, and so on).
+    Entries are (pos, message, line, pos, end_pos, False)."""
+    entries = []
+
+    def add(message, node):
+        entries.append((node.warn_pos, message, node.line,
+                        node.warn_pos, node.warn_end_pos,
+                        False))
+
+    def walk(value, flip=False):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        kind = value.kind
+        if kind == "unary" and value.op == "not":
+            operand = value.operand
+            if operand.kind == "compare" \
+                    and len(operand.ops) == 1:
+                walk(operand, flip=not flip)
+            elif operand.kind == "unary" \
+                    and operand.op == "not":
+                walk(operand, flip=not flip)
+            else:
+                walk(operand)
+            return
+        if kind == "compare":
+            operands = [value.left] + list(value.comparators)
+            # CPython warns once per comparison, for the
+            # first "is"/"is not" pair with a literal
+            # operand (the left one when both are literals).
+            for index, op in enumerate(value.ops):
+                if op not in ("is", "is not"):
+                    continue
+                shown = op
+                if flip:
+                    shown = "is not" if op == "is" else "is"
+                type_name = _literal_type_name(operands[index]) \
+                    or _literal_type_name(operands[index + 1])
+                if type_name is not None:
+                    add('"%s" with \'%s\' literal. '
+                        'Did you mean "%s"?'
+                        % (shown, type_name,
+                           "==" if shown == "is" else "!="),
+                        value)
+                    break
+            walk(operands)
+            return
+        if kind == "assert":
+            if value.test.kind == "tuple" and value.test.elts:
+                add("assertion is always true, perhaps "
+                    "remove parentheses?", value)
+            walk(value.test)
+            walk(value.msg)
+            return
+        if kind == "subscript":
+            if value.slice.kind == "tuple":
+                type_name = None
+                target = value.value
+                if target.kind == "const" \
+                        and not target.fields.get("fstring"):
+                    type_name = type(target.value).__name__
+                elif target.kind in ("tuple", "list", "set"):
+                    type_name = target.kind
+                elif target.kind == "joinstr":
+                    ok, joined = _const_value(target)
+                    if ok:
+                        type_name = type(joined).__name__
+                    elif target.fields.get("fstring"):
+                        type_name = "str"
+                if type_name in ("tuple", "str", "bytes",
+                                 "list"):
+                    add("%s indices must be integers or "
+                        "slices, not tuple; perhaps you "
+                        "missed a comma?" % type_name, value)
+                elif type_name is not None \
+                        and target.kind != "dict":
+                    add("'%s' object is not subscriptable; "
+                        "perhaps you missed a comma?"
+                        % type_name, value)
+            walk(value.value)
+            walk(value.slice)
+            return
+        if kind == "class":
+            walk(value.decorators)
+            walk([bound for _kind, _name, bound
+                  in getattr(value, "type_params", None) or []])
+            walk(value.body)
+            walk(value.bases)
+            walk(list(getattr(value, "keywords", {}).values()))
+            return
+        if kind in ("def", "lambda"):
+            if kind == "def":
+                walk(value.decorators)
+            params = value.params
+            walk(list(params["defaults"].values()))
+            walk(list(params["kwdefaults"].values()))
+            if kind == "def":
+                walk([bound for _kind, _name, bound
+                      in getattr(value, "type_params", None)
+                      or []])
+                walk(list(params.get("annotations", {})
+                          .values()))
+                walk(getattr(value, "return_annotation", None))
+            walk(value.body)
+            return
+        if kind == "typealias":
+            walk([bound for _kind, _name, bound
+                  in getattr(value, "type_params", None) or []])
+            walk(value.value)
+            return
+        if kind == "while":
+            walk(value.test)
+            walk(value.body)
+            walk(value.test)
+            walk(value.orelse)
+            return
+        if kind == "try":
+            walk(value.body)
+            walk(value.orelse)
+            for handler in value.handlers:
+                walk(handler.type)
+                walk(handler.body)
+            walk(value.finalbody)
+            walk(value.finalbody)
+            return
+        if kind in ("for", "asyncfor"):
+            walk(value.iter)
+            walk(value.target)
+            walk(value.body)
+            walk(value.orelse)
+            return
+        if kind == "with":
+            for context, target in value.items:
+                walk(context)
+                walk(target)
+            walk(value.body)
+            return
+        if kind == "assign":
+            walk(value.value)
+            walk(value.targets)
+            return
+        if kind == "augassign":
+            walk(value.target)
+            walk(value.value)
+            return
+        if kind == "annassign":
+            walk(value.value)
+            walk(value.target)
+            walk(value.annotation)
+            return
+        if kind in ("listcomp", "setcomp", "dictcomp",
+                    "genexp"):
+            for generator in value.generators:
+                walk(generator.iter)
+                walk(generator.ifs)
+            walk(value.elt)
+            return
+        if kind == "ifexp":
+            walk(value.test)
+            walk(value.body)
+            walk(value.orelse)
+            return
+        if kind == "dict":
+            for key, item in zip(value.keys, value.values):
+                walk(key)
+                walk(item)
+            return
+        if kind == "call":
+            walk(value.func)
+            walk(value.args)
+            walk([item for _name, item in value.kwargs])
+            return
+        if kind == "match":
+            walk(value.subject)
+            for case in value.cases:
+                walk(case.pattern)
+                walk(case.guard)
+                walk(case.body)
+            return
+        walk(list(value.fields.values()))
+
+    walk(tree)
+    return entries
+
+
+def _issue_syntax_warnings(entries, filename, source):
+    """Issue collected SyntaxWarnings through the host
+    warnings machinery exactly as CPython's compiler does:
+    warn_explicit with an empty module name and no registry,
+    so filters (always/ignore/error/default, message and
+    category matching, catch_warnings(record=True)) behave
+    as they do for CPython, and every compile warns again
+    under the default filter.  An "error" filter becomes a
+    SyntaxError pointing at the literal/comparison/assert,
+    like CPython."""
+    lines = source.split("\n")
+    for entry in entries:
+        _sort_pos, message, line, pos, end_pos, is_escape = \
+            entry[:6]
+        text_span = entry[6] if len(entry) > 6 else None
+        try:
+            warnings.warn_explicit(
+                message, SyntaxWarning, filename, line, "",
+                None)
+        except SyntaxWarning:
+            exc = PyroborosError(
+                "SyntaxError: " + message, line, filename)
+            exc.pos = pos
+            exc.end_pos = end_pos
+            _fill_error_position(exc, source, lines,
+                                 text_from_source=is_escape,
+                                 text_span=text_span)
+            raise exc
+
+
+def _fill_error_position(exc, source, lines=None,
+                         text_from_source=True, text_span=None):
+    """Fill offset/end_line/end_offset/text on a
+    PyroborosError from its pos/end_pos in the source, the
+    shape CPython's SyntaxError carries."""
+    if exc.pos is None:
+        return
+    if lines is None:
+        lines = source.split("\n")
+    pos = max(0, min(exc.pos, len(source)))
+    line_start = source.rfind("\n", 0, pos) + 1
+    exc.offset = pos - line_start + 1
+    end_pos = exc.end_pos if exc.end_pos is not None else pos
+    end_pos = max(pos, min(end_pos, len(source)))
+    exc.end_line = source.count("\n", 0, end_pos) + 1
+    end_start = source.rfind("\n", 0, end_pos) + 1
+    exc.end_offset = end_pos - end_start + 1
+    if exc.line and 1 <= exc.line <= len(lines):
+        exc.source_line = lines[exc.line - 1]
+    if text_span is not None:
+        # An f-string literal part: CPython's text is the
+        # whole lines the f-string spans.
+        first, last = text_span
+        exc.text = "\n".join(lines[first - 1:last]) + "\n"
+    elif text_from_source and exc.line \
+            and 1 <= exc.line <= len(lines):
+        text = lines[exc.line - 1]
+        # CPython keeps the newline on a one-line span and
+        # drops it when the span runs onto later lines.
+        if exc.end_line == exc.line:
+            text += "\n"
+        exc.text = text
+    else:
+        exc.text = None
+
+
 def parse(source, filename="<pyroboros>", debug=True, optimize=0,
           allow_top_await=False):
-    tokens = Lexer(source, filename).tokenize()
-    tree = Parser(tokens, filename).parse_program()
+    """Lex and parse a program, issuing SyntaxWarnings the
+    way CPython's compiler does: invalid-escape warnings
+    first, in source order (the parser meets them before
+    the compiler runs), then the tree warnings ("is" with
+    a literal, assert-tuple, tuple indices) in
+    code-generation order.  A syntax error partway through
+    still issues the escape warnings before it, and a
+    scope error still issues the tree warnings on earlier
+    lines, matching CPython."""
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    lexer = Lexer(source, filename)
+    parser = None
+    try:
+        tokens = lexer.tokenize()
+        parser = Parser(tokens, filename)
+        tree = parser.parse_program()
+    except PyroborosError as exc:
+        entries = list(lexer.syntax_warnings)
+        if parser is not None:
+            entries += parser.syntax_warnings
+        if exc.pos is not None:
+            entries = [entry for entry in entries
+                       if entry[0] is not None
+                       and entry[0] < exc.pos]
+        entries.sort(key=lambda entry: entry[0] or 0)
+        _issue_syntax_warnings(entries, filename, normalized)
+        if exc.end_pos is not None and exc.offset is None:
+            _fill_error_position(
+                exc, normalized,
+                text_span=getattr(exc, "text_span", None))
+        raise
+    escape_entries = lexer.syntax_warnings \
+        + parser.syntax_warnings
+    escape_entries.sort(key=lambda entry: entry[0] or 0)
+    _issue_syntax_warnings(escape_entries, filename, normalized)
+    ast_entries = _ast_syntax_warnings(tree)
     _mangle_tree(tree)
-    _prepare_tree(tree, filename, debug, optimize)
-    _validate_scopes(tree, filename, allow_top_await)
+    try:
+        _prepare_tree(tree, filename, debug, optimize)
+        _validate_scopes(tree, filename, allow_top_await)
+    except PyroborosError as exc:
+        if exc.line:
+            _issue_syntax_warnings(
+                [entry for entry in ast_entries
+                 if entry[2] < exc.line],
+                filename, normalized)
+        raise
+    _issue_syntax_warnings(ast_entries, filename, normalized)
     return tree
 
 
@@ -2264,8 +3033,10 @@ def _syntax_error_value(exc, source=None):
     """A parser PyroborosError as the real SyntaxError (or
     IndentationError/TabError) instance interpreted code can
     catch, with msg/filename/lineno/text set like CPython.
-    No column is tracked, so offset stays None and tracebacks
-    show no caret (a known limit)."""
+    Most parser errors track no column, so offset stays
+    None and tracebacks show no caret (a known limit); a
+    SyntaxWarning turned error and a malformed escape carry
+    CPython's offset/end/text."""
     message = exc.message
     error_type = SyntaxError
     for prefix, klass in (("IndentationError: ", IndentationError),
@@ -2275,13 +3046,20 @@ def _syntax_error_value(exc, source=None):
             error_type = klass
             message = message[len(prefix):]
             break
-    text = None
-    if source is not None and exc.line:
-        lines = source.split("\n")
-        if 1 <= exc.line <= len(lines):
-            text = lines[exc.line - 1] + "\n"
+    offset = getattr(exc, "offset", None)
+    if offset is not None:
+        text = getattr(exc, "text", None)
+    else:
+        text = None
+        if source is not None and exc.line:
+            lines = source.split("\n")
+            if 1 <= exc.line <= len(lines):
+                text = lines[exc.line - 1] + "\n"
     error = error_type(
-        message, (exc.filename, exc.line, None, text))
+        message, (exc.filename, exc.line, offset, text))
+    if offset is not None:
+        error.end_lineno = getattr(exc, "end_line", None)
+        error.end_offset = getattr(exc, "end_offset", None)
     error.pyro_frames = getattr(exc, "pyro_frames", None)
     return error
 
@@ -2370,7 +3148,8 @@ def _docstring_of(body):
     if isinstance(body, list) and body:
         stmt = body[0]
         if stmt.kind == "expr" and stmt.value.kind == "const" \
-                and isinstance(stmt.value.value, str):
+                and isinstance(stmt.value.value, str) \
+                and not stmt.value.fields.get("fstring"):
             return stmt.value.value
     return None
 
@@ -39480,8 +40259,9 @@ def format_error(exc, interp, _seen=None, chain=True):
     source lines, chaining banners, exception groups), with
     no trailing newline.  Syntax errors from the parser,
     which interpreted code cannot catch, print the file and
-    line like CPython's (no caret: the parser tracks no
-    column)."""
+    line like CPython's (a caret only where the parser
+    recorded a column: a SyntaxWarning turned error or a
+    malformed escape)."""
     if isinstance(exc, PyroborosError):
         lines = []
         frames = getattr(exc, "pyro_frames", None)
@@ -39498,12 +40278,26 @@ def format_error(exc, interp, _seen=None, chain=True):
                          % (exc.filename, exc.line))
             try:
                 import linecache
-                source_line = linecache.getline(
-                    exc.filename, exc.line).strip()
+                raw_line = linecache.getline(
+                    exc.filename, exc.line).rstrip("\n")
             except Exception:
-                source_line = ""
-            if source_line:
-                lines.append("    " + source_line)
+                raw_line = ""
+            if not raw_line and getattr(exc, "text", None) \
+                    and "\n" not in exc.text.rstrip("\n"):
+                raw_line = exc.text.rstrip("\n")
+            if raw_line.strip():
+                lines.append("    " + raw_line.strip())
+                offset = getattr(exc, "offset", None)
+                if offset and getattr(exc, "end_line", None) \
+                        == exc.line:
+                    leading = len(raw_line) \
+                        - len(raw_line.lstrip())
+                    caret_col = max(0, offset - 1 - leading)
+                    carets = max(
+                        1, (exc.end_offset or offset + 1)
+                        - offset)
+                    lines.append("    " + " " * caret_col
+                                 + "^" * carets)
         lines.append(exc.message)
         return "\n".join(lines)
     value = exc.value if isinstance(exc, _Raise) else exc

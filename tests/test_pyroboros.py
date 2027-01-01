@@ -11945,6 +11945,275 @@ try:
 except StopIteration:
     pass
 """,
+    # invalid escape sequence SyntaxWarning (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        ns = {}
+        exec(compile(src, 'mod.py', 'exec'), ns)
+        print(label, [(x.category.__name__, str(x.message),
+                       x.filename, x.lineno) for x in w],
+              repr(ns.get('x')))
+show('str', "x='\\\\d'")
+show('bytes', "x=b'\\\\d'")
+show('each literal', "x='\\\\d' '\\\\w'")
+show('one per literal', "x='\\\\d\\\\w\\\\s'")
+show('triple line', "x='''a\\n\\\\d'''")
+show('raw', "x=r'\\\\d'")
+show('raw bytes', "x=rb'\\\\d'")
+show('in function', "def f():\\n    return '\\\\d'\\nx=f()")
+show('docstring', "'''doc \\\\d'''\\nx=1")
+show('non-ascii', "x='\\\\é'")
+""",
+    # octal escapes and valid escapes (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        ns = {}
+        exec(compile(src, '<string>', 'exec'), ns)
+        print(label, [str(x.message) for x in w],
+              repr(ns.get('x')))
+show('octal warn', "x='\\\\777'")
+show('octal 400', "x='\\\\400'")
+show('octal bytes', "x=b'\\\\777'")
+show('octal ok', "x='\\\\377\\\\101\\\\1\\\\0'")
+show('valid', "x='\\\\n\\\\t\\\\\\\\\\\\'\\\\x41\\\\u0042\\\\N{BULLET}'")
+show('bytes valid', "x=b'\\\\n\\\\x41\\\\101'")
+show('bytes unicode escape', "x=b'\\\\u0041'")
+show('eight nine', "x='\\\\8\\\\9'")
+show('continuation', "x='a\\\\\\n\\\\d'")
+""",
+    # f-string escape warnings (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        ns = {}
+        exec(compile(src, '<string>', 'exec'), ns)
+        print(label, [(str(x.message), x.lineno) for x in w],
+              repr(ns.get('x')))
+show('parts', "x=f'\\\\d{1}\\\\w'")
+show('raw fstring', "x=rf'\\\\d{1}'")
+show('raw newline', "x=rf'\\\\n{1}'")
+show('nested same quote', "x=f'{'\\\\d'}'")
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    compile("x=f'{1:\\\\d}'", '<string>', 'exec')
+    print('format spec', [(str(x.message), x.lineno) for x in w])
+show('triple fstring', "x=f'''a\\n\\\\d'''")
+show('field is', "y=2\\nx=f'{y is 1}'")
+""",
+    # "is" with a literal (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        compile(src, '<string>', 'exec')
+        print(label, [(str(x.message), x.lineno) for x in w])
+show('int', 'x is 1')
+show('left', '1 is x')
+show('str', "x is 'a'")
+show('bytes', "x is b'a'")
+show('float', 'x is 1.5')
+show('complex', 'x is 1j')
+show('tuple', 'x is (1, 2)')
+show('empty tuple', 'x is ()')
+show('negative', 'x is -1')
+show('plus', 'x is +1')
+show('paren', 'x is ((1))')
+show('concat', "x is 'a' 'b'")
+show('folded', 'x is 1 + 2')
+show('none true ellipsis', 'x is None or x is True or x is ...')
+show('list set dict', 'x is [1] or x is {1} or x is {1: 2}')
+show('fstring', "x is f'a'")
+show('tuple of names', 'x is (y, z)')
+show('dead code', 'if False:\\n    x is 1')
+""",
+    # "is not", not-flip and chained comparisons (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        compile(src, '<string>', 'exec')
+        print(label, [str(x.message) for x in w])
+show('is not', 'x is not 1')
+show('is not negative', 'x is not -1')
+show('not is', 'not x is 1')
+show('not is not', 'not (x is not 1)')
+show('double not', 'not not x is 1')
+show('chained', 'x is 1 is y')
+show('chained both', '1 is x is 2')
+show('mixed chain', 'x == 1 is y')
+show('two compares', 'x is 1 and y is 2')
+show('inner first pair', '(x is 1) is 2')
+""",
+    # assert tuple warning (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        compile(src, '<string>', 'exec')
+        print(label, [(str(x.message), x.lineno) for x in w])
+show('tuple msg', "assert (1, 'msg')")
+show('one tuple', 'assert (1,)')
+show('tuple with msg', "assert (1, 2), 'msg'")
+show('double parens', 'assert ((1, 2))')
+show('empty', 'assert ()')
+show('name', 'assert x')
+show('single', 'assert (1)')
+show('compare', 'assert (1, 2) == x')
+show('in function', 'def f():\\n    assert (1, 2)')
+show('inner warnings', 'assert (x is 1, 2)')
+""",
+    # warning order: escapes first, then compiler order (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        compile(src, '<string>', 'exec')
+        print(label, [(str(x.message)[:30], x.lineno)
+                      for x in w])
+show('escape after is', "y is 1\\nx='\\\\d'")
+show('same line', "y is 1; x='\\\\d'")
+show('assert then escape', "assert (1, 2)\\nx='\\\\d'")
+show('while test twice',
+     'while (\\n        x is 1):\\n    y is 2\\nelse:\\n    z is 3')
+show('finally twice',
+     'try:\\n    x is 1\\nfinally:\\n    y is 2')
+show('class body before bases',
+     'class C((\\n        x is 1)):\\n    y is 2')
+show('try order',
+     'try:\\n    x is 1\\nexcept (\\n        y is 2):\\n'
+     '    z is 3\\nelse:\\n    w is 4\\nfinally:\\n    v is 5')
+""",
+    # SyntaxWarning as error: SyntaxError shape (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        try:
+            compile(src, 'f.py', 'exec')
+            print(label, 'no error')
+        except SyntaxError as e:
+            print(label, e.msg, e.filename, e.lineno, e.offset,
+                  e.end_lineno, e.end_offset, repr(e.text))
+show('escape', "x='\\\\d'")
+show('is', 'x is 1')
+show('assert', 'assert (1, 2)')
+show('triple escape', "x='''a\\n\\\\d'''")
+show('fstring escape', "x=f'\\\\d{1}\\\\w'")
+show('indented is', 'def f():\\n    x is 1')
+""",
+    # warning filters (v0.56)
+    """
+import warnings
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('ignore')
+    compile("x='\\\\d'", '<string>', 'exec')
+    print('ignore', len(w))
+with warnings.catch_warnings(record=True) as w:
+    compile("x='\\\\d'", '<string>', 'exec')
+    compile("x='\\\\d'", '<string>', 'exec')
+    print('default twice', len(w))
+with warnings.catch_warnings(record=True) as w:
+    warnings.filterwarnings('ignore', message='invalid escape.*')
+    compile("x='\\\\d'", '<string>', 'exec')
+    compile('x is 1', '<string>', 'exec')
+    print('message filter', [str(x.message) for x in w])
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always', SyntaxWarning)
+    compile("x='\\\\d'", '<string>', 'exec')
+    print('category filter', len(w),
+          w[0].category is SyntaxWarning)
+""",
+    # compile/eval/exec filenames, code objects (v0.56)
+    """
+import warnings
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    code = compile("x='\\\\d'", 'custom.py', 'exec')
+    print('compile', [(x.filename, x.lineno) for x in w])
+    del w[:]
+    ns = {}
+    exec(code, ns)
+    exec(code, ns)
+    print('exec code no rewarn', len(w), repr(ns['x']))
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    print('eval', repr(eval("'\\\\d'")),
+          [(x.filename, x.lineno) for x in w])
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    compile(b"x='\\\\d'", 'bytes.py', 'exec')
+    print('bytes source', [(x.filename, x.lineno) for x in w])
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    compile('assert (1, 2)', '<string>', 'exec', optimize=1)
+    print('optimize assert', [str(x.message) for x in w])
+""",
+    # tuple indices into a literal (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        compile(src, '<string>', 'exec')
+        print(label, [str(x.message) for x in w])
+show('tuple', 'x = (1, 2)[0, 1]')
+show('str', "x = 'abc'[0, 1]")
+show('list', 'x = [1, 2][0, 1]')
+show('set', 'x = {1, 2}[0, 1]')
+show('int', 'x = 1[0, 1]')
+show('name', 'x = y[0, 1]')
+show('dict', 'x = {1: 2}[0, 1]')
+show('single index', 'x = (1, 2)[0]')
+""",
+    # malformed escapes are SyntaxErrors (v0.56)
+    """
+def show(label, src):
+    try:
+        compile(src, 'f.py', 'exec')
+        print(label, 'no error')
+    except SyntaxError as e:
+        print(label, e.msg, e.lineno, e.offset, e.end_offset)
+show('short hex', "x='\\\\x4'")
+show('bad hex', "x='\\\\xzz'")
+show('bytes hex', "x=b'\\\\x4'")
+show('short unicode', "x='\\\\u12'")
+show('unknown name', "x='\\\\N{NOPE}'")
+show('bare N', "x='\\\\N'")
+show('out of range', "x='\\\\U00110000'")
+""",
+    # warnings before a later syntax/scope error (v0.56)
+    """
+import warnings
+def show(label, src):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        try:
+            compile(src, '<string>', 'exec')
+            print(label, 'no error', [str(x.message) for x in w])
+        except SyntaxError as e:
+            print(label, e.msg if 'outside' in e.msg
+                  else 'invalid syntax',
+                  [str(x.message) for x in w])
+show('escape then syntax', "x='\\\\d'\\ndef broken(:")
+show('syntax then escape', "def broken(:\\nx='\\\\d'")
+show('is then syntax', 'x is 1; def broken(:')
+show('is then return', 'x is 1\\nreturn')
+show('return is', 'return x is 1')
+show('escape then return', "x='\\\\d'\\nreturn")
+""",
 ]
 
 
@@ -12425,6 +12694,53 @@ class ShutdownFinalizationTests(unittest.TestCase):
                     re.sub(r"0x[0-9a-f]+", "0xADDR",
                            result.stderr)))
         self.assertEqual(results[0], results[1])
+
+
+class SyntaxWarningTests(unittest.TestCase):
+    def test_module_level_warnings_match_cpython(self):
+        # A whole program: escape warnings first (source
+        # order), then "is"/assert warnings, with the
+        # program's filename and lines, like CPython.
+        import warnings
+        source = ("y = 2\n"
+                  "z = y is 1\n"
+                  "x = '\\d'\n"
+                  "assert (1, 2)\n")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compile(source, "prog.py", "exec")
+            expected = [(w.category.__name__, str(w.message),
+                         w.filename, w.lineno) for w in caught]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with redirect_stdout(io.StringIO()):
+                pyroboros.run_source(source, "prog.py")
+            actual = [(w.category.__name__, str(w.message),
+                       w.filename, w.lineno) for w in caught]
+        self.assertEqual(actual, expected)
+
+    def test_cli_warning_filters(self):
+        # The host -W flag governs SyntaxWarnings, like
+        # CPython: always shows them, ignore hides them,
+        # error makes them a SyntaxError.
+        import subprocess
+        root = os.path.join(os.path.dirname(__file__), "..")
+        code = "x = '\\d'\nprint(x)"
+        for flag, shown, returncode in (
+                ("always", True, 0), ("ignore", False, 0),
+                ("error", True, 1)):
+            with self.subTest(flag=flag):
+                result = subprocess.run(
+                    [sys.executable, "-W", flag, "pyroboros.py",
+                     "-c", code],
+                    cwd=root, capture_output=True, text=True,
+                    timeout=60)
+                self.assertEqual(result.returncode, returncode,
+                                 result.stderr)
+                self.assertEqual(
+                    "SyntaxWarning" in result.stderr
+                    or "SyntaxError" in result.stderr, shown,
+                    result.stderr)
 
 
 class SelfHostingTests(unittest.TestCase):
