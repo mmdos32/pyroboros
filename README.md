@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.52.0
+## What works in v0.53.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -518,6 +518,30 @@ python3 pyroboros.py examples/demo.py
   `braceidpattern`/`flags` gets its pattern recompiled
   like CPython's `__init_subclass__` does, including
   subclass-of-subclass and `type()`-created subclasses
+- Bound methods present like CPython: `repr(c.m)` is
+  `<bound method C.m of <__main__.C object at 0x...>>`
+  (instance, class and static methods, dataclass-generated
+  methods, host-base plain-Python methods like
+  `Counter.most_common`, builtin methods of subclasses like
+  `MyList.append`, slot wrappers and method descriptors
+  like `object.__init__`/`object.__dir__`), bound methods
+  compare and hash by function and `__self__` identity,
+  and `type()`/`isinstance()`/`inspect` answer
+  `method`/`builtin_function_or_method`/`method-wrapper`
+  as CPython does. `weakref.WeakMethod` works on
+  interpreted bound methods (call rebuilds an equal bound
+  method, `None` after the instance dies, CPython's
+  equality/hash and error messages), and `weakref.proxy`
+  presents as `ProxyType`/`CallableProxyType` with
+  CPython's `<weakproxy at ... to C at ...>` repr,
+  unhashable like CPython. Operator errors name the
+  interpreted class (never the interpreter's own type):
+  `statistics.median`/`quantiles` over a custom class,
+  `fmean`/`geometric_mean`'s `must be real number, not X`,
+  augmented-assignment and `** or pow()` symbols, a
+  subclass's reflected operation wins over the base's,
+  a declining dunder is called once, and comparison
+  results pass through uncoerced like CPython
 - Dict/set membership honours interpreted `__hash__`/`__eq__`
   everywhere, like CPython: `d[K(1)]`, `d.get`/`pop`/`setdefault`/
   `update`, `dict.fromkeys`, set algebra and augmented assignment
@@ -1071,7 +1095,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-530 differential tests: every snippet must print exactly what CPython
+541 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

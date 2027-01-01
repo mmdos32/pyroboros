@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.52.0"
+VERSION = "0.53.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -7444,8 +7444,34 @@ class PyFunction:
             return self
         return self.bind(obj)
 
+    def __eq__(self, other):
+        # A bound method equals another bound method of the
+        # same function on the same object (identity, not the
+        # object's own __eq__), like CPython; a plain function
+        # equals only itself.
+        if not isinstance(other, PyFunction):
+            return NotImplemented
+        if self.bound_self is None or other.bound_self is None:
+            return self is other
+        mine = self._unbound if self._unbound is not None \
+            else self
+        theirs = other._unbound if other._unbound is not None \
+            else other
+        return mine is theirs and \
+            self.bound_self is other.bound_self
+
+    def __hash__(self):
+        if self.bound_self is None:
+            return object.__hash__(self)
+        unbound = self._unbound if self._unbound is not None \
+            else self
+        return hash((id(unbound), id(self.bound_self)))
+
     def __repr__(self):
-        return "<function %s>" % self.name
+        if self.bound_self is not None:
+            return "<bound method %s of %r>" % (
+                self.qualname, self.bound_self)
+        return "<function %s at %#x>" % (self.qualname, id(self))
 
 
 # -- PEP 695 type parameters and type aliases ------------------------------
@@ -8823,8 +8849,186 @@ class _HostUnboundMethod:
         owner = self.owner.__name__
         if self.owner.__module__ != "builtins":
             owner = self.owner.__module__ + "." + owner
+        if type(self.raw).__name__ == "wrapper_descriptor":
+            return "<slot wrapper %r of %r objects>" % (
+                self.name, owner)
         return "<method %r of %r objects>" % (
             self.name, owner)
+
+    def __getattr__(self, name):
+        if name == "__name__":
+            return self.name
+        if name == "__qualname__":
+            return self.owner.__qualname__ + "." + self.name
+        if name == "__objclass__":
+            return self.owner
+        if name == "__doc__":
+            return getattr(self.raw, "__doc__", None)
+        raise AttributeError(name)
+
+    def __eq__(self, other):
+        if not isinstance(other, _HostUnboundMethod):
+            return NotImplemented
+        return self.owner is other.owner and \
+            self.name == other.name
+
+    def __hash__(self):
+        return hash((_HostUnboundMethod, id(self.owner),
+                     self.name))
+
+
+class _BoundHostMethod:
+    """A host callable bound to an interpreted instance or
+    class, presented the way CPython presents the real thing:
+    a plain Python host-base method (Counter.most_common) is a
+    bound method, a C method of the payload (MyList.append) a
+    built-in method naming the subclass, an object slot
+    (c.__init__) a method-wrapper, and a class-bound builtin
+    (MyDict.fromkeys, C.mro, object.__new__) a built-in method
+    of the type object.  Calling delegates to the wrapped
+    callable; equality and hash follow CPython's method
+    identity (same self, same underlying function)."""
+
+
+    def __init__(self, func, self_obj, name, qualname=None,
+                 kind="method", module=None, doc=None,
+                 objclass=None, func_attr=None, rebind=None):
+        self._func = func
+        self.__self__ = self_obj
+        self.__name__ = name
+        self.__qualname__ = qualname if qualname is not None \
+            else name
+        self.__module__ = module
+        self.__doc__ = doc
+        if objclass is not None:
+            self.__objclass__ = objclass
+        if func_attr is not None:
+            self.__func__ = func_attr
+        self._kind = kind
+        self._rebind = rebind
+        self._pyroboros_forward = True
+        self._pyro_object_attr = kind in (
+            "builtin", "builtin-type", "method-wrapper")
+
+    def __setattr__(self, name, value):
+        if name in ("_func", "__self__", "__name__",
+                    "__qualname__", "__module__", "__doc__",
+                    "__objclass__", "__func__", "_kind",
+                    "_rebind", "_pyroboros_forward",
+                    "_pyro_object_attr"):
+            object.__setattr__(self, name, value)
+            return
+        raise AttributeError(
+            "%r object has no attribute %r"
+            % ({"method": "method",
+                "builtin": "builtin_function_or_method",
+                "builtin-type": "builtin_function_or_method",
+                "method-wrapper": "method-wrapper"}[self._kind],
+               name))
+
+    def __call__(self, *args, **kwargs):
+        return self._func(*args, **kwargs)
+
+    def __repr__(self):
+        if self._kind == "method":
+            return "<bound method %s of %r>" % (
+                self.__qualname__, self.__self__)
+        if self._kind == "method-wrapper":
+            return "<method-wrapper %r of %s object at %#x>" % (
+                self.__name__, _self_type_name(self.__self__),
+                id(self.__self__))
+        if self._kind == "builtin-type":
+            return "<built-in method %s of type object at %#x>" \
+                % (self.__name__, id(self.__self__))
+        return "<built-in method %s of %s object at %#x>" % (
+            self.__name__, _self_type_name(self.__self__),
+            id(self.__self__))
+
+    def __eq__(self, other):
+        if not isinstance(other, _BoundHostMethod):
+            return NotImplemented
+        return self._kind == other._kind and \
+            self.__self__ is other.__self__ and \
+            self.__qualname__ == other.__qualname__
+
+    def __hash__(self):
+        return hash((_BoundHostMethod, self._kind,
+                     id(self.__self__), self.__qualname__))
+
+
+def _self_type_name(obj):
+    """The class name CPython's bound-method reprs use for
+    obj: the interpreted class for an instance, the real
+    type name otherwise."""
+    cls = getattr(obj, "cls", None)
+    if cls is not None and type(obj).__name__ == "PyInstance":
+        return cls.name
+    return type(obj).__name__
+
+
+class _SlotWrapper:
+    """An unbound object/host slot or method descriptor
+    (object.__init__, object.__dir__) presented like
+    CPython's wrapper_descriptor / method_descriptor: calling
+    it takes the instance explicitly, and binding it through
+    the descriptor protocol answers the bound form."""
+
+
+    def __init__(self, func, name, owner, owner_name,
+                 kind="slot", doc=None):
+        self._func = func
+        self.__name__ = name
+        self.__qualname__ = owner_name + "." + name
+        self.__module__ = None
+        self.__doc__ = doc
+        self.__objclass__ = owner
+        self._kind = kind
+        self._pyroboros_forward = True
+        self._pyro_object_attr = True
+
+    def __setattr__(self, name, value):
+        if name in ("_func", "__name__", "__qualname__",
+                    "__module__", "__doc__", "__objclass__",
+                    "_kind", "_pyroboros_forward",
+                    "_pyro_object_attr"):
+            object.__setattr__(self, name, value)
+            return
+        raise AttributeError(
+            "%r object has no attribute %r"
+            % ("wrapper_descriptor" if self._kind == "slot"
+               else "method_descriptor", name))
+
+    def __call__(self, *args, **kwargs):
+        return self._func(*args, **kwargs)
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        func = self._func
+        return _BoundHostMethod(
+            lambda *args, **kwargs: func(obj, *args, **kwargs),
+            obj, self.__name__, self.__qualname__,
+            kind="method-wrapper" if self._kind == "slot"
+            else "builtin",
+            objclass=self.__objclass__)
+
+    def __repr__(self):
+        owner = self.__qualname__.rsplit(".", 1)[0]
+        if self._kind == "slot":
+            return "<slot wrapper %r of %r objects>" % (
+                self.__name__, owner)
+        return "<method %r of %r objects>" % (
+            self.__name__, owner)
+
+    def __eq__(self, other):
+        if not isinstance(other, _SlotWrapper):
+            return NotImplemented
+        return self._kind == other._kind and \
+            self.__qualname__ == other.__qualname__
+
+    def __hash__(self):
+        return hash((_SlotWrapper, self._kind,
+                     self.__qualname__))
 
 
 def _class_display_name(cls):
@@ -9661,18 +9865,254 @@ class _WeakRef(weakref.ref):
         if isinstance(obj, PyClass):
             return "<weakref at %#x; to 'type' at %#x (%s)>" % (
                 id(self), id(obj), obj.name)
-        if isinstance(obj, PyFunction):
+        if isinstance(obj, PyFunction) and \
+                obj.bound_self is None:
             return "<weakref at %#x; to 'function' at %#x (%s)>" \
                 % (id(self), id(obj), obj.name)
         if isinstance(obj, PyModule):
             return "<weakref at %#x; to 'module' at %#x>" % (
                 id(self), id(obj))
+        if isinstance(obj, (PyFunction, _BoundClassMethod,
+                            _BoundGeneratedMethod,
+                            _BoundHostMethod, _SlotWrapper,
+                            _HostUnboundMethod)):
+            return "<weakref at %#x; to %r at %#x>" % (
+                id(self), _operand_name(obj), id(obj))
         return super().__repr__()
 
 
 _WeakRef.__module__ = "weakref"
 _WeakRef.__qualname__ = "ReferenceType"
 _WeakRef.__name__ = "ReferenceType"
+
+
+def _class_repr_name(value):
+    """The name inside <class '...'> for value's type, the
+    way CPython's error messages write it."""
+    if isinstance(value, PyInstance):
+        module = value.cls.namespace.get("__module__")
+        qualname = value.cls.namespace.get(
+            "__qualname__", value.cls.name)
+        if module and module != "builtins":
+            return module + "." + qualname
+        return qualname
+    if isinstance(value, PyClass):
+        return "type"
+    if isinstance(value, PyModule):
+        return "module"
+    if isinstance(value, (PyFunction, _GeneratedMethod,
+                          _BoundClassMethod,
+                          _BoundGeneratedMethod,
+                          _BoundHostMethod, _SlotWrapper,
+                          _HostUnboundMethod)):
+        return _operand_name(value)
+    cls = type(value)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return cls.__module__ + "." + cls.__qualname__
+
+
+def _bound_method_parts(method):
+    """(rebind, self) for a bound method WeakMethod can
+    hold weakly -- rebind(self) rebuilds an equal bound
+    method without keeping self alive -- or None when
+    method is not a bound method."""
+    if isinstance(method, PyFunction) and \
+            getattr(method, "__self__", None) is not None:
+        # __self__/__func__, not the bound_self/_unbound
+        # slots: the public attributes also answer when
+        # Pyroboros runs Pyroboros.
+        unbound = method.__func__
+        return (lambda self_obj, _func=unbound:
+                _func.bind(self_obj),
+                method.__self__, ("function", id(unbound)))
+    if isinstance(method, _BoundClassMethod):
+        return (lambda cls, _interp=method.interp,
+                _func=method.func:
+                _BoundClassMethod(_interp, _func, cls),
+                method.cls, ("classmethod", id(method.func)))
+    if isinstance(method, _BoundGeneratedMethod):
+        return (lambda self_obj, _method=method.__func__:
+                _method.bind(self_obj),
+                method.__self__,
+                ("generated", id(method.__func__)))
+    if isinstance(method, _BoundHostMethod) and \
+            method._kind == "method":
+        if method._rebind is not None:
+            return (method._rebind, method.__self__,
+                    ("host", method.__qualname__))
+        # A host classmethod bound to a class: rebuilding
+        # needs the closure, which keeps the class alive;
+        # classes are rarely collected anyway.
+        return (lambda self_obj, _method=method: _method,
+                method.__self__,
+                ("host", method.__qualname__))
+    if isinstance(method, types.MethodType):
+        return (lambda self_obj, _func=method.__func__:
+                types.MethodType(_func, self_obj),
+                method.__self__,
+                ("host-method", id(method.__func__)))
+    return None
+
+
+class _WeakMethod(_WeakRef):
+    """weakref.WeakMethod for interpreted bound methods: the
+    host one reconstructs the method as
+    type(method)(func, self), which dies on PyFunction, and
+    its repr names PyInstance.  This holds the method's
+    __self__ weakly (so getweakrefs sees it and the callback
+    fires when self dies) and rebuilds an equal bound method
+    on call, like CPython."""
+
+    _pyroboros_keep_args = True
+
+    def __new__(cls, method, callback=None):
+        parts = _bound_method_parts(method)
+        if parts is None:
+            raise TypeError(
+                "argument should be a bound method, not "
+                "<class %r>" % _class_repr_name(method))
+        rebind, self_obj, eq_key = parts
+        _check_weakrefable(self_obj)
+        if callback is None:
+            obj = super().__new__(cls, self_obj)
+        else:
+            obj = super().__new__(cls, self_obj, callback)
+        obj._rebind = rebind
+        obj._eq_key = eq_key
+        obj._hash = hash((eq_key, id(self_obj)))
+        return obj
+
+    def __init__(self, method, callback=None):
+        pass
+
+    def _referent(self):
+        return super().__call__()
+
+    def __call__(self):
+        self_obj = self._referent()
+        if self_obj is None:
+            return None
+        return self._rebind(self_obj)
+
+    def __eq__(self, other):
+        if not isinstance(other, _WeakMethod):
+            return NotImplemented
+        if self is other:
+            return True
+        mine = self._referent()
+        theirs = other._referent()
+        if mine is None or theirs is None:
+            return False
+        return mine is theirs and self._eq_key == other._eq_key
+
+    def __hash__(self):
+        return self._hash
+
+    def __repr__(self):
+        # The referent is the method's __self__, so the repr
+        # names its class ('C', or 'type' for a classmethod),
+        # not the reconstructed method.
+        obj = self._referent()
+        if obj is None:
+            return "<weakref at %#x; dead>" % id(self)
+        if isinstance(obj, PyInstance):
+            return "<weakref at %#x; to %r at %#x>" % (
+                id(self), obj.cls.name, id(obj))
+        if isinstance(obj, PyClass):
+            return "<weakref at %#x; to 'type' at %#x (%s)>" % (
+                id(self), id(obj), obj.name)
+        return "<weakref at %#x; to %r at %#x>" % (
+            id(self), type(obj).__name__, id(obj))
+
+
+_WeakMethod.__module__ = "weakref"
+_WeakMethod.__qualname__ = "WeakMethod"
+_WeakMethod.__name__ = "WeakMethod"
+
+
+# Proxies the weakref shim created, by id(proxy): (weakref to
+# the referent, the referent's type name, id(referent)).
+# A host weak proxy exposes no way back to its referent, and
+# its repr would name PyInstance; the registry lets repr()
+# answer CPython's <weakproxy at ... to C at ...> form.
+_PROXY_REFERENTS = {}
+
+
+def _register_proxy(proxy_obj, referent):
+    try:
+        ref = weakref.ref(referent)
+    except TypeError:
+        ref = None
+    if isinstance(referent, PyInstance):
+        name = referent.cls.name
+    elif isinstance(referent, PyClass):
+        name = "type"
+    elif isinstance(referent, PyModule):
+        name = "module"
+    elif isinstance(referent, (PyFunction, _BoundClassMethod,
+                               _BoundGeneratedMethod,
+                               _BoundHostMethod, _SlotWrapper,
+                               _HostUnboundMethod)):
+        name = _operand_name(referent)
+    else:
+        name = type(referent).__name__
+    _PROXY_REFERENTS[id(proxy_obj)] = (
+        ref, name, id(referent), _referent_callable(referent))
+    return proxy_obj
+
+
+def _referent_callable(referent):
+    """Whether CPython would make a CallableProxyType for
+    referent: its type defines __call__."""
+    if isinstance(referent, PyInstance):
+        return referent.cls.lookup("__call__") is not None
+    if isinstance(referent, (PyClass, PyFunction,
+                             _BoundClassMethod,
+                             _BoundGeneratedMethod,
+                             _BoundHostMethod, _SlotWrapper,
+                             _HostUnboundMethod)):
+        return True
+    return any("__call__" in klass.__dict__
+               for klass in type(referent).__mro__)
+
+
+def _proxy_presentation_type(proxy_obj):
+    """ProxyType or CallableProxyType as CPython presents
+    this proxy.  The host proxy of an interpreted instance
+    is always the callable kind (PyInstance defines a
+    __call__ slot), so the shim records whether the
+    referent's class really defines __call__."""
+    entry = _PROXY_REFERENTS.get(id(proxy_obj))
+    if entry is not None:
+        return weakref.CallableProxyType if entry[3] \
+            else weakref.ProxyType
+    return type(proxy_obj)
+
+
+def _proxy_repr(proxy_obj):
+    entry = _PROXY_REFERENTS.get(id(proxy_obj))
+    if entry is not None:
+        ref, name, referent_id = entry[:3]
+        if ref is None or ref() is None:
+            return "<weakproxy at %#x to NoneType at %#x>" % (
+                id(proxy_obj), id(None))
+        return "<weakproxy at %#x to %s at %#x>" % (
+            id(proxy_obj), name, referent_id)
+    # A proxy host library code created itself: the referent
+    # is unreachable, but its class still forwards.
+    try:
+        cls = object.__getattribute__(proxy_obj, "__class__")
+    except ReferenceError:
+        return "<weakproxy at %#x to NoneType at %#x>" % (
+            id(proxy_obj), id(None))
+    referent_cls = getattr(proxy_obj, "cls", None)
+    if isinstance(referent_cls, PyClass):
+        name = referent_cls.name
+    else:
+        name = getattr(cls, "__name__", "object")
+    return "<weakproxy at %#x to %s at %#x>" % (
+        id(proxy_obj), name, id(proxy_obj))
 
 
 # -- TypedDict and Protocol --------------------------------------------------
@@ -10972,6 +11412,86 @@ def _normalize_hash(result):
     raise TypeError("__hash__ method should return an integer")
 
 
+def _default_instance_repr(instance):
+    """object.__repr__ for an interpreted instance:
+    <module.qualname object at 0x...>, the module omitted for
+    builtins, like CPython."""
+    cls = instance.cls
+    qualname = cls.namespace.get("__qualname__", cls.name)
+    module = cls.namespace.get("__module__")
+    if module and module != "builtins":
+        qualname = module + "." + qualname
+    return "<%s object at %#x>" % (qualname, id(instance))
+
+
+def _operand_name(value):
+    """The type name CPython's operator error messages use
+    for value: the interpreted class for an instance, 'type'
+    for a class, 'method' for a bound method, never the
+    wrapper class the host sees."""
+    if isinstance(value, PyInstance):
+        return value.cls.name
+    if isinstance(value, PyClass):
+        return "type"
+    if isinstance(value, PyFunction):
+        return "method" if value.bound_self is not None \
+            else "function"
+    if isinstance(value, (_BoundClassMethod,
+                          _BoundGeneratedMethod)):
+        return "method"
+    if isinstance(value, _GeneratedMethod):
+        return "function"
+    if isinstance(value, _BoundHostMethod):
+        return {"method": "method",
+                "builtin": "builtin_function_or_method",
+                "builtin-type": "builtin_function_or_method",
+                "method-wrapper": "method-wrapper"}[value._kind]
+    if isinstance(value, _SlotWrapper):
+        return "wrapper_descriptor" if value._kind == "slot" \
+            else "method_descriptor"
+    if isinstance(value, _HostUnboundMethod):
+        return type(value.raw).__name__
+    if isinstance(value, PyModule):
+        return "module"
+    if type(value) in (weakref.ProxyType,
+                       weakref.CallableProxyType):
+        return "weakref." + \
+            _proxy_presentation_type(value).__name__
+    resolved = _resolve_type(value)
+    if resolved is not value:
+        return "type"
+    return type(value).__name__
+
+
+def _presentation_type(value):
+    """The host type CPython reports for a wrapper value
+    (type(c.m) is method, type(ml.append) is
+    builtin_function_or_method, ...), or None."""
+    if isinstance(value, _BoundHostMethod):
+        return {"method": types.MethodType,
+                "builtin": types.BuiltinMethodType,
+                "builtin-type": types.BuiltinMethodType,
+                "method-wrapper": types.MethodWrapperType,
+                }[value._kind]
+    if isinstance(value, _SlotWrapper):
+        return types.WrapperDescriptorType \
+            if value._kind == "slot" \
+            else types.MethodDescriptorType
+    if isinstance(value, _HostUnboundMethod):
+        return types.WrapperDescriptorType \
+            if type(value.raw).__name__ == \
+            "wrapper_descriptor" \
+            else types.MethodDescriptorType
+    if isinstance(value, (_BoundClassMethod,
+                          _BoundGeneratedMethod)):
+        return types.MethodType
+    if isinstance(value, _GeneratedMethod):
+        return types.FunctionType
+    if isinstance(value, member_descriptor):
+        return types.MemberDescriptorType
+    return None
+
+
 _COMPARE_REFLECTED = {
     "__eq__": "__eq__", "__ne__": "__ne__", "__lt__": "__gt__",
     "__le__": "__ge__", "__gt__": "__lt__", "__ge__": "__le__",
@@ -11020,8 +11540,12 @@ def _host_compare(instance, name, other):
     overrides the reflected comparison gets first say, and
     __ne__ delegates to __eq__ (and vice versa) when only one
     is defined, exactly like CPython.  Returns NotImplemented
-    when no dunder applies, so the host falls back to identity
-    for ==/!= and to the reflected side / TypeError otherwise.
+    when no dunder applies to ==/!=, so the host falls back
+    to identity; an ordering comparison with no applicable
+    dunder tries the reflected side itself and then raises
+    CPython's TypeError naming the interpreted classes (the
+    host's own message would name PyInstance, which is how
+    statistics.median over a custom class used to leak it).
     """
     reflected = _COMPARE_REFLECTED[name]
     if isinstance(other, PyInstance) and \
@@ -11033,7 +11557,7 @@ def _host_compare(instance, name, other):
             result = _call_instance_dunder(other, theirs,
                                            (instance,))
             if result is not NotImplemented:
-                return _dunder_truthy(result)
+                return result
     method = instance.cls.find(name)
     if method is _MISSING and name in ("__eq__", "__ne__"):
         other_name = "__ne__" if name == "__eq__" else "__eq__"
@@ -11053,8 +11577,9 @@ def _host_compare(instance, name, other):
             else payload_result
     if method is _MISSING:
         payload_result = _payload_compare(instance, name, other)
-        return NotImplemented if payload_result is _MISSING \
-            else payload_result
+        if payload_result is not _MISSING:
+            return payload_result
+        return _ordering_fallback(instance, name, other)
     result = _call_instance_dunder(instance, method, (other,))
     if result is NotImplemented:
         # A host-type subclass dunder declining still leaves
@@ -11062,9 +11587,43 @@ def _host_compare(instance, name, other):
         # for an int subclass whose __eq__ returns
         # NotImplemented, like CPython).
         payload_result = _payload_compare(instance, name, other)
-        return NotImplemented if payload_result is _MISSING \
-            else payload_result
-    return _dunder_truthy(result)
+        if payload_result is not _MISSING:
+            return payload_result
+        if name in ("__eq__", "__ne__"):
+            return NotImplemented
+        return _ordering_fallback(instance, name, other)
+    return result
+
+
+def _ordering_fallback(instance, name, other):
+    """An ordering comparison no interpreted dunder claimed:
+    the reflected side gets its say, and when it declines too
+    the TypeError names the interpreted classes, like
+    CPython, instead of the host naming PyInstance."""
+    reflected = _COMPARE_REFLECTED[name]
+    if isinstance(other, PyInstance):
+        method = other.cls.find(reflected)
+        if method is not _MISSING:
+            result = _call_instance_dunder(other, method,
+                                           (instance,))
+            if result is not NotImplemented:
+                return result
+    else:
+        for klass in type(other).__mro__:
+            if reflected in klass.__dict__:
+                slot = klass.__dict__[reflected]
+                break
+        else:
+            slot = None
+        if slot is not None:
+            result = _host_call(slot, other, instance)
+            if result is not NotImplemented:
+                return result
+    op = {"__lt__": "<", "__le__": "<=", "__gt__": ">",
+          "__ge__": ">="}[name]
+    raise TypeError(
+        "%r not supported between instances of %r and %r"
+        % (op, instance.cls.name, _operand_name(other)))
 
 
 # -- host protocol delegation ----------------------------------------------
@@ -11324,8 +11883,8 @@ def _host_get_attr(instance, name):
     if interp is not None:
         special = interp._object_special(name)
         if special is not None:
-            return lambda *a, **k: _host_call(
-                special, instance, *a, **k)
+            return interp._bound_object_special(
+                instance, name, special)
     raise AttributeError("%r object has no attribute %r"
                          % (cls.name, name))
 
@@ -11348,42 +11907,127 @@ _BINARY_OPS = {
 }
 
 
-def _host_binary(instance, name, other):
-    """A binary slot: the interpreted dunder, else the
-    payload's operation, else NotImplemented so the host tries
-    the reflected side, like CPython."""
+_BINARY_SYMBOLS = {
+    "__add__": "+", "__sub__": "-", "__mul__": "*",
+    "__matmul__": "@", "__truediv__": "/", "__floordiv__": "//",
+    "__mod__": "%", "__pow__": "** or pow()",
+    "__lshift__": "<<", "__rshift__": ">>", "__and__": "&",
+    "__or__": "|", "__xor__": "^", "__divmod__": "divmod()",
+}
+
+
+def _binary_type_error(name, left, right, symbol=None):
+    return TypeError(
+        "unsupported operand type(s) for %s: %r and %r"
+        % (symbol or _BINARY_SYMBOLS[name],
+           _operand_name(left), _operand_name(right)))
+
+
+def _reflected_binary(instance, name, other):
+    """The reflected operation for a forward binary dunder
+    that declined: the other operand's __r*__ (interpreted or
+    host), or _MISSING when it has none.  A host reflected
+    slot receives the payload of a host-type subclass
+    instance, which is what its type checks expect."""
+    reflected = "__r" + name[2:]
+    if isinstance(other, PyInstance):
+        method = other.cls.find(reflected)
+        if method is _MISSING:
+            return _MISSING
+        return _call_instance_dunder(other, method, (instance,))
+    for klass in type(other).__mro__:
+        if reflected in klass.__dict__:
+            slot = klass.__dict__[reflected]
+            break
+    else:
+        return _MISSING
+    if isinstance(slot, (classmethod, staticmethod)):
+        slot = slot.__func__
+    return _host_call(slot, other, _unwrap(instance))
+
+
+def _host_slot_binary(left, name, right):
+    """A host left operand's own binary slot, or _MISSING
+    when its type does not define one."""
+    for klass in type(left).__mro__:
+        if name in klass.__dict__:
+            slot = klass.__dict__[name]
+            break
+    else:
+        return _MISSING
+    if isinstance(slot, (classmethod, staticmethod)):
+        slot = slot.__func__
+    return _host_call(slot, left, _unwrap(right))
+
+
+def _host_binary(instance, name, other, symbol=None):
+    """A binary slot: the interpreted dunder (a subclass on
+    the right that overrides the reflected operation gets
+    first say, like CPython), else the payload's operation,
+    else the reflected side, and when everything declines
+    CPython's TypeError naming the interpreted classes --
+    returning NotImplemented would let the host raise it
+    naming PyInstance instead (statistics.quantiles over a
+    custom numeric class leaked exactly that)."""
+    reflected = name.startswith("__r")
+    forward = "__" + name[3:] if reflected else name
+    if not reflected and isinstance(other, PyInstance) and \
+            other.cls is not instance.cls and \
+            other.cls.is_subclass_of(instance.cls):
+        own = instance.cls.find("__r" + name[2:])
+        theirs = other.cls.find("__r" + name[2:])
+        if theirs is not _MISSING and theirs is not own:
+            result = _call_instance_dunder(other, theirs,
+                                           (instance,))
+            if result is not NotImplemented:
+                return result
     result = _host_dunder(instance, name, (other,))
-    if result is not _MISSING:
+    if result is not _MISSING and result is not NotImplemented:
         return result
     payload = _payload(instance)
-    if payload is not _MISSING:
+    if payload is not _MISSING and not (
+            isinstance(other, PyInstance)
+            and _payload(other) is _MISSING):
         try:
-            if name.startswith("__r"):
+            if reflected:
                 # Reflected: the other operand is on the
                 # left (host code doing 'a' + MyStr('b') or
                 # stem + suffix inside pathlib).
-                result = _BINARY_OPS["__" + name[3:]](
+                result = _BINARY_OPS[forward](
                     _unwrap(other), payload)
             else:
                 result = _BINARY_OPS[name](
                     payload, _unwrap(other))
         except TypeError:
-            return NotImplemented
-        interp = _find_interp(instance.cls)
-        if interp is not None:
-            result = interp._preserving_result(
-                instance, name, result)
-        return result
-    return NotImplemented
+            pass
+        else:
+            if result is not NotImplemented:
+                interp = _find_interp(instance.cls)
+                if interp is not None:
+                    result = interp._preserving_result(
+                        instance, name, result)
+                return result
+    if not reflected:
+        # Same type on both sides: CPython never tries the
+        # reflected operation separately.
+        result = _MISSING if isinstance(other, PyInstance) \
+            and other.cls is instance.cls else \
+            _reflected_binary(instance, name, other)
+        if result is not _MISSING and \
+                result is not NotImplemented:
+            return result
+        raise _binary_type_error(name, instance, other, symbol)
+    raise _binary_type_error(forward, other, instance, symbol)
 
 
 def _host_inplace(instance, name, other):
     """An augmented-assignment slot: the interpreted __i*__
     dunder, else a mutable payload mutated in place (aliases
-    see it), else NotImplemented so the host falls back to
-    the binary slot and rebinds."""
+    see it), else the binary operation (the host rebinds the
+    result), with CPython's augmented symbol in the error
+    when that declines too."""
     result = _host_dunder(instance, name, (other,))
-    if result is not _MISSING:
+    if result is not _MISSING and result is not NotImplemented:
         return result
     payload = _payload(instance)
     if payload is not _MISSING and isinstance(
@@ -11418,8 +12062,11 @@ def _host_inplace(instance, name, other):
                     payload ^= other_set
                 return instance
         except TypeError:
-            return NotImplemented
-    return NotImplemented
+            pass
+    forward = "__" + name[3:]
+    symbol = {"__pow__": "**"}.get(
+        forward, _BINARY_SYMBOLS[forward]) + "="
+    return _host_binary(instance, forward, other, symbol)
 
 
 class PyInstance:
@@ -11620,7 +12267,7 @@ class PyInstance:
                 self.cls.name,
                 ", ".join(repr(arg)
                           for arg in self.dict.get("args", ())))
-        return "<%s object>" % self.cls.name
+        return _default_instance_repr(self)
 
     def __str__(self):
         method = self.cls.find("__str__")
@@ -12062,7 +12709,8 @@ class PyInstance:
         if mod is None:
             return _host_binary(self, "__pow__", other)
         result = _host_dunder(self, "__pow__", (other, mod))
-        if result is not _MISSING:
+        if result is not _MISSING and \
+                result is not NotImplemented:
             return result
         payload = _payload(self)
         if payload is not _MISSING:
@@ -12070,8 +12718,19 @@ class PyInstance:
                 return pow(payload, _unwrap(other),
                            _unwrap(mod))
             except TypeError:
-                return NotImplemented
-        return NotImplemented
+                if isinstance(payload, (float, complex)):
+                    raise TypeError(
+                        "pow() 3rd argument not allowed "
+                        "unless all arguments are integers")
+                if isinstance(payload, int) and isinstance(
+                        _unwrap(other), int) and isinstance(
+                        _unwrap(mod), int):
+                    raise
+        raise TypeError(
+            "unsupported operand type(s) for ** or pow(): "
+            "%r, %r, %r" % (_operand_name(self),
+                             _operand_name(other),
+                             _operand_name(mod)))
 
     def __rpow__(self, other):
         return _host_binary(self, "__rpow__", other)
@@ -12500,7 +13159,8 @@ class _GeneratedMethod:
         return _host_call(_generated_self.func, *args, **kwargs)
 
     def __repr__(self):
-        return "<function %s>" % self.__qualname__
+        return "<function %s at %#x>" % (
+            self.__qualname__, id(self))
 
 
 class _BoundGeneratedMethod:
@@ -12521,6 +13181,15 @@ class _BoundGeneratedMethod:
     def __call__(_bound_self, *args, **kwargs):
         return _host_call(_bound_self.method.func,
                           _bound_self.__self__, *args, **kwargs)
+
+    def __eq__(self, other):
+        if not isinstance(other, _BoundGeneratedMethod):
+            return NotImplemented
+        return self.method is other.method and \
+            self.__self__ is other.__self__
+
+    def __hash__(self):
+        return hash((id(self.method), id(self.__self__)))
 
     def __repr__(self):
         return "<bound method %s of %r>" % (
@@ -12832,6 +13501,10 @@ class Interpreter:
         self._tls.profile_func = func
 
     def _is_callable_value(self, value):
+        if type(value) in (weakref.ProxyType,
+                           weakref.CallableProxyType):
+            return _proxy_presentation_type(value) is \
+                weakref.CallableProxyType
         if isinstance(value, (PyFunction, PyClass)):
             return True
         if isinstance(value, PyInstance):
@@ -15321,8 +15994,11 @@ class Interpreter:
                 _group_message(value),
                 self._validate_group_exceptions(args[0]))
 
-        return {"subgroup": subgroup, "split": split,
-                "derive": derive}[name]
+        return _BoundHostMethod(
+            {"subgroup": subgroup, "split": split,
+             "derive": derive}[name],
+            value, name, value.cls.name + "." + name,
+            kind="builtin")
 
     def _validate_except_star_type(self, exc_type, original):
         types = []
@@ -17532,13 +18208,20 @@ class Interpreter:
                            "typing.Union", node)
             self.error("TypeError: 'types.UnionType' object is "
                        "not callable", node)
-        if isinstance(func, PyInstance):
+        if isinstance(func, PyInstance) and type(func) not in (
+                weakref.ProxyType, weakref.CallableProxyType):
             call = func.cls.lookup("__call__")
             if call is not None:
                 return self.call_value(self.bind_maybe(call, func), args,
                                        kwargs, node)
             self.error("TypeError: %r object is not callable"
                        % func.cls.name, node)
+        if type(func) in (weakref.ProxyType,
+                          weakref.CallableProxyType) and \
+                _proxy_presentation_type(func) is \
+                weakref.ProxyType:
+            self.error("TypeError: 'weakref.ProxyType' object "
+                       "is not callable", node)
         if callable(func):
             if isinstance(func, type) and \
                     type(func).__name__ == "EnumType" and \
@@ -17797,7 +18480,7 @@ class Interpreter:
                                     func)
             return result
         self.error("TypeError: %r object is not callable"
-                   % type(func).__name__, node)
+                   % _operand_name(func), node)
 
     def instantiate(self, cls, args, kwargs, node):
         if _is_typeddict_class(cls):
@@ -18449,13 +19132,23 @@ class Interpreter:
             return self.binary(node.op, left, right, node)
         if kind == "compare":
             left = self.evaluate(node.left, env)
+            if len(node.ops) == 1:
+                # A single comparison answers whatever the
+                # dunder returned, like CPython; only a chain
+                # coerces to bool.
+                right = self.evaluate(node.comparators[0], env)
+                self._set_line(node)
+                return self.compare(node.ops[0], left, right,
+                                    node)
+            result = True
             for op, comparator in zip(node.ops, node.comparators):
                 right = self.evaluate(comparator, env)
                 self._set_line(node)
-                if not self.compare(op, left, right, node):
-                    return False
+                result = self.compare(op, left, right, node)
+                if not self.truthy(result):
+                    return result
                 left = right
-            return True
+            return result
         if kind == "ifexp":
             if self.truthy(self.evaluate(node.test, env)):
                 return self.evaluate(node.body, env)
@@ -18747,6 +19440,13 @@ class Interpreter:
             raise _Raise(exc)
 
     def hash_value(self, value):
+        if type(value) in (weakref.ProxyType,
+                           weakref.CallableProxyType):
+            # A weak proxy is unhashable even when its
+            # referent is not, like CPython.
+            raise _Raise(TypeError(
+                "unhashable type: 'weakref.%s'"
+                % _proxy_presentation_type(value).__name__))
         if isinstance(value, PyInstance):
             method = value.cls.find("__hash__")
             if method is None:
@@ -18799,11 +19499,31 @@ class Interpreter:
             self._note_raised(exc)
             raise _Raise(exc)
 
-    def binary(self, op, left, right, node):
+    def binary(self, op, left, right, node, display_op=None):
         dunder = _BINOP_DUNDERS[op]
+        reflected = "__r" + dunder[2:]
+        left_tried = right_tried = False
+        # A subclass on the right that overrides the reflected
+        # operation gets first say, like CPython.
+        if isinstance(left, PyInstance) and \
+                isinstance(right, PyInstance) and \
+                right.cls is not left.cls and \
+                right.cls.is_subclass_of(left.cls) and \
+                right.cls.lookup(reflected) is not None and \
+                right.cls.lookup(reflected) is not \
+                left.cls.lookup(reflected):
+            right_tried = True
+            result = self.call_value(
+                self.bind_maybe(right.cls.lookup(reflected),
+                                right),
+                [left], {}, node)
+            if result is not NotImplemented:
+                return self._preserving_result(
+                    right, reflected, result)
         if isinstance(left, PyInstance):
             method = left.cls.lookup(dunder)
             if method is not None:
+                left_tried = True
                 result = self.call_value(self.bind_maybe(method, left),
                                          [right], {}, node)
                 if result is not NotImplemented:
@@ -18813,10 +19533,14 @@ class Interpreter:
                     # CPython builds type(self).
                     return self._preserving_result(
                         left, dunder, result)
-        if isinstance(right, PyInstance):
-            reflected = "__r" + dunder[2:]
+        if isinstance(right, PyInstance) and not right_tried \
+                and not (isinstance(left, PyInstance)
+                         and right.cls is left.cls):
+            # Same type on both sides: CPython never tries
+            # the reflected operation separately.
             method = right.cls.lookup(reflected)
             if method is not None:
+                right_tried = True
                 result = self.call_value(self.bind_maybe(method, right),
                                          [left], {}, node)
                 if result is not NotImplemented:
@@ -18846,6 +19570,35 @@ class Interpreter:
                 raise _Raise(exc)
             if union is not _MISSING:
                 return union
+        if (left_tried or right_tried) and \
+                _payload(left) is _MISSING and \
+                _payload(right) is _MISSING and not (
+                    op == "%" and isinstance(
+                        left, (str, bytes))):
+            # An interpreted dunder already declined with
+            # NotImplemented: the host fallback below would
+            # call it a second time through the instance's
+            # host slot.  Only a host operand's own slot
+            # remains untried; give it its say directly, then
+            # raise CPython's error.
+            result = _MISSING
+            if not left_tried and \
+                    not isinstance(left, PyInstance):
+                result = _host_slot_binary(left, dunder, right)
+            if (result is _MISSING
+                    or result is NotImplemented) and \
+                    not right_tried and \
+                    not isinstance(right, PyInstance):
+                result = _reflected_binary(left, dunder, right)
+            if result is not _MISSING and \
+                    result is not NotImplemented:
+                return result
+            symbol = display_op or (
+                "** or pow()" if op == "**" else op)
+            error = _binary_type_error(
+                dunder, left, right, symbol)
+            self._note_raised(error)
+            raise _Raise(error)
         # No interpreted dunder claimed it: a host-type
         # subclass instance operates through its payload
         # (MyInt(5) + 1 == 6, MyStr("a") + "b" == "ab",
@@ -18911,9 +19664,11 @@ class Interpreter:
                     "unsupported operand" in str(exc):
                 # Name the interpreted classes, not the
                 # payload / PyInstance the host saw.
+                symbol = display_op or (
+                    "** or pow()" if op == "**" else op)
                 raise _Raise(TypeError(
                     "unsupported operand type(s) for %s: %r "
-                    "and %r" % (op, left_name, right_name)))
+                    "and %r" % (symbol, left_name, right_name)))
             raise _Raise(exc)
         if op in ("+", "*", "|"):
             # deque +/* and OrderedDict/defaultdict | build
@@ -19038,7 +19793,8 @@ class Interpreter:
                 except Exception as exc:
                     self._note_raised(exc)
                     raise _Raise(exc)
-            return self.binary(op, current, value, node)
+            return self.binary(op, current, value, node,
+                               display_op=op + "=")
         try:
             if op == "+" and isinstance(current, list):
                 current.extend(self.iterate(value, node))
@@ -19081,7 +19837,8 @@ class Interpreter:
         except Exception as exc:
             self._note_raised(exc)
             raise _Raise(exc)
-        return self.binary(op, current, value, node)
+        return self.binary(op, current, value, node,
+                               display_op=op + "=")
 
     def _operand_type_name(self, value):
         # The name CPython's unsupported-operand message uses:
@@ -19095,17 +19852,7 @@ class Interpreter:
         return self._type_name(value)
 
     def _type_name(self, value):
-        if isinstance(value, PyInstance):
-            return value.cls.name
-        if isinstance(value, PyClass):
-            return "type"
-        if isinstance(value, PyFunction):
-            return "function"
-        if isinstance(value, PyModule):
-            return "module"
-        return type(_resolve_type(value)).__name__ \
-            if not isinstance(_resolve_type(value), type) \
-            else _resolve_type(value).__name__
+        return _operand_name(value)
 
     def _identity_or_equal(self, item, other, node):
         # CPython's membership/equality shortcut: identity
@@ -19260,8 +20007,7 @@ class Interpreter:
             except Exception as exc:
                 self._note_raised(exc)
                 raise _Raise(exc)
-            return NotImplemented if result is NotImplemented \
-                else self.truthy(result)
+            return result
         if op in ("==", "!="):
             # object.__ne__ delegates to __eq__ (and vice versa),
             # so a class defining only one still compares right.
@@ -19657,13 +20403,68 @@ class Interpreter:
                     state, listiter, dictiter)
         return (copyreg.__newobj__, (cls,), state, None, None)
 
+    # How CPython presents object's own dunders: slot
+    # wrappers, method descriptors, and the class-bound
+    # builtins.  Everything else _object_special_impl
+    # implements is a slot wrapper.
+    _OBJECT_BUILTIN_TYPE = frozenset((
+        "__new__", "__init_subclass__", "__subclasshook__"))
+    _OBJECT_METHOD_DESCRIPTOR = frozenset((
+        "__dir__", "__format__", "__sizeof__", "__getstate__",
+        "__reduce__", "__reduce_ex__"))
+
     def _object_special(self, name):
+        """object's dunder `name` in its unbound form, cached
+        so C.__init__ is object.__init__ like CPython, and
+        presented as the slot wrapper / method descriptor /
+        built-in method CPython answers."""
+        cache = getattr(self, "_object_special_cache", None)
+        if cache is None:
+            cache = self._object_special_cache = {}
+        if name in cache:
+            return cache[name]
         result = self._object_special_impl(name)
-        if result is not None:
-            # A builtin-like descriptor in CPython, not a
-            # function: inspect.isfunction must say False.
-            result._pyro_object_attr = True
-        return result
+        if result is None:
+            cache[name] = None
+            return None
+        if name in self._OBJECT_BUILTIN_TYPE:
+            wrapped = _BoundHostMethod(
+                result, OBJECT_CLASS, name, "object." + name,
+                kind="builtin-type")
+        elif name in self._OBJECT_METHOD_DESCRIPTOR:
+            wrapped = _SlotWrapper(
+                result, name, OBJECT_CLASS, "object",
+                kind="method-descriptor")
+        else:
+            wrapped = _SlotWrapper(
+                result, name, OBJECT_CLASS, "object",
+                kind="slot")
+        cache[name] = wrapped
+        return wrapped
+
+    def _bound_object_special(self, obj, name, special=None):
+        """object's dunder `name` bound to obj (an instance,
+        or a class for the class-bound builtins), presented
+        as CPython's method-wrapper / built-in method."""
+        if special is None:
+            special = self._object_special(name)
+        if name in self._OBJECT_BUILTIN_TYPE:
+            if name == "__new__":
+                return special
+            cls = obj if isinstance(obj, PyClass) else \
+                getattr(obj, "cls", OBJECT_CLASS)
+            return _BoundHostMethod(
+                special, cls, name,
+                cls.name + "." + name, kind="builtin-type")
+        if name in self._OBJECT_METHOD_DESCRIPTOR:
+            kind = "builtin"
+        else:
+            kind = "method-wrapper"
+        return _BoundHostMethod(
+            lambda *args, **kwargs: special(
+                obj, *args, **kwargs),
+            obj, name, "object." + name, kind=kind,
+            objclass=OBJECT_CLASS)
 
     def _object_special_impl(self, name):
         """object.__new__/__init__/__setattr__/... as plain callables."""
@@ -19681,6 +20482,19 @@ class Interpreter:
             return lambda self, *args, **kwargs: None
         if name == "__init_subclass__":
             return lambda *args, **kwargs: None
+        if name == "__subclasshook__":
+            return lambda subclass: NotImplemented
+        if name == "__dir__":
+            return lambda target: self._dir_names(target)
+        if name == "__format__":
+            def object_format(target, spec=""):
+                return _host_builtins.format(
+                    self.to_str(target), spec)
+            return object_format
+        if name == "__sizeof__":
+            return lambda target: 16
+        if name in ("__lt__", "__le__", "__gt__", "__ge__"):
+            return lambda target, other: NotImplemented
         if name == "__setattr__":
             return lambda obj, attr, value: self._set_attr_default(
                 obj, attr, value, None)
@@ -19710,7 +20524,7 @@ class Interpreter:
                                              set):
                             return self.container_repr(payload)
                         return str(payload)
-                    return "<%s object>" % obj.cls.name
+                    return _default_instance_repr(obj)
                 return str(obj)
             return object_str
         if name == "__repr__":
@@ -19722,7 +20536,7 @@ class Interpreter:
                                              set):
                             return self.container_repr(payload)
                         return repr(payload)
-                    return "<%s object>" % obj.cls.name
+                    return _default_instance_repr(obj)
                 return repr(obj)
             return object_repr
         if name == "__eq__":
@@ -19889,45 +20703,17 @@ class Interpreter:
         unbound for a class (C.__dir__(c)), like CPython's
         method descriptors.  _MISSING when name is not one.
         Used so dir()/getmembers() names are all readable."""
-        if name == "__subclasshook__":
-            result = lambda subclass: NotImplemented
-            result._pyro_object_attr = True
-            return result
-        if name == "__dir__":
-            if bound:
-                result = lambda: self._dir_names(obj)
-            else:
-                result = lambda target: self._dir_names(target)
-            result._pyro_object_attr = True
-            return result
-        if name == "__format__":
-            def object_format(target, spec=""):
-                return _host_builtins.format(
-                    self.to_str(target), spec)
-            result = (lambda spec="": object_format(obj, spec)) \
-                if bound else object_format
-            result._pyro_object_attr = True
-            return result
-        if name == "__sizeof__":
-            result = (lambda: 16) if bound else \
-                (lambda target: 16)
-            result._pyro_object_attr = True
-            return result
-        if name in ("__lt__", "__le__", "__gt__", "__ge__"):
-            result = (lambda other: NotImplemented) if bound \
-                else (lambda target, other: NotImplemented)
-            result._pyro_object_attr = True
-            return result
         special = self._object_special(name)
-        if special is not None:
-            if bound:
-                result = lambda *args, **kwargs: special(
-                    obj, *args, **kwargs)
-            else:
-                result = special
-            result._pyro_object_attr = True
-            return result
-        return _MISSING
+        if special is None:
+            return _MISSING
+        if bound:
+            return self._bound_object_special(obj, name, special)
+        if name in self._OBJECT_BUILTIN_TYPE and \
+                name != "__new__" and isinstance(obj, PyClass):
+            # C.__init_subclass__ / C.__subclasshook__ bind
+            # the class they were reached through.
+            return self._bound_object_special(obj, name, special)
+        return special
 
     def _tag_attr_error(self, exc, obj, name):
         # CPython records name/obj on AttributeError; the
@@ -20157,7 +20943,10 @@ class Interpreter:
                     return _set_traceback(_obj, tb)
                 except TypeError as exc:
                     raise _Raise(exc)
-            return with_traceback
+            return _BoundHostMethod(
+                with_traceback, obj, "with_traceback",
+                _operand_name(obj) + ".with_traceback",
+                kind="builtin")
         if obj is sys and name in (
                 "exception", "exc_info", "_getframe",
                 "_current_frames", "settrace", "gettrace",
@@ -20270,13 +21059,22 @@ class Interpreter:
                         "attribute %r"
                         % (origin.__name__, name), node)
                 self.error("AttributeError: %s" % name, node)
+        if name == "__class__":
+            presented = _presentation_type(obj)
+            if presented is not None:
+                return presented
         try:
             value = getattr(obj, name)
         except _Raise:
             raise
-        except AttributeError:
+        except AttributeError as exc:
+            if type(obj) in (weakref.ProxyType,
+                             weakref.CallableProxyType):
+                # The proxy forwarded the lookup; the
+                # referent's own message is CPython's.
+                self.error("AttributeError: %s" % exc, node)
             self.error("AttributeError: %r object has no attribute %r"
-                       % (type(obj).__name__, name), node)
+                       % (_operand_name(obj), name), node)
         except Exception as exc:
             self._note_raised(exc)
             raise _Raise(exc)
@@ -20692,14 +21490,17 @@ class Interpreter:
             if obj.cls._plain_host_base:
                 return self._wrap_plain_result(result)
             return result
-        method.__name__ = getattr(function, "__name__", name)
-        method.__qualname__ = getattr(
-            function, "__qualname__", method.__name__)
-        method.__module__ = getattr(function, "__module__",
-                                    method.__module__)
-        method._pyroboros_forward = True
-        method.__doc__ = getattr(function, "__doc__", None)
-        return method
+        return _BoundHostMethod(
+            method, obj,
+            getattr(function, "__name__", name),
+            getattr(function, "__qualname__", name),
+            kind="method",
+            module=getattr(function, "__module__", None),
+            doc=getattr(function, "__doc__", None),
+            func_attr=function,
+            rebind=lambda instance, _name=name,
+            _function=function: self._host_base_method(
+                instance, _name, _function))
 
     def _host_base_unbound(self, name, function):
         """The unbound form (Counter.copy(c), MC.copy(c)):
@@ -20745,7 +21546,78 @@ class Interpreter:
         unbound.__doc__ = getattr(function, "__doc__", None)
         return unbound
 
+    def _bound_classmethod_wrapper(self, call, cls, owner,
+                                   name, builtin=False,
+                                   func=None):
+        """A host classmethod bound to an interpreted class,
+        presented as CPython presents it: a plain Python
+        classmethod is a bound method of the class, a C
+        classmethod (dict.fromkeys) a built-in method of the
+        type object."""
+        return _BoundHostMethod(
+            call, cls, name,
+            owner.__qualname__ + "." + name,
+            kind="builtin-type" if builtin else "method",
+            module=None if builtin else owner.__module__,
+            doc=getattr(func, "__doc__", None),
+            func_attr=func)
+
     def _host_bound_attr(self, obj, owner, raw, name, node):
+        """_host_bound_attr_impl, with a callable result
+        presented as the bound/built-in method CPython
+        answers (MyList.append is a built-in method of the
+        MyList object, not of the list payload; a plain
+        Python host method is a bound method)."""
+        result = self._host_bound_attr_impl(
+            obj, owner, raw, name, node)
+        if not callable(result) or isinstance(
+                result, (_BoundHostMethod, PyFunction,
+                          _GeneratedMethod)):
+            return result
+        raw_type = type(raw).__name__
+        if isinstance(raw, types.FunctionType):
+            return _BoundHostMethod(
+                result, obj, name,
+                owner.__qualname__ + "." + name, kind="method",
+                module=owner.__module__,
+                doc=getattr(raw, "__doc__", None),
+                func_attr=raw,
+                rebind=lambda instance, _owner=owner, _raw=raw,
+                _name=name, _node=node:
+                self._host_bound_attr(
+                    instance, _owner, _raw, _name, _node))
+        if raw_type == "method_descriptor":
+            # A built-in method's __qualname__ names the
+            # subclass it was reached through
+            # (MyList.append, not list.append).
+            return _BoundHostMethod(
+                result, obj, name,
+                obj.cls.namespace.get(
+                    "__qualname__", obj.cls.name) + "." + name,
+                kind="builtin",
+                doc=getattr(raw, "__doc__", None))
+        if raw_type == "wrapper_descriptor":
+            return _BoundHostMethod(
+                result, obj, name,
+                owner.__qualname__ + "." + name,
+                kind="method-wrapper", objclass=owner,
+                doc=getattr(raw, "__doc__", None))
+        if isinstance(raw, classmethod):
+            return _BoundHostMethod(
+                result, obj.cls, name,
+                owner.__qualname__ + "." + name, kind="method",
+                module=owner.__module__,
+                doc=getattr(raw.__func__, "__doc__", None),
+                func_attr=raw.__func__)
+        if raw_type == "classmethod_descriptor":
+            return _BoundHostMethod(
+                result, obj.cls, name,
+                owner.__qualname__ + "." + name,
+                kind="builtin-type",
+                doc=getattr(raw, "__doc__", None))
+        return result
+
+    def _host_bound_attr_impl(self, obj, owner, raw, name, node):
         """Attribute `name` found on host class `owner` in the
         MRO of a payload instance, bound to the payload:
         list.append/MyStr.upper/int.real/... operate on the
@@ -21100,12 +21972,9 @@ class Interpreter:
                 def classmethod_call(*args, **kwargs):
                     return self._wrap_payload_result(
                         obj.cls, bound(*args, **kwargs))
-                classmethod_call.__name__ = name
-                classmethod_call.__qualname__ = \
-                    owner.__qualname__ + "." + name
-                classmethod_call.__module__ = owner.__module__
-                classmethod_call._pyroboros_forward = True
-                return classmethod_call
+                return self._bound_classmethod_wrapper(
+                    classmethod_call, obj.cls, owner, name,
+                    func=class_value.__func__)
         if class_value is not _MISSING and \
                 self._is_data_descriptor(class_value):
             get = self._descriptor_method(class_value, "__get__")
@@ -21157,7 +22026,10 @@ class Interpreter:
                     return _set_traceback(_obj, tb)
                 except TypeError as exc:
                     raise _Raise(exc)
-            return with_traceback
+            return _BoundHostMethod(
+                with_traceback, obj, "with_traceback",
+                _operand_name(obj) + ".with_traceback",
+                kind="builtin")
         if name == "add_note" and _is_exception_value(obj) \
                 and class_value is _MISSING:
             def add_note(note, _obj=obj):
@@ -21171,7 +22043,10 @@ class Interpreter:
                 else:
                     notes.append(note)
                 return None
-            return add_note
+            return _BoundHostMethod(
+                add_note, obj, "add_note",
+                _operand_name(obj) + ".add_note",
+                kind="builtin")
         if class_value is not _MISSING:
             if _is_host_base_function(obj.cls, class_value) and \
                     obj.host_value is not _MISSING:
@@ -21197,7 +22072,10 @@ class Interpreter:
             def exception_init(*a, **k):
                 obj.dict["args"] = tuple(a)
                 return None
-            return exception_init
+            return _BoundHostMethod(
+                exception_init, obj, "__init__",
+                "BaseException.__init__",
+                kind="method-wrapper")
         if name == "__weakref__" and \
                 self._has_weakref_descriptor(obj.cls):
             # The live weak reference to this instance, or
@@ -21286,13 +22164,9 @@ class Interpreter:
                     def classmethod_call(*args, **kwargs):
                         return self._wrap_payload_result(
                             obj, bound(*args, **kwargs))
-                    classmethod_call.__name__ = name
-                    classmethod_call.__qualname__ = \
-                        owner.__qualname__ + "." + name
-                    classmethod_call.__module__ = \
-                        owner.__module__
-                    classmethod_call._pyroboros_forward = True
-                    return classmethod_call
+                    return self._bound_classmethod_wrapper(
+                        classmethod_call, obj, owner, name,
+                        func=value.__func__)
             if isinstance(value, _Property):
                 return value
             if _is_host_base_function(obj, value):
@@ -21322,7 +22196,9 @@ class Interpreter:
                             cls_arg._host_base, list(args),
                             kwargs, node, cls_arg))
                     return instance
-                return host_new
+                return _BoundHostMethod(
+                    host_new, OBJECT_CLASS, "__new__",
+                    "object.__new__", kind="builtin-type")
             for owner in obj._host_base.__mro__:
                 if name not in owner.__dict__:
                     continue
@@ -21337,13 +22213,11 @@ class Interpreter:
                                          **kwargs):
                         return self._wrap_payload_result(
                             obj, _bound(*args, **kwargs))
-                    classmethod_call.__name__ = name
-                    classmethod_call.__qualname__ = \
-                        owner.__qualname__ + "." + name
-                    classmethod_call.__module__ = \
-                        owner.__module__
-                    classmethod_call._pyroboros_forward = True
-                    return classmethod_call
+                    return self._bound_classmethod_wrapper(
+                        classmethod_call, obj, owner, name,
+                        builtin=type(raw).__name__ ==
+                        "classmethod_descriptor",
+                        func=getattr(raw, "__func__", None))
                 if isinstance(raw, staticmethod):
                     return raw.__func__
                 if type(raw).__name__ in (
@@ -21363,12 +22237,21 @@ class Interpreter:
             return self._bind_for_class(meta_value, obj)
         if name in ("subgroup", "split", "derive") and \
                 obj.is_subclass_of(BASE_EXCEPTION_GROUP_CLASS):
-            return lambda self_, *a, **k: \
-                self._group_method(self_, name)(*a, **k)
+            return _SlotWrapper(
+                lambda self_, *a, **k:
+                self._group_method(self_, name)(*a, **k),
+                name, BASE_EXCEPTION_GROUP_CLASS,
+                "BaseExceptionGroup",
+                kind="method-descriptor")
         if name == "mro":
-            return lambda: list(obj._full_mro)
+            return _BoundHostMethod(
+                lambda: list(obj._full_mro), obj, "mro",
+                "type.mro", kind="builtin-type")
         if name == "__subclasses__":
-            return lambda: list(obj._subclasses)
+            return _BoundHostMethod(
+                lambda: list(obj._subclasses), obj,
+                "__subclasses__", "type.__subclasses__",
+                kind="builtin-type")
         if obj.metaclass is not None:
             meta_getattr = obj.metaclass.find("__getattr__")
             if meta_getattr is not _MISSING:
@@ -21443,7 +22326,8 @@ class Interpreter:
                     return value
             special = self._object_special(name)
             if special is not None:
-                return lambda *a, **k: special(instance, *a, **k)
+                return self._bound_object_special(
+                    instance, name, special)
             self.error("AttributeError: 'super' object has no attribute "
                        "%r" % name, node)
         if isinstance(instance, PyInstance):
@@ -21520,7 +22404,9 @@ class Interpreter:
                                 cls_arg._host_base, list(args),
                                 kwargs, node, cls_arg))
                         return created
-                    return host_new
+                    return _BoundHostMethod(
+                    host_new, OBJECT_CLASS, "__new__",
+                    "object.__new__", kind="builtin-type")
                 if instance.host_value is not _MISSING:
                     try:
                         return self._host_bound_attr(
@@ -21532,7 +22418,10 @@ class Interpreter:
                     def exception_init(*args, **kwargs):
                         instance.dict["args"] = tuple(args)
                         return None
-                    return exception_init
+                    return _BoundHostMethod(
+                exception_init, obj, "__init__",
+                "BaseException.__init__",
+                kind="method-wrapper")
                 if isinstance(raw, (classmethod, staticmethod)) or \
                         type(raw).__name__ == \
                         "classmethod_descriptor":
@@ -21546,7 +22435,8 @@ class Interpreter:
                 return raw
             special = self._object_special(name)
             if special is not None:
-                return lambda *a, **k: special(instance, *a, **k)
+                return self._bound_object_special(
+                    instance, name, special)
             self.error("AttributeError: 'super' object has no "
                        "attribute %r" % name, node)
         if isinstance(instance, PyClass) and \
@@ -21636,7 +22526,9 @@ class Interpreter:
                                         list(a), k, node,
                                         cls_arg))
                             return created
-                        return host_new
+                        return _BoundHostMethod(
+                    host_new, OBJECT_CLASS, "__new__",
+                    "object.__new__", kind="builtin-type")
                     host_value = getattr(base, name)
 
                     def host_method(*a, _name=name, _value=host_value,
@@ -21651,7 +22543,8 @@ class Interpreter:
         special = self._object_special(name)
         if special is not None:
             if isinstance(instance, PyInstance):
-                return lambda *a, **k: special(instance, *a, **k)
+                return self._bound_object_special(
+                    instance, name, special)
             return special
         self.error("AttributeError: 'super' object has no attribute %r"
                    % name, node)
@@ -22464,6 +23357,20 @@ class Interpreter:
             active.discard(id(payload))
 
     def to_str(self, value):
+        if type(value) in (weakref.ProxyType,
+                           weakref.CallableProxyType):
+            # str(proxy) forwards to the referent (with the
+            # referent's own identity in a default repr).
+            entry = _PROXY_REFERENTS.get(id(value))
+            if entry is not None:
+                referent = entry[0]() if entry[0] else None
+                if referent is None:
+                    error = ReferenceError(
+                        "weakly-referenced object no longer "
+                        "exists")
+                    self._note_raised(error)
+                    raise _Raise(error)
+                return self.to_str(referent)
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__str__")
             if method is not None:
@@ -22523,7 +23430,7 @@ class Interpreter:
                 args = value.dict["args"]
                 return self.to_str(args[0]) if len(args) == 1 \
                     else self.container_repr(args)
-            return "<%s object>" % value.cls.name
+            return _default_instance_repr(value)
         if isinstance(value, PyClass):
             return repr(value)
         if isinstance(value, PyFunction):
@@ -22539,6 +23446,12 @@ class Interpreter:
         return str(value)
 
     def to_repr(self, value):
+        if type(value) in (weakref.ProxyType,
+                           weakref.CallableProxyType):
+            # repr(proxy) is the weakproxy form, not the
+            # referent's repr (str(proxy) forwards, repr
+            # does not), like CPython.
+            return _proxy_repr(value)
         if isinstance(value, PyInstance):
             method = value.cls.lookup("__repr__")
             if method is not None:
@@ -22593,7 +23506,7 @@ class Interpreter:
                     return self._defaultdict_text(
                         payload, value.cls.name)
                 return _payload_text(value, repr(payload))
-            return "<%s object>" % value.cls.name
+            return _default_instance_repr(value)
         if type(value) in (list, tuple, dict, set, frozenset):
             return self.container_repr(value)
         if isinstance(value, collections.defaultdict):
@@ -24203,8 +25116,9 @@ class Interpreter:
         def proxy(obj, callback=None):
             _check_weakrefable(obj)
             if callback is None:
-                return weakref.proxy(obj)
-            return weakref.proxy(obj, callback)
+                return _register_proxy(weakref.proxy(obj), obj)
+            return _register_proxy(
+                weakref.proxy(obj, callback), obj)
 
         def getweakrefcount(obj):
             return weakref.getweakrefcount(obj)
@@ -24221,6 +25135,7 @@ class Interpreter:
         env.vars["__name__"] = dotted
         env.vars["ref"] = _WeakRef
         env.vars["ReferenceType"] = _WeakRef
+        env.vars["WeakMethod"] = _WeakMethod
         env.vars["proxy"] = proxy
         env.vars["getweakrefcount"] = getweakrefcount
         env.vars["getweakrefs"] = getweakrefs
@@ -26256,13 +27171,39 @@ class Interpreter:
                 mss.numerator, mss.denominator)
 
         def to_float(value):
-            # float(value) the way interpreted code sees it:
-            # a Decimal/int/float/Fraction subclass payload
-            # converts, __float__ counts, and the error names
-            # the interpreted class.
+            # math.fsum's conversion, which is what CPython's
+            # fmean/geometric_mean apply to each data point:
+            # real numbers (int/float/Decimal/Fraction, a
+            # subclass payload, __float__/__index__) convert,
+            # anything else is "must be real number, not X"
+            # naming the interpreted class, not float()'s
+            # message.
             if isinstance(value, PyInstance):
-                return interp.builtins["float"](value)
-            return float(value)
+                payload = _payload(value)
+                if isinstance(payload, (int, float)) or \
+                        type(payload).__name__ in (
+                            "Decimal", "Fraction"):
+                    return float(payload)
+                if value.cls.find("__float__") is not _MISSING \
+                        or value.cls.find("__index__") \
+                        is not _MISSING:
+                    return interp.builtins["float"](value)
+                raise _Raise(TypeError(
+                    "must be real number, not %s"
+                    % value.cls.name))
+            if isinstance(value, (int, float)) or (
+                    type(value).__name__ in (
+                        "Decimal", "Fraction")
+                    and type(value).__module__ in (
+                        "decimal", "fractions")):
+                return float(value)
+            if any("__float__" in klass.__dict__
+                   or "__index__" in klass.__dict__
+                   for klass in type(value).__mro__):
+                return float(value)
+            raise _Raise(TypeError(
+                "must be real number, not %s"
+                % type(value).__name__))
 
         def fmean(data, weights=None):
             """Convert data to floats and compute the
@@ -30260,7 +31201,9 @@ class Interpreter:
                     and obj.bound_self is not None) or \
                 isinstance(obj, (_BoundClassMethod,
                                  _BoundGeneratedMethod,
-                                 types.MethodType))
+                                 types.MethodType)) or \
+                (isinstance(obj, _BoundHostMethod)
+                 and obj._kind == "method")
 
         def isclass(obj):
             if isinstance(obj, PyClass) or \
@@ -30274,8 +31217,8 @@ class Interpreter:
             return isinstance(obj, (PyModule, types.ModuleType))
 
         def isbuiltin(obj):
-            if getattr(obj, "_pyro_object_attr", False):
-                return True
+            if isinstance(obj, _BoundHostMethod):
+                return obj._kind in ("builtin", "builtin-type")
             builtin = host_builtin(obj)
             if builtin is not None:
                 return host.isbuiltin(builtin)
@@ -30286,6 +31229,8 @@ class Interpreter:
         def isroutine(obj):
             return isfunction(obj) or ismethod(obj) or \
                 isbuiltin(obj) or \
+                isinstance(obj, (_BoundHostMethod, _SlotWrapper,
+                                 _HostUnboundMethod)) or \
                 (not is_interpreted(obj) and host.isroutine(obj))
 
         def _function_kind(obj):
@@ -35125,6 +36070,15 @@ class _BoundClassMethod:
         return _host_call(self.interp.call_value, self.func,
                           [self.cls] + list(args), kwargs, None)
 
+    def __eq__(self, other):
+        if not isinstance(other, _BoundClassMethod):
+            return NotImplemented
+        return self.func is other.func and \
+            self.cls is other.cls
+
+    def __hash__(self):
+        return hash((id(self.func), id(self.cls)))
+
     def __repr__(self):
         return "<bound method %s of %r>" % (
             self.__qualname__, self.cls)
@@ -35407,6 +36361,12 @@ def make_builtins(interp):
             namespace.setdefault("__qualname__", value)
             return interp.make_class(value, list(bases or []),
                                      namespace, None, kwargs, None)
+        if type(value) in (weakref.ProxyType,
+                           weakref.CallableProxyType):
+            # A weak proxy forwards __class__ to its
+            # referent, but type() answers the proxy type,
+            # like CPython (even once the referent is gone).
+            return _proxy_presentation_type(value)
         if _is_union_type(value):
             return _host_typing._UnionGenericAlias \
                 if _union_is_typing_style(value) else types.UnionType
@@ -35424,6 +36384,9 @@ def make_builtins(interp):
             return _host_typing._GenericAlias \
                 if isinstance(value.__origin__, PyClass) \
                 else types.GenericAlias
+        presented = _presentation_type(value)
+        if presented is not None:
+            return presented
         if isinstance(value, PyInstance):
             return value.cls
         if isinstance(value, PyClass):
@@ -35436,11 +36399,6 @@ def make_builtins(interp):
         if isinstance(value, PyFunction):
             return types.MethodType if value.bound_self is not None \
                 else types.FunctionType
-        if isinstance(value, (_BoundClassMethod,
-                              _BoundGeneratedMethod)):
-            return types.MethodType
-        if isinstance(value, _GeneratedMethod):
-            return types.FunctionType
         if isinstance(value, PyModule):
             return types.ModuleType
         if isinstance(value, _Property):
@@ -35470,6 +36428,11 @@ def make_builtins(interp):
     def _isinstance(value, cls):
         if isinstance(cls, tuple):
             return any(_isinstance(value, c) for c in cls)
+        if cls in (weakref.ProxyType,
+                   weakref.CallableProxyType):
+            return type(value) in (weakref.ProxyType,
+                                   weakref.CallableProxyType) \
+                and _proxy_presentation_type(value) is cls
         if _is_union_type(cls) or _is_typing_union(cls):
             # Members are checked in order, so a match before a
             # parameterized generic wins, like CPython.  The
@@ -35598,7 +36561,15 @@ def make_builtins(interp):
                     and value.bound_self is not None) or \
                 isinstance(value, (_BoundClassMethod,
                                    _BoundGeneratedMethod,
-                                   types.MethodType))
+                                   types.MethodType)) or \
+                (isinstance(value, _BoundHostMethod)
+                 and value._kind == "method")
+        if cls in (types.BuiltinMethodType,
+                   types.MethodWrapperType,
+                   types.WrapperDescriptorType,
+                   types.MethodDescriptorType):
+            return _presentation_type(value) is cls or \
+                isinstance(value, cls)
         if cls is types.ModuleType:
             return isinstance(value, (PyModule, types.ModuleType))
         if cls is _host_builtins.property:
@@ -35865,6 +36836,10 @@ def make_builtins(interp):
         return interp._dir_names(args[0])
 
     def _callable(value):
+        if type(value) in (weakref.ProxyType,
+                           weakref.CallableProxyType):
+            return _proxy_presentation_type(value) is \
+                weakref.CallableProxyType
         if isinstance(value, (PyFunction, PyClass)):
             return True
         if isinstance(value, PyInstance):

@@ -11080,6 +11080,273 @@ m2.configure_mock(**{'method.return_value': 3})
 print(m2.method())
 print(mock.call(1, x=2), mock.ANY == 5)
 """,
+    """
+import re, types
+def norm(text):
+    return re.sub(r'0x[0-9a-f]+', '0xADDR', text)
+class C:
+    def m(self, x=1):
+        return x
+    def __repr__(self):
+        return 'C()'
+c = C()
+print(norm(repr(c.m)), norm(repr(C.m)))
+print(c.m == c.m, hash(c.m) == hash(c.m), c.m == C().m)
+print(type(c.m) is types.MethodType, type(C.m) is types.FunctionType)
+print(c.m.__self__ is c, c.m.__func__ is C.m, c.m.__name__,
+      c.m.__qualname__)
+import inspect
+print(inspect.ismethod(c.m), inspect.isfunction(C.m),
+      inspect.isroutine(c.m), inspect.isbuiltin(c.m))
+""",
+    """
+import re
+from dataclasses import dataclass
+def norm(text):
+    return re.sub(r'0x[0-9a-f]+', '0xADDR', text)
+class C:
+    @classmethod
+    def cm(cls):
+        return cls.__name__
+    @staticmethod
+    def sm():
+        return 'sm'
+    def __repr__(self):
+        return 'C()'
+c = C()
+print(norm(repr(c.cm)), norm(repr(C.cm)), c.cm == C.cm,
+      hash(c.cm) == hash(C.cm))
+print(norm(repr(c.sm)), norm(repr(C.sm)), c.sm is C.sm)
+@dataclass
+class Point:
+    x: int = 0
+    y: int = 0
+p = Point(1, 2)
+print(norm(repr(p.__repr__)), p.__repr__ == p.__repr__)
+""",
+    """
+import re, types, inspect
+from collections import Counter
+def norm(text):
+    return re.sub(r'0x[0-9a-f]+', '0xADDR', text)
+class MyList(list):
+    pass
+class MyDict(dict):
+    pass
+ml = MyList([1])
+mc = Counter('aab')
+print(norm(repr(ml.append)), ml.append.__qualname__,
+      ml.append.__self__ is ml)
+print(norm(repr(mc.most_common)), mc.most_common.__qualname__)
+print(norm(repr(ml.__len__)), norm(repr(ml.__getitem__)))
+print(type(ml.append) is types.BuiltinMethodType,
+      type(ml.__len__) is types.MethodWrapperType,
+      type(mc.most_common) is types.MethodType)
+print(norm(repr(MyDict.fromkeys)), norm(repr(object.__init__)),
+      norm(repr(MyList.__init__)))
+print(norm(repr(object.__dir__)), norm(repr(ml.__dir__)),
+      norm(repr(MyList.mro)))
+print(inspect.isbuiltin(ml.append), inspect.ismethod(mc.most_common),
+      inspect.isroutine(ml.__len__))
+""",
+    """
+import re, weakref, gc
+def norm(text):
+    return re.sub(r'0x[0-9a-f]+', '0xADDR', text)
+class C:
+    def m(self):
+        return 42
+c = C()
+wm = weakref.WeakMethod(c.m)
+print(wm() == c.m, wm()(), norm(repr(wm)))
+print(weakref.WeakMethod(c.m) == wm,
+      hash(weakref.WeakMethod(c.m)) == hash(wm))
+print(weakref.getweakrefcount(c) >= 1)
+events = []
+wm2 = weakref.WeakMethod(c.m, lambda ref: events.append('dead'))
+saved_hash = hash(wm)
+del c
+gc.collect()
+print(wm(), wm2(), events, hash(wm) == saved_hash, wm == wm)
+print(norm(repr(wm)))
+""",
+    """
+import weakref
+class C:
+    def m(self):
+        return 1
+    @classmethod
+    def cm(cls):
+        return cls.__name__
+def fn():
+    pass
+for bad in (fn, C.m, [].append, C()):
+    try:
+        weakref.WeakMethod(bad)
+    except TypeError as e:
+        print('TypeError', e)
+wm = weakref.WeakMethod(C().cm)
+print(wm()(), wm() == C.cm)
+from collections import Counter
+mc = Counter('ab')
+wm2 = weakref.WeakMethod(mc.most_common)
+print(wm2() == mc.most_common, wm2()(1))
+print(issubclass(weakref.WeakMethod, weakref.ref))
+""",
+    """
+import re, weakref, gc
+def norm(text):
+    return re.sub(r'0x[0-9a-f]+', '0xADDR', text)
+class E:
+    x = 5
+    def m(self):
+        return self.x
+    def __str__(self):
+        return 'str-E'
+e = E()
+p = weakref.proxy(e)
+print(p.x, p.m(), norm(repr(p)), str(p), type(p).__name__)
+print(isinstance(p, E), isinstance(p, weakref.ProxyType),
+      callable(p))
+del e
+gc.collect()
+print(norm(repr(p)), type(p).__name__, callable(p))
+try:
+    p.x
+except ReferenceError as err:
+    print('ReferenceError', err)
+""",
+    """
+import weakref, gc
+class A:
+    def __call__(self):
+        return 'called'
+    def __hash__(self):
+        return 7
+a = A()
+p = weakref.proxy(a)
+print(p(), type(p).__name__, callable(p),
+      isinstance(p, weakref.CallableProxyType))
+try:
+    hash(p)
+except TypeError as e:
+    print('TypeError', e)
+class MyList(list):
+    pass
+ml = MyList([1, 2])
+pl = weakref.proxy(ml)
+print(len(pl), pl[0], list(pl), type(pl).__name__)
+try:
+    pl()
+except TypeError as e:
+    print('TypeError', e)
+del a
+gc.collect()
+print(type(p).__name__, callable(p))
+""",
+    """
+import statistics
+class Num:
+    def __init__(self, v):
+        self.v = v
+    def __lt__(self, other):
+        return self.v < other.v
+    def __add__(self, other):
+        return Num(self.v + other.v)
+    def __truediv__(self, other):
+        return self.v / other
+    def __repr__(self):
+        return 'Num(%r)' % self.v
+data = [Num(3), Num(1), Num(2)]
+print(statistics.median(data), statistics.median_low(data),
+      statistics.median_high(data))
+print(statistics.mode([Num(1), Num(1), Num(2)]))
+class Weird:
+    pass
+for func in (statistics.median, statistics.quantiles):
+    try:
+        func([Weird(), Weird()])
+    except TypeError as e:
+        print(func.__name__, 'TypeError', e)
+print(statistics.median([1, 2, 3]), statistics.quantiles([1, 2, 3, 4]))
+""",
+    """
+import statistics
+class Num:
+    pass
+class Floaty:
+    def __float__(self):
+        return 2.5
+for func in (statistics.fmean, statistics.geometric_mean):
+    try:
+        func([Num()])
+    except TypeError as e:
+        print(func.__name__, 'TypeError', e)
+    try:
+        func(['x'])
+    except TypeError as e:
+        print(func.__name__, 'TypeError', e)
+print(statistics.fmean([Floaty(), 1.5]),
+      statistics.geometric_mean([4, 9]))
+class MyFloat(float):
+    pass
+print(statistics.fmean([MyFloat(2), 4]),
+      statistics.median([MyFloat(3), MyFloat(1)]))
+""",
+    """
+class Num:
+    pass
+n = Num()
+try:
+    n += 1
+except TypeError as e:
+    print('TypeError', e)
+try:
+    n ** 2
+except TypeError as e:
+    print('TypeError', e)
+try:
+    divmod(n, 2)
+except TypeError as e:
+    print('TypeError', e)
+class Base:
+    def __add__(self, other):
+        return 'base add'
+class Sub(Base):
+    def __radd__(self, other):
+        return 'sub radd'
+print(Base() + Sub(), Sub() + Base())
+calls = []
+class Declines:
+    def __add__(self, other):
+        calls.append('add')
+        return NotImplemented
+    def __radd__(self, other):
+        calls.append('radd')
+        return NotImplemented
+try:
+    Declines() + Declines()
+except TypeError as e:
+    print('TypeError', e, calls)
+""",
+    """
+class Cmp:
+    def __init__(self, result):
+        self.result = result
+    def __lt__(self, other):
+        return self.result
+    def __eq__(self, other):
+        return self.result
+print(Cmp('yes') < 1, Cmp(0) < 1, Cmp('eq') == 1)
+print(Cmp('a') < 1 < 2, Cmp('') < 1 < 2, 1 < 2 < 3)
+class Ne:
+    def __eq__(self, other):
+        return NotImplemented
+print(Ne() != Ne(), Ne() == Ne())
+class Plain:
+    pass
+print(Plain() == Plain(), Plain() != Plain())
+""",
 ]
 
 
