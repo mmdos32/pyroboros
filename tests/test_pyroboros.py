@@ -11347,6 +11347,311 @@ class Plain:
     pass
 print(Plain() == Plain(), Plain() != Plain())
 """,
+    # generator/coroutine/async-generator introspection (v0.54)
+    """
+def inner():
+    yield 1
+    yield 2
+    return 9
+def outer():
+    result = yield from inner()
+    yield result
+g = outer()
+print(g.gi_yieldfrom)
+print(next(g), type(g.gi_yieldfrom).__name__,
+      g.gi_yieldfrom.gi_code.co_name, g.gi_yieldfrom.__qualname__)
+print(next(g), g.gi_yieldfrom is not None)
+print(next(g), g.gi_yieldfrom)
+class It:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        if getattr(self, 'n', 0):
+            raise StopIteration(5)
+        self.n = 1
+        return 7
+it = It()
+def outer2():
+    yield from it
+g2 = outer2()
+print(next(g2), g2.gi_yieldfrom is it)
+g2.close()
+print(g2.gi_yieldfrom)
+def outer3():
+    yield from [10, 20]
+g3 = outer3()
+print(next(g3), type(g3.gi_yieldfrom).__name__)
+print(list(g3), g3.gi_yieldfrom)
+""",
+    """
+import types, asyncio
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+g, c, ag = gen(), coro(), agen()
+for obj in (g, c, ag):
+    print(type(obj).__name__, type(obj).__module__,
+          obj.__class__.__name__, obj.__name__, obj.__qualname__,
+          repr(obj).split(' at ')[0])
+print(isinstance(g, types.GeneratorType),
+      isinstance(c, types.CoroutineType),
+      isinstance(ag, types.AsyncGeneratorType),
+      type(g) is types.GeneratorType,
+      type(c) is types.CoroutineType,
+      type(ag) is types.AsyncGeneratorType)
+print(dir(g))
+print(dir(c))
+print(dir(ag))
+ge = (x for x in [1])
+print(type(ge).__name__, ge.__name__, ge.__qualname__,
+      repr(ge).split(' at ')[0])
+def outer():
+    def inner_gen():
+        yield 1
+    async def inner_coro():
+        return 1
+    return inner_gen(), inner_coro()
+ig, ic = outer()
+print(ig.__name__, ig.__qualname__, ic.__name__, ic.__qualname__,
+      repr(ig).split(' at ')[0])
+ic.close()
+c.close()
+asyncio.run(ag.aclose())
+""",
+    """
+import asyncio
+def gen():
+    yield 1
+async def coro():
+    await asyncio.sleep(0)
+    return 1
+async def agen():
+    yield 1
+g, c, ag = gen(), coro(), agen()
+print(g.gi_suspended, g.gi_running, c.cr_suspended, c.cr_origin,
+      ag.ag_suspended, ag.ag_running)
+print(next(g), g.gi_suspended, g.gi_running)
+g.close()
+print(g.gi_suspended)
+print(c.send(None), c.cr_suspended, c.cr_running)
+try:
+    c.send(None)
+except StopIteration as e:
+    print('done', e.value, c.cr_suspended)
+step = ag.__anext__()
+try:
+    step.send(None)
+except StopIteration as e:
+    print('item', e.value, ag.ag_suspended, ag.ag_running)
+asyncio.run(ag.aclose())
+print(ag.ag_suspended)
+holder = {}
+def inner():
+    print('inside', holder['g'].gi_running,
+          holder['g'].gi_suspended,
+          holder['g'].gi_yieldfrom is not None)
+    yield 1
+def outer():
+    yield from inner()
+holder['g'] = outer()
+print(next(holder['g']))
+""",
+    """
+import asyncio, sys
+async def leaf():
+    await asyncio.sleep(0)
+    return 3
+async def mid(coro):
+    return await coro
+leaf_coro = leaf()
+c = mid(leaf_coro)
+print(c.cr_await)
+print(c.send(None), c.cr_await is leaf_coro,
+      type(c.cr_await).__name__)
+for i in range(5):
+    try:
+        c.send(None)
+    except StopIteration as e:
+        print('done', e.value, c.cr_await, leaf_coro.cr_await)
+        break
+class Aw:
+    def __await__(self):
+        yield 'waiting'
+        return 42
+async def useaw(a):
+    return await a
+c2 = useaw(Aw())
+print(c2.send(None), type(c2.cr_await).__name__,
+      c2.cr_await.__qualname__)
+try:
+    c2.send(None)
+except StopIteration as e:
+    print('done', e.value, c2.cr_await)
+sys.set_coroutine_origin_tracking_depth(3)
+def make():
+    return leaf()
+c3 = make()
+print(c3.cr_origin[:2])
+c3.close()
+sys.set_coroutine_origin_tracking_depth(0)
+c4 = make()
+print(c4.cr_origin)
+c4.close()
+""",
+    """
+import asyncio
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+for obj in (gen(), coro(), agen()):
+    for attr, value in (('__name__', 5), ('__qualname__', None),
+                        ('__class__', int), ('custom', 1)):
+        try:
+            setattr(obj, attr, value)
+            print(type(obj).__name__, attr, 'ok')
+        except Exception as e:
+            print(type(obj).__name__, attr, type(e).__name__, e)
+    for attr in ('__name__', 'custom'):
+        try:
+            delattr(obj, attr)
+            print(type(obj).__name__, 'del', attr, 'ok')
+        except Exception as e:
+            print(type(obj).__name__, 'del', attr,
+                  type(e).__name__, e)
+    obj.__name__ = 'renamed'
+    obj.__qualname__ = 'renamed.qual'
+    print(obj.__name__, obj.__qualname__,
+          repr(obj).split(' at ')[0])
+g, c, ag = gen(), coro(), agen()
+for obj, attr in ((g, 'gi_frame'), (g, 'gi_yieldfrom'),
+                  (g, 'send'), (c, 'cr_await'), (c, 'close'),
+                  (ag, 'ag_frame'), (ag, 'asend')):
+    try:
+        setattr(obj, attr, None)
+    except Exception as e:
+        print(type(obj).__name__, attr, type(e).__name__, e)
+g.close()
+c.close()
+asyncio.run(ag.aclose())
+""",
+    """
+import asyncio, copy, pickle, weakref
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+for obj in (gen(), coro(), agen()):
+    print(type(obj).__name__, obj.__getstate__(),
+          weakref.ref(obj)() is obj, obj.__doc__)
+    for func in (copy.copy, pickle.dumps):
+        try:
+            func(obj)
+        except TypeError as e:
+            print(func.__name__, e)
+    try:
+        obj.__reduce_ex__(4)
+    except TypeError as e:
+        print('reduce_ex', e)
+ag = agen()
+for label, step in (('anext', ag.__anext__()),
+                    ('asend', ag.asend(None)),
+                    ('athrow', ag.athrow(ValueError)),
+                    ('aclose', ag.aclose())):
+    print(label, type(step).__name__, type(step).__module__,
+          repr(step).split(' at ')[0],
+          isinstance(step, type(step)), dir(step))
+    step.close()
+asyncio.run(ag.aclose())
+""",
+    """
+import types, asyncio
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+g, c, ag = gen(), coro(), agen()
+for obj in (g, c, ag):
+    try:
+        obj + 1
+    except TypeError as e:
+        print(e)
+    try:
+        len(obj)
+    except TypeError as e:
+        print(e)
+    try:
+        obj.nonexistent_attr_xyz
+    except AttributeError as e:
+        print(e)
+    try:
+        obj._executor
+    except AttributeError as e:
+        print(e)
+match g:
+    case types.GeneratorType():
+        print('match gen')
+    case _:
+        print('no match')
+match c:
+    case types.CoroutineType():
+        print('match coro')
+    case _:
+        print('no match')
+print(type(g.send).__name__, repr(g.send).split(' of ')[0],
+      type(g.__dir__).__name__, type(g.__repr__).__name__,
+      type(ag.__anext__).__name__, type(ag.aclose).__name__)
+print(g.__dir__() == dir(g), g.send == g.send, hash(g.send) == hash(g.send))
+g.close()
+c.close()
+asyncio.run(ag.aclose())
+""",
+    """
+def delegate():
+    try:
+        yield 'ready'
+    except ValueError:
+        yield 'caught'
+    return 'ret'
+def outer():
+    result = yield from delegate()
+    yield result
+g = outer()
+print(next(g), g.gi_yieldfrom.__qualname__)
+print(g.throw(ValueError), g.gi_yieldfrom is not None)
+print(next(g), g.gi_yieldfrom)
+closed = []
+class Closable:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return 'item'
+    def close(self):
+        closed.append(True)
+def outer2():
+    yield from Closable()
+g2 = outer2()
+print(next(g2), type(g2.gi_yieldfrom).__name__)
+g2.close()
+print(closed, g2.gi_yieldfrom)
+def echo():
+    received = yield 'first'
+    yield received
+def outer3():
+    yield from echo()
+g3 = outer3()
+print(next(g3), g3.send('sent'), g3.gi_yieldfrom.__qualname__)
+""",
+
 ]
 
 

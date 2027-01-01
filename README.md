@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.53.0
+## What works in v0.54.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1048,6 +1048,30 @@ python3 pyroboros.py examples/demo.py
   expected-exception matching; `DebugRunner` raises
   `DocTestFailure`/`UnexpectedException` like CPython.
 
+- Generator/coroutine/async-generator introspection like
+  CPython: `gi_yieldfrom` names the `yield from`
+  sub-iterator while suspended in it (and is `None` while
+  it runs), `cr_await`/`ag_await` name the awaited object
+  once suspended on it, `gi_suspended`/`cr_suspended`/
+  `ag_suspended` and the `*_running` flags track the
+  body, `cr_origin` records the creation stack when
+  coroutine origin tracking is on
+  (`sys.set_coroutine_origin_tracking_depth()`, including
+  a debug event loop), and the objects themselves present
+  as CPython's: `type()`/`__class__`/`isinstance()` answer
+  `types.GeneratorType`/`CoroutineType`/
+  `AsyncGeneratorType` (an async generator's step
+  awaitables are `async_generator_asend`/
+  `async_generator_athrow`), `__name__`/`__qualname__`
+  (writable, validated), `<generator object name at ...>`
+  reprs, exact `dir()` lists with the interpreter's own
+  fields hidden, read-only `gi_*`/`cr_*`/`ag_*` attributes
+  and methods with CPython's error messages, no arbitrary
+  attributes, `__getstate__()` is `None` and
+  `__reduce__`/`__reduce_ex__` refuse to pickle, and
+  error messages and `match` class patterns name the real
+  types.
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1072,8 +1096,8 @@ python3 pyroboros.py examples/demo.py
   bytecode (`co_code` is empty and `co_consts` is not
   constant-folded), `compile()` with `PyCF_ONLY_AST` or an
   AST source is not supported, the default `breakpoint()`
-  hook enters the host debugger, `gi_yieldfrom`
-  is always `None`, and a custom exception class instance
+  hook enters the host debugger, and a custom exception
+  class instance
   crossing host library code is not caught by a host
   `except` naming that class -- host exception types are,
   an ElementTree element's `text`/`tail`/`tag` assigned a
@@ -1095,7 +1119,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-541 differential tests: every snippet must print exactly what CPython
+549 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

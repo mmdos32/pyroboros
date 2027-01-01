@@ -27,7 +27,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.53.0"
+VERSION = "0.54.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -5321,9 +5321,19 @@ class _ThreadGenerator:
     does its own conversion with its own label.
     """
 
-    def __init__(self, executor, kind="generator"):
+    def __init__(self, executor, kind="generator", name=None,
+                 qualname=None):
         self._executor = executor
         self._kind = kind
+        # __name__/__qualname__ of the generator function (or
+        # <genexpr>), like CPython; both writable there too.
+        self.__name__ = name if name is not None else "<genexpr>"
+        self.__qualname__ = qualname if qualname is not None \
+            else self.__name__
+        # The sub-iterator of a `yield from` in progress
+        # (gi_yieldfrom), set by Interpreter.yield_from on
+        # this thread while the body is parked inside it.
+        self._yieldfrom = None
         self._to_generator = queue.Queue()
         self._to_caller = queue.Queue()
         self._started = False
@@ -5342,6 +5352,12 @@ class _ThreadGenerator:
         # a settrace/setprofile inside the body sticks.
         self._lent_hook = (None, None)
         self._body_hook = None
+        # Coroutine origin tracking depth, lent the same way:
+        # a debug event loop raises it in its own thread
+        # while it drives a coroutine, and a coroutine the
+        # body creates must record its cr_origin then.
+        self._lent_origin_depth = None
+        self._body_origin_depth = None
 
     @property
     def gi_frame(self):
@@ -5357,6 +5373,12 @@ class _ThreadGenerator:
 
     @property
     def gi_yieldfrom(self):
+        # Only while suspended in the yield from: while the
+        # sub-iterator is running (this frame executing),
+        # CPython reports None.
+        if self._frame_record is not None and \
+                self._frame_record.state == "parked":
+            return self._yieldfrom
         return None
 
     @property
@@ -5364,6 +5386,21 @@ class _ThreadGenerator:
         return bool(self._started and not self._finished
                     and self._frame_record is not None
                     and self._frame_record.state == "executing")
+
+    @property
+    def gi_suspended(self):
+        return bool(self._started and not self._finished
+                    and self._frame_record is not None
+                    and self._frame_record.state == "parked")
+
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle 'generator' object")
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError("cannot pickle 'generator' object")
 
     def _capture_loop(self):
         # The body runs on its own thread, but asyncio calls made
@@ -5376,10 +5413,21 @@ class _ThreadGenerator:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             pass
+        try:
+            self._lent_origin_depth = \
+                sys.get_coroutine_origin_tracking_depth()
+        except Exception:
+            self._lent_origin_depth = None
 
     def _lend_loop(self):
         if self._loop is not None:
             asyncio._set_running_loop(self._loop)
+        if self._lent_origin_depth is not None:
+            try:
+                sys.set_coroutine_origin_tracking_depth(
+                    self._lent_origin_depth)
+            except Exception:
+                pass
 
     def _capture_exc_base(self):
         """Snapshot the resumer's handled-exception stack.  A
@@ -5415,6 +5463,11 @@ class _ThreadGenerator:
         if self.interp is not None:
             self._body_hook = (self.interp._trace_func_now(),
                                self.interp._profile_func_now())
+        try:
+            self._body_origin_depth = \
+                sys.get_coroutine_origin_tracking_depth()
+        except Exception:
+            self._body_origin_depth = None
 
     def _adopt_body_hook(self):
         """Resumer thread, after a segment: a settrace/
@@ -5425,6 +5478,13 @@ class _ThreadGenerator:
             tls.hook_init = True
             tls.trace_func, tls.profile_func = self._body_hook
             self._body_hook = None
+        if self._body_origin_depth is not None:
+            try:
+                sys.set_coroutine_origin_tracking_depth(
+                    self._body_origin_depth)
+            except Exception:
+                pass
+            self._body_origin_depth = None
 
     def _apply_exc_base(self, base):
         """Body thread: swap the lent base under the body's own
@@ -5674,7 +5734,8 @@ class _ThreadGenerator:
         self._finished = True
 
     def __repr__(self):
-        return "<generator>"
+        return "<generator object %s at %#x>" % (
+            self.__qualname__, id(self))
 
 
 class _AwaitRequest:
@@ -5788,6 +5849,10 @@ class _AsyncDriver:
         self._gen = _ThreadGenerator(executor, kind=None)
         self._gen.interp = interp
         self._pending = None
+        # True while the awaited object is being driven:
+        # the awaiter counts as running then, and its
+        # cr_await/ag_await is None, like CPython.
+        self._driving = False
         self.finished = False
 
     def _pep479(self, value):
@@ -5827,6 +5892,7 @@ class _AsyncDriver:
         inner_value = None
         inner_frames = None
         while True:
+            self._driving = False
             if self._pending is not None:
                 pending = self._pending
                 # An awaited coroutine's frame chains back to
@@ -5849,12 +5915,14 @@ class _AsyncDriver:
                 # its locals must not retain the awaited object
                 # (async-generator finalizers depend on it).
                 pending_record = own_record = agen = None
+                self._driving = True
                 try:
                     if throw_exc is not None:
                         yielded = self._throw_into(pending, throw_exc)
                     else:
                         yielded = pending.send(value)
                 except StopIteration as stop:
+                    self._driving = False
                     self._pending = None
                     value = stop.value
                     throw_exc = None
@@ -5892,6 +5960,7 @@ class _AsyncDriver:
                     inner_value = exc
                     inner_frames = getattr(exc, "pyro_frames", None)
                     continue
+                self._driving = False
                 return ("future", yielded)
             # Throwing into a body that never started raises at
             # once without running it, so no PEP 479 conversion
@@ -6038,12 +6107,30 @@ class PyroCoroutine(collections.abc.Coroutine):
     asyncio recognise and drive it (asyncio.run, create_task, gather).
     """
 
-    def __init__(self, interp, name, executor):
+    def __init__(self, interp, name, executor, qualname=None):
         self._driver = _AsyncDriver(interp, executor,
                                     kind="coroutine")
         self.__name__ = name
-        self.__qualname__ = name
+        self.__qualname__ = qualname if qualname is not None \
+            else name
         self._frame_record = None
+        # cr_origin: with coroutine origin tracking on
+        # (sys.set_coroutine_origin_tracking_depth, which a
+        # debug event loop turns on), CPython records where
+        # the coroutine was created, innermost frame first.
+        # Only interpreted frames are ours to record; host
+        # frames above them (the loop itself) are absent.
+        self._cr_origin = None
+        try:
+            depth = sys.get_coroutine_origin_tracking_depth()
+        except Exception:
+            depth = 0
+        if depth > 0 and interp is not None:
+            frames = interp._frames()
+            origin = tuple(
+                (record.filename, record.line, record.name)
+                for record in reversed(frames[-depth:]))
+            self._cr_origin = origin or None
 
     @property
     def cr_frame(self):
@@ -6061,12 +6148,39 @@ class PyroCoroutine(collections.abc.Coroutine):
     def cr_running(self):
         return bool(self._driver.started
                     and not self._driver.finished
-                    and self._frame_record is not None
-                    and self._frame_record.state == "executing")
+                    and (self._driver._driving
+                         or (self._frame_record is not None
+                             and self._frame_record.state
+                             == "executing")))
 
     @property
     def cr_await(self):
+        # None while the awaited object is running, like
+        # CPython; the awaited object once suspended on it.
+        if self._driver._driving:
+            return None
         return self._driver._pending
+
+    @property
+    def cr_suspended(self):
+        return bool(self._driver.started
+                    and not self._driver.finished
+                    and not self._driver._driving
+                    and self._frame_record is not None
+                    and self._frame_record.state == "parked")
+
+    @property
+    def cr_origin(self):
+        return self._cr_origin
+
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle 'coroutine' object")
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError("cannot pickle 'coroutine' object")
 
     def send(self, value):
         if self._driver.finished:
@@ -6106,7 +6220,21 @@ class PyroCoroutine(collections.abc.Coroutine):
             value = yield yielded
 
     def __repr__(self):
-        return "<coroutine %s>" % self.__name__
+        return "<coroutine object %s at %#x>" % (
+            self.__qualname__, id(self))
+
+
+# The types CPython reports for an async generator's step
+# awaitables.  They are not exposed in the types module, so
+# stand-ins carry the name/module type() and repr() show.
+_ASYNC_GEN_ASEND_TYPE = type(
+    "async_generator_asend", (), {"__module__": "builtins"})
+_ASYNC_GEN_ATHROW_TYPE = type(
+    "async_generator_athrow", (), {"__module__": "builtins"})
+
+# dir() lists for generator-like values, by presented type
+# name, filled from a host sample on first use.
+_GEN_DIR_CACHE = {}
 
 
 class _AsyncGenStep(collections.abc.Coroutine):
@@ -6265,6 +6393,26 @@ class _AsyncGenStep(collections.abc.Coroutine):
                 return stop.value
             value = yield yielded
 
+    def _presentation_name(self):
+        return "async_generator_athrow" \
+            if self._action in ("close", "throw") \
+            else "async_generator_asend"
+
+    def __repr__(self):
+        return "<%s object at %#x>" % (
+            self._presentation_name(), id(self))
+
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle %r object"
+                        % self._presentation_name())
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError("cannot pickle %r object"
+                        % self._presentation_name())
+
 
 async def _aclose_agen(agen):
     await agen.aclose()
@@ -6312,10 +6460,12 @@ def _asyncio_hook_loop(hook, name):
 class PyroAsyncGenerator(collections.abc.AsyncGenerator):
     """What calling an async def with yield returns."""
 
-    def __init__(self, interp, name, executor):
+    def __init__(self, interp, name, executor, qualname=None):
         self._driver = _AsyncDriver(interp, executor,
                                     kind="async generator")
         self.__name__ = name
+        self.__qualname__ = qualname if qualname is not None \
+            else name
         self._iterated = False
         self._running_step = None
         self._finalized = False
@@ -6339,12 +6489,35 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
     def ag_running(self):
         return bool(self._driver.started
                     and not self._driver.finished
-                    and self._frame_record is not None
-                    and self._frame_record.state == "executing")
+                    and (self._driver._driving
+                         or (self._frame_record is not None
+                             and self._frame_record.state
+                             == "executing")))
 
     @property
     def ag_await(self):
+        if self._driver._driving:
+            return None
         return self._driver._pending
+
+    @property
+    def ag_suspended(self):
+        return bool(self._driver.started
+                    and not self._driver.finished
+                    and not self._driver._driving
+                    and self._frame_record is not None
+                    and self._frame_record.state == "parked")
+
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError(
+            "cannot pickle 'async_generator' object")
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError(
+            "cannot pickle 'async_generator' object")
 
     def _register_with_loop(self, loop):
         if loop._asyncgens_shutdown_called:
@@ -6466,7 +6639,8 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
                 "async generator ignored GeneratorExit")
 
     def __repr__(self):
-        return "<async_generator %s>" % self.__name__
+        return "<async_generator object %s at %#x>" % (
+            self.__qualname__, id(self))
 
 
 class _AnextDefault(collections.abc.Coroutine):
@@ -8963,6 +9137,9 @@ def _self_type_name(obj):
     cls = getattr(obj, "cls", None)
     if cls is not None and type(obj).__name__ == "PyInstance":
         return cls.name
+    gen_like = _generator_like(obj)
+    if gen_like is not None:
+        return gen_like[0]
     return type(obj).__name__
 
 
@@ -9900,6 +10077,14 @@ def _class_repr_name(value):
         return "type"
     if isinstance(value, PyModule):
         return "module"
+    if isinstance(value, _ThreadGenerator):
+        return "generator"
+    if isinstance(value, PyroCoroutine):
+        return "coroutine"
+    if isinstance(value, PyroAsyncGenerator):
+        return "async_generator"
+    if isinstance(value, _AsyncGenStep):
+        return value._presentation_name()
     if isinstance(value, (PyFunction, _GeneratedMethod,
                           _BoundClassMethod,
                           _BoundGeneratedMethod,
@@ -11453,6 +11638,14 @@ def _operand_name(value):
         return type(value.raw).__name__
     if isinstance(value, PyModule):
         return "module"
+    if isinstance(value, _ThreadGenerator):
+        return "generator"
+    if isinstance(value, PyroCoroutine):
+        return "coroutine"
+    if isinstance(value, PyroAsyncGenerator):
+        return "async_generator"
+    if isinstance(value, _AsyncGenStep):
+        return value._presentation_name()
     if type(value) in (weakref.ProxyType,
                        weakref.CallableProxyType):
         return "weakref." + \
@@ -11489,6 +11682,44 @@ def _presentation_type(value):
         return types.FunctionType
     if isinstance(value, member_descriptor):
         return types.MemberDescriptorType
+    if isinstance(value, _ThreadGenerator):
+        return types.GeneratorType
+    if isinstance(value, PyroCoroutine):
+        return types.CoroutineType
+    if isinstance(value, PyroAsyncGenerator):
+        return types.AsyncGeneratorType
+    if isinstance(value, _AsyncGenStep):
+        return _ASYNC_GEN_ATHROW_TYPE \
+            if value._action in ("close", "throw") \
+            else _ASYNC_GEN_ASEND_TYPE
+    return None
+
+
+def _generator_like(value):
+    """(type name, read-only attributes, has __name__) for a
+    generator/coroutine/async-generator/step value, else
+    None.  These have no __dict__ in CPython: only
+    __name__/__qualname__ are writable, the gi_*/cr_*/ag_*
+    attributes and methods are read-only, and anything else
+    is a missing attribute."""
+    if isinstance(value, _ThreadGenerator):
+        return ("generator",
+                ("gi_code", "gi_frame", "gi_running",
+                 "gi_suspended", "gi_yieldfrom",
+                 "send", "throw", "close"), True)
+    if isinstance(value, PyroCoroutine):
+        return ("coroutine",
+                ("cr_await", "cr_code", "cr_frame", "cr_origin",
+                 "cr_running", "cr_suspended",
+                 "send", "throw", "close"), True)
+    if isinstance(value, PyroAsyncGenerator):
+        return ("async_generator",
+                ("ag_await", "ag_code", "ag_frame", "ag_running",
+                 "ag_suspended", "aclose", "asend", "athrow"),
+                True)
+    if isinstance(value, _AsyncGenStep):
+        return (value._presentation_name(),
+                ("send", "throw", "close"), False)
     return None
 
 
@@ -15471,6 +15702,14 @@ class Interpreter:
                     return True
             return False
         if isinstance(cls, type):
+            if _presentation_type(value) is cls:
+                return True
+            if isinstance(value, PyFunction):
+                return cls is (types.MethodType
+                               if value.bound_self is not None
+                               else types.FunctionType)
+            if isinstance(value, PyModule):
+                return cls is types.ModuleType
             return isinstance(value, cls)
         return False
 
@@ -16507,7 +16746,8 @@ class Interpreter:
                                     yield_fn, _record, _holder,
                                     _provider)
 
-        gen = _ThreadGenerator(executor)
+        gen = _ThreadGenerator(executor, name=func.name,
+                               qualname=func.qualname)
         gen.interp = self
         _attach_frame_record(gen, record)
         return gen
@@ -16531,9 +16771,11 @@ class Interpreter:
                                     _provider)
 
         if func.is_generator:
-            result = PyroAsyncGenerator(self, func.name, executor)
+            result = PyroAsyncGenerator(
+                self, func.name, executor, func.qualname)
         else:
-            result = PyroCoroutine(self, func.name, executor)
+            result = PyroCoroutine(
+                self, func.name, executor, func.qualname)
         _attach_frame_record(result, record)
         return result
 
@@ -17097,12 +17339,16 @@ class Interpreter:
                         self._pop_record(_record)
 
                 if gen_is_async:
-                    agen = PyroAsyncGenerator(self, "<genexpr>",
-                                              executor)
+                    agen = PyroAsyncGenerator(
+                        self, "<genexpr>", executor,
+                        closure.qualname_prefix + "<genexpr>")
                     _attach_frame_record(agen, record)
                     push(agen)
                 else:
-                    gen = _ThreadGenerator(executor)
+                    gen = _ThreadGenerator(
+                        executor, name="<genexpr>",
+                        qualname=closure.qualname_prefix
+                        + "<genexpr>")
                     gen.interp = self
                     _attach_frame_record(gen, record)
                     push(gen)
@@ -17730,6 +17976,36 @@ class Interpreter:
         return getattr(iterator, name, None)
 
     def yield_from(self, iterator, yield_fn):
+        # gi_yieldfrom names the sub-iterator while the
+        # delegation lasts -- set before its first item is
+        # pulled (its __next__ may look back at us) and
+        # cleared however the delegation ends, like CPython.
+        # The iterator wrappers interpreted consumption adds
+        # are not what CPython reports, so look through them.
+        owner = getattr(yield_fn, "__self__", None)
+        delegate = iterator
+        # At the nested self-hosting level the wrapper is
+        # the outer interpreter's, not this level's class,
+        # so recognise it by name there too.
+        while isinstance(delegate, (_PyIterator, _HostIterator)) \
+                or type(delegate).__name__ in (
+                    "_PyIterator", "_HostIterator"):
+            if isinstance(delegate, _PyIterator) or \
+                    type(delegate).__name__ == "_PyIterator":
+                delegate = delegate.iterator
+            else:
+                delegate = delegate._inner
+        if isinstance(owner, _ThreadGenerator) and \
+                owner._kind == "generator":
+            previous = owner._yieldfrom
+            owner._yieldfrom = delegate
+            try:
+                return self._yield_from_drive(iterator, yield_fn)
+            finally:
+                owner._yieldfrom = previous
+        return self._yield_from_drive(iterator, yield_fn)
+
+    def _yield_from_drive(self, iterator, yield_fn):
         """Drive a `yield from` sub-iterator, delegating
         send/throw/close exactly like CPython (PEP 380): a sent
         value goes to the sub-iterator's send() (AttributeError
@@ -17954,12 +18230,15 @@ class Interpreter:
                 return None
 
             if func.is_async and func.is_generator:
-                result = PyroAsyncGenerator(self, func.name,
-                                            executor)
+                result = PyroAsyncGenerator(
+                    self, func.name, executor, func.qualname)
             elif func.is_async:
-                result = PyroCoroutine(self, func.name, executor)
+                result = PyroCoroutine(
+                    self, func.name, executor, func.qualname)
             else:
-                result = _ThreadGenerator(executor)
+                result = _ThreadGenerator(
+                    executor, name=func.name,
+                    qualname=func.qualname)
                 result.interp = self
             _attach_frame_record(result, record)
             return result
@@ -19401,10 +19680,13 @@ class Interpreter:
                 return None
 
             if is_async_gen:
-                result = PyroAsyncGenerator(self, "<genexpr>",
-                                            executor)
+                result = PyroAsyncGenerator(
+                    self, "<genexpr>", executor,
+                    env.qualname_prefix + "<genexpr>")
             else:
-                result = _ThreadGenerator(executor)
+                result = _ThreadGenerator(
+                    executor, name="<genexpr>",
+                    qualname=env.qualname_prefix + "<genexpr>")
                 result.interp = self
             _attach_frame_record(result, record)
             return result
@@ -20602,7 +20884,7 @@ class Interpreter:
         # support itself (see _weakref_descriptor_class).
         return _weakref_descriptor_class(cls)
 
-    def _dir_names(self, obj):
+    def _dir_names(self, obj, sort=True):
         """dir(obj) for interpreted objects, like CPython: the
         class/instance/function attribute names, honouring a
         custom __dir__."""
@@ -20668,6 +20950,56 @@ class Interpreter:
             return sorted(obj.env.vars.keys())
         if isinstance(obj, (frame, traceback, _FunctionCode)):
             return obj.__dir__()
+        if isinstance(obj, (_ThreadGenerator, PyroCoroutine,
+                            PyroAsyncGenerator, _AsyncGenStep)):
+            # dir() of the host object this stands in for, so
+            # the interpreter's own fields stay hidden.
+            # Cached: attribute access consults this list.
+            cache_key = _generator_like(obj)[0]
+            cached = _GEN_DIR_CACHE.get(cache_key)
+            if cached is not None:
+                return sorted(cached) if sort else list(cached)
+            def _sample_gen():
+                yield 1
+
+            async def _sample_coro():
+                return 1
+
+            async def _sample_agen():
+                yield 1
+
+            if isinstance(obj, _ThreadGenerator):
+                sample = _sample_gen()
+            elif isinstance(obj, PyroCoroutine):
+                sample = _sample_coro()
+            elif isinstance(obj, PyroAsyncGenerator):
+                sample = _sample_agen()
+            else:
+                sample_agen = _sample_agen()
+                sample = sample_agen.athrow(ValueError) \
+                    if obj._action in ("close", "throw") \
+                    else sample_agen.__anext__()
+            try:
+                # __dir__() order, like CPython; dir() sorts.
+                names = sample.__dir__()
+                _GEN_DIR_CACHE[cache_key] = names
+                return sorted(names) if sort else list(names)
+            finally:
+                if isinstance(obj, PyroAsyncGenerator):
+                    try:
+                        sample.aclose().send(None)
+                    except StopIteration:
+                        pass
+                else:
+                    sample.close()
+                if isinstance(obj, _AsyncGenStep):
+                    # Closing the step leaves its async
+                    # generator open; close that too so no
+                    # finalizer warning escapes.
+                    try:
+                        sample_agen.aclose().send(None)
+                    except StopIteration:
+                        pass
         if _is_union_type(obj):
             # dir() of the host object this stands in for, so
             # the interpreter's own fields stay hidden.
@@ -21063,6 +21395,46 @@ class Interpreter:
             presented = _presentation_type(obj)
             if presented is not None:
                 return presented
+        gen_like = _generator_like(obj)
+        if gen_like is not None:
+            # Only the attributes CPython's generator/
+            # coroutine/async-generator types have: the
+            # interpreter's own fields stay hidden, and the
+            # methods present as built-in/method-wrapper.
+            type_name, readonly, has_name = gen_like
+            if name == "__dir__":
+                def gen_dir(_obj=obj):
+                    return self._dir_names(_obj, sort=False)
+                return _BoundHostMethod(
+                    gen_dir, obj, "__dir__",
+                    type_name + ".__dir__", kind="builtin")
+            if name == "__doc__":
+                return None
+            allowed = set(self._dir_names(obj))
+            if name not in allowed:
+                self.error(
+                    "AttributeError: %r object has no "
+                    "attribute %r" % (type_name, name), node)
+            try:
+                value = getattr(obj, name)
+            except AttributeError:
+                self.error(
+                    "AttributeError: %r object has no "
+                    "attribute %r" % (type_name, name), node)
+            if isinstance(value, types.MethodType) or \
+                    type(value).__name__ in (
+                        "builtin_function_or_method",
+                        "method-wrapper", "method_descriptor",
+                        "wrapper_descriptor"):
+                kind = "builtin" if name in readonly or \
+                    name in ("__dir__", "__getstate__",
+                             "__reduce__", "__reduce_ex__",
+                             "__sizeof__") \
+                    else "method-wrapper"
+                return _BoundHostMethod(
+                    value, obj, name, type_name + "." + name,
+                    kind=kind)
+            return value
         try:
             value = getattr(obj, name)
         except _Raise:
@@ -22705,6 +23077,33 @@ class Interpreter:
         if isinstance(obj, PyModule):
             obj.env.vars[name] = value
             return
+        gen_like = _generator_like(obj)
+        if gen_like is not None:
+            type_name, readonly, has_name = gen_like
+            if has_name and name in ("__name__", "__qualname__"):
+                if not isinstance(value, str):
+                    self.error(
+                        "TypeError: %s must be set to a string "
+                        "object" % name, node)
+                setattr(obj, name, value)
+                return
+            if name == "__class__":
+                self.error(
+                    "TypeError: __class__ assignment only "
+                    "supported for mutable types or ModuleType "
+                    "subclasses", node)
+            if name in readonly:
+                if name[:3] in ("gi_", "cr_", "ag_"):
+                    self.error(
+                        "AttributeError: attribute %r of %r "
+                        "objects is not writable"
+                        % (name, type_name), node)
+                self.error(
+                    "AttributeError: %r object attribute %r is "
+                    "read-only" % (type_name, name), node)
+            self.error(
+                "AttributeError: %r object has no attribute %r"
+                % (type_name, name), node)
         if name in ("__cause__", "__context__",
                     "__suppress_context__") and \
                 _is_exception_value(obj):
@@ -22921,6 +23320,25 @@ class Interpreter:
                 return
             self.error("AttributeError: module %r has no attribute %r"
                        % (obj.name, name), node)
+        gen_like = _generator_like(obj)
+        if gen_like is not None:
+            type_name, readonly, has_name = gen_like
+            if has_name and name in ("__name__", "__qualname__"):
+                self.error(
+                    "TypeError: %s must be set to a string "
+                    "object" % name, node)
+            if name in readonly:
+                if name[:3] in ("gi_", "cr_", "ag_"):
+                    self.error(
+                        "AttributeError: attribute %r of %r "
+                        "objects is not writable"
+                        % (name, type_name), node)
+                self.error(
+                    "AttributeError: %r object attribute %r is "
+                    "read-only" % (type_name, name), node)
+            self.error(
+                "AttributeError: %r object has no attribute %r"
+                % (type_name, name), node)
         try:
             delattr(obj, name)
         except _Raise:
@@ -36341,7 +36759,15 @@ def make_builtins(interp):
                         % value.cls.name)
             raise TypeError(
                 "object of type %r has no len()" % value.cls.name)
-        return len(value)
+        try:
+            return len(value)
+        except TypeError:
+            if _generator_like(value) is not None or \
+                    _presentation_type(value) is not None:
+                raise TypeError(
+                    "object of type %r has no len()"
+                    % _operand_name(value))
+            raise
 
     def _str(value="", *args):
         if args:
@@ -36586,6 +37012,19 @@ def make_builtins(interp):
         if cls is types.CodeType:
             return isinstance(value, (_FunctionCode,
                                       types.CodeType))
+        if cls is types.GeneratorType:
+            return isinstance(value, (_ThreadGenerator,
+                                      types.GeneratorType))
+        if cls is types.CoroutineType:
+            return isinstance(value, (PyroCoroutine,
+                                      types.CoroutineType))
+        if cls is types.AsyncGeneratorType:
+            return isinstance(value, (PyroAsyncGenerator,
+                                      types.AsyncGeneratorType))
+        if cls in (_ASYNC_GEN_ASEND_TYPE,
+                   _ASYNC_GEN_ATHROW_TYPE):
+            return isinstance(value, _AsyncGenStep) and \
+                _presentation_type(value) is cls
         if isinstance(cls, type):
             return isinstance(value, cls)
         if isinstance(cls, PyClass):
