@@ -15,6 +15,7 @@ The long-term goal is self-hosting: Pyroboros running Pyroboros.
 import asyncio
 import builtins as _host_builtins
 import collections.abc
+import functools as _host_functools
 import importlib
 import keyword as _host_keyword
 import os
@@ -27,7 +28,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.54.0"
+VERSION = "0.55.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -5183,13 +5184,37 @@ def _set_tb_entries(value, entries, start):
         pass
 
 
+def _clear_host_traceback(exc):
+    """Drop an internal wrapper's host traceback: it holds
+    interpreter frames whose locals retain whatever the
+    raising code touched, keeping e.g. a coroutine whose
+    send() failed alive in a cycle until gc instead of
+    warning at the del like CPython.  The interpreted
+    traceback (pyro_frames) is unaffected."""
+    try:
+        exc.__traceback__ = None
+    except Exception:
+        pass
+
+
 def _mark_tb_caught(value):
     """The exception was caught (a handler matched, a with
     block suppressed it): its traceback is final until it is
     raised again, when the new propagation frames merge in
-    front of these entries instead of replacing them."""
+    front of these entries instead of replacing them.  The
+    host traceback is dropped: it holds interpreter frames
+    whose locals retain whatever the raising code touched
+    (a coroutine whose send() failed would otherwise stay
+    alive in a cycle until gc, instead of warning at the
+    del like CPython), and the interpreted traceback above
+    is the one user code sees."""
     if not _is_exception_value(value):
         return
+    if isinstance(value, BaseException):
+        try:
+            value.__traceback__ = None
+        except Exception:
+            pass
     try:
         value._pyro_tb_caught = True
         value._pyro_tb_old = None
@@ -5310,8 +5335,255 @@ def _return_stop_iteration(value):
     return StopIteration(value)
 
 
-class _ThreadGenerator:
-    """A generator backed by a thread that parks at each yield.
+def _caller_record(interp):
+    """The innermost interpreted frame a warning should be
+    attributed to: the code that dropped a coroutine or
+    called throw(), like CPython, where the warning's
+    stacklevel lands on the executing frame.  Frames of
+    Pyroboros's own code (a shim method running at the
+    nested self-hosting level) are skipped, so the warning
+    names the user's line, never the interpreter's; the
+    module frame of pyroboros.py itself running as the
+    program is the user's, and stays."""
+    if interp is None:
+        return None
+    try:
+        frames = interp._frames()
+    except Exception:
+        return None
+    for record in reversed(frames):
+        if record.filename and \
+                os.path.abspath(record.filename) == \
+                _PYROBOROS_FILE and \
+                record.name != "<module>":
+            continue
+        return record
+    return None
+
+
+def _warn_at_caller(interp, message, category, source=None):
+    """warnings.warn() attributed to the interpreted caller,
+    like CPython: the filename/line are the executing
+    frame's, and the module name and __warningregistry__
+    come from its globals, so filters (default once-per-
+    location, DeprecationWarning only in __main__, error,
+    catch_warnings(record=True)) all behave as they do for
+    a warning CPython itself issues there.  With no
+    interpreted frame (a host library dropping the object,
+    interpreter shutdown) the host caller is used, and
+    failing that CPython's shutdown location, sys:1."""
+    record = _caller_record(interp)
+    if record is not None:
+        globals_dict = record.globals_dict \
+            if isinstance(record.globals_dict, dict) else {}
+        module = globals_dict.get("__name__")
+        if not isinstance(module, str):
+            module = "<string>"
+        registry = globals_dict.get("__warningregistry__")
+        if not isinstance(registry, dict):
+            registry = {}
+            try:
+                globals_dict["__warningregistry__"] = registry
+            except Exception:
+                pass
+        warnings.warn_explicit(
+            message, category, record.filename or "<string>",
+            record.line or 1, module, registry, None,
+            source=source)
+        return
+    frame = None
+    try:
+        frame = sys._getframe(1)
+        while frame is not None and \
+                os.path.abspath(frame.f_code.co_filename) == \
+                _PYROBOROS_FILE:
+            frame = frame.f_back
+    except Exception:
+        frame = None
+    try:
+        if frame is not None:
+            globals_dict = frame.f_globals
+            module = globals_dict.get("__name__")
+            if not isinstance(module, str):
+                module = "<string>"
+            registry = globals_dict.get(
+                "__warningregistry__")
+            if not isinstance(registry, dict):
+                registry = {}
+                try:
+                    globals_dict["__warningregistry__"] = \
+                        registry
+                except Exception:
+                    pass
+            warnings.warn_explicit(
+                message, category,
+                frame.f_code.co_filename, frame.f_lineno,
+                module, registry, None, source=source)
+            return
+    finally:
+        del frame
+    # Shutdown: CPython's sys:1 warning carries no
+    # tracemalloc allocation line.
+    warnings.warn_explicit(message, category, "sys", 1, "sys",
+                           None, None, source=None)
+
+
+def _warn_throw_deprecated(interp, name):
+    """The DeprecationWarning CPython issues for the
+    throw(type, exc, tb) / athrow(type, exc, tb) signature,
+    attributed to the caller."""
+    _warn_at_caller(
+        interp,
+        "the (type, exc, tb) signature of %s() is "
+        "deprecated, use the single-arg signature instead."
+        % name,
+        DeprecationWarning)
+
+
+def _warn_unawaited_coroutine(interp, coro):
+    """RuntimeWarning for a coroutine dropped before it was
+    ever awaited, like CPython's
+    warnings._warn_unawaited_coroutine: the qualname, the
+    cr_origin creation stack when origin tracking recorded
+    one, and source=coro so tracemalloc can show where it
+    was allocated.  A warnings filter turned error raises
+    inside the deallocator, which CPython reports as an
+    ignored exception naming warnings.py's warn() line;
+    reproduce that instead of leaking interpreter frames."""
+    message_lines = [
+        "coroutine '%s' was never awaited\n" % coro.__qualname__
+    ]
+    origin = coro.cr_origin
+    if origin is not None:
+        linecache = importlib.import_module("linecache")
+        host_traceback = importlib.import_module("traceback")
+
+        def extract():
+            for filename, lineno, funcname in reversed(origin):
+                line = linecache.getline(filename, lineno)
+                yield (filename, lineno, funcname, line)
+
+        message_lines.append(
+            "Coroutine created at (most recent call last)\n")
+        message_lines += host_traceback.format_list(
+            list(extract()))
+    message = "".join(message_lines).rstrip("\n")
+    try:
+        _warn_at_caller(interp, message, RuntimeWarning,
+                        source=coro)
+    except BaseException as exc:
+        try:
+            warn_line = "    warn(msg, category=" \
+                "RuntimeWarning, stacklevel=2, source=coro)"
+            warn_lineno = 0
+            code = warnings._warn_unawaited_coroutine.__code__
+            linecache = importlib.import_module("linecache")
+            for lineno in range(code.co_firstlineno,
+                                code.co_firstlineno + 40):
+                if linecache.getline(
+                        warnings.__file__, lineno).strip() \
+                        .startswith("warn(msg,"):
+                    warn_lineno = lineno
+                    break
+            print("Exception ignored in: %r" % (coro,),
+                  file=sys.stderr)
+            print("Traceback (most recent call last):",
+                  file=sys.stderr)
+            print('  File "%s", line %d, in '
+                  "_warn_unawaited_coroutine"
+                  % (warnings.__file__, warn_lineno),
+                  file=sys.stderr)
+            print(warn_line, file=sys.stderr)
+            print("%s: %s" % (type(exc).__name__, exc),
+                  file=sys.stderr)
+        except Exception:
+            pass
+
+
+def _print_exception_ignored(obj, exc, interp, body_record=None):
+    """An exception escaping a generator/coroutine close in
+    its finalizer, reported the way CPython reports a
+    deallocator exception: "Exception ignored in: <...>"
+    and the interpreted traceback.  The frames above the
+    body (the del statement and its callers) are not in
+    CPython's traceback for an exception the body raised,
+    so they are stripped; a RuntimeError for a body that
+    yielded again has only the dropping frame, which the
+    caller snapshot supplies."""
+    try:
+        if isinstance(exc, _Raise):
+            raised = exc
+        else:
+            raised = _Raise(exc)
+            raised.pyro_frames = getattr(
+                exc, "pyro_frames", None)
+        frames = raised.pyro_frames
+        if frames and body_record is not None:
+            for index, entry in enumerate(frames):
+                if len(entry) > 3 and entry[3] is body_record:
+                    frames = frames[index:]
+                    raised.pyro_frames = frames
+                    if _is_exception_value(raised.value):
+                        _set_tb_entries(raised.value, frames, 0)
+                    break
+        if not raised.pyro_frames and interp is not None:
+            record = _caller_record(interp)
+            if record is not None:
+                raised.pyro_frames = [
+                    (record.filename, record.line, record.name,
+                     record)]
+        if not raised.pyro_frames and \
+                _is_exception_value(raised.value):
+            # No interpreted frame to show (shutdown): do
+            # not leak the interpreter's own host frames.
+            _clear_host_traceback(raised.value)
+        print("Exception ignored in: %r" % (obj,),
+              file=sys.stderr)
+        print(format_error(raised, interp, chain=False),
+              file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _check_method_args(owner, name, args, kwargs, count=None):
+    """Argument-count/keyword validation for the C methods
+    of generator/coroutine/async-generator/step/wrapper
+    objects, with CPython's messages."""
+    if kwargs:
+        if owner is None:
+            raise TypeError(
+                "%s() takes no keyword arguments" % name)
+        raise TypeError(
+            "%s.%s() takes no keyword arguments"
+            % (owner, name))
+    if count == 1 and len(args) != 1:
+        raise TypeError(
+            "%s.%s() takes exactly one argument (%d given)"
+            % (owner, name, len(args)))
+    if count == 0 and args:
+        raise TypeError(
+            "%s.%s() takes no arguments (%d given)"
+            % (owner, name, len(args)))
+
+
+def _check_wrapper_args(name, args, kwargs):
+    """The slot-wrapper dunders (__next__, __iter__,
+    __await__, __aiter__, __anext__) of those objects."""
+    if kwargs:
+        raise TypeError(
+            "wrapper %s() takes no keyword arguments" % name)
+    if args:
+        raise TypeError(
+            "expected 0 arguments, got %d" % len(args))
+
+
+class _GeneratorState:
+    """The running state of a generator backed by a thread
+    that parks at each yield, split from the user-visible
+    _ThreadGenerator facade: the parked body thread's stack
+    holds this state, and if it held the facade too, the
+    facade could never be collected and dropping a started
+    generator could not close it like CPython.
 
     The caller and the generator thread hand control back and forth
     through queues, so only one of them runs at a time.  With
@@ -5338,6 +5610,12 @@ class _ThreadGenerator:
         self._to_caller = queue.Queue()
         self._started = False
         self._finished = False
+        # True while the body thread is running a segment:
+        # a reentrant send/throw/close (from the body itself
+        # or another thread) is CPython's ValueError
+        # "generator already executing", not a deadlock on
+        # the hand-off queues.
+        self._executing = False
         self.interp = None
         self._loop = None
         # The resumer's handled-exception stack lent to the body
@@ -5631,7 +5909,12 @@ class _ThreadGenerator:
         if record is not None and self._kind == "generator":
             record.back = None
 
+    def _check_not_executing(self):
+        if self._executing and self._kind == "generator":
+            raise ValueError("generator already executing")
+
     def send(self, value):
+        self._check_not_executing()
         self._capture_loop()
         base = self._capture_exc_base()
         hook = self._capture_hook()
@@ -5651,11 +5934,16 @@ class _ThreadGenerator:
                 raise TypeError("can't send non-None value to a "
                                 "just-started generator")
             self._started = True
+            self._executing = True
             thread = threading.Thread(target=self._run, daemon=True)
             thread.start()
         else:
+            self._executing = True
             self._to_generator.put(("send", value, base, hook))
-        kind, payload = self._to_caller.get()
+        try:
+            kind, payload = self._to_caller.get()
+        finally:
+            self._executing = False
         self._unlink_back()
         self._adopt_body_hook()
         if kind == "yield":
@@ -5668,21 +5956,14 @@ class _ThreadGenerator:
             raise stop
         self._reraise(payload)
 
-    def throw(self, *args):
-        # throw(exc), throw(type) and throw(type, exc, tb) all
-        # work, like CPython; a class is instantiated first.
-        if not args:
-            raise TypeError("throw() takes at least 1 argument "
-                            "(0 given)")
-        if self.interp is not None:
-            exc = _normalize_throw(self.interp, args)
-        elif len(args) >= 2 and args[1] is not None:
-            exc = args[1]
-        elif isinstance(args[0], type) and \
-                issubclass(args[0], BaseException):
-            exc = args[0]()
-        else:
-            exc = args[0]
+    def throw(self, exc, throw_args=None):
+        # The exception is already normalized by the caller
+        # (the facade, the async driver); throw_args are the
+        # original throw() arguments, which a `yield from`
+        # delegation passes on unchanged, like CPython.
+        self._check_not_executing()
+        if throw_args is None:
+            throw_args = (exc,)
         self._capture_loop()
         base = self._capture_exc_base()
         hook = self._capture_hook()
@@ -5695,8 +5976,13 @@ class _ThreadGenerator:
                 self.interp._note_context(exc, force=True)
             raise _Raise(exc)
         self._link_back()
-        self._to_generator.put(("throw", (exc, args), base, hook))
-        kind, payload = self._to_caller.get()
+        self._executing = True
+        self._to_generator.put(
+            ("throw", (exc, throw_args), base, hook))
+        try:
+            kind, payload = self._to_caller.get()
+        finally:
+            self._executing = False
         self._unlink_back()
         self._adopt_body_hook()
         if kind == "yield":
@@ -5710,6 +5996,7 @@ class _ThreadGenerator:
         self._reraise(payload)
 
     def close(self):
+        self._check_not_executing()
         if self._finished or not self._started:
             self._finished = True
             return
@@ -5732,6 +6019,138 @@ class _ThreadGenerator:
             self._finished = True
             raise RuntimeError("generator ignored GeneratorExit")
         self._finished = True
+
+    def __repr__(self):
+        return "<generator object %s at %#x>" % (
+            self.__qualname__, id(self))
+
+
+class _ThreadGenerator:
+    """What calling a generator function returns: a facade
+    over _GeneratorState, so dropping it can close the body
+    like CPython (the parked body thread holds the state,
+    never this object).  Internal fields delegate to the
+    state; the user-visible surface is exactly CPython's
+    generator type."""
+
+    __slots__ = ("_state", "_finalized", "__weakref__")
+
+    def __init__(self, executor, kind="generator", name=None,
+                 qualname=None):
+        object.__setattr__(self, "_finalized", False)
+        object.__setattr__(
+            self, "_state",
+            _GeneratorState(executor, kind=kind, name=name,
+                            qualname=qualname))
+
+    def __getattr__(self, name):
+        if name.startswith("_") or name == "interp":
+            return getattr(
+                object.__getattribute__(self, "_state"), name)
+        raise AttributeError(
+            "'generator' object has no attribute %r" % name)
+
+    # __name__/__qualname__ delegate through __getattr__
+    # above (they start with "_"); a property for them
+    # would break class creation, since type.__qualname__
+    # is a data descriptor on the metaclass.
+
+    def __setattr__(self, name, value):
+        if name in ("_state", "_finalized"):
+            object.__setattr__(self, name, value)
+        elif name == "interp":
+            object.__getattribute__(self, "_state").interp = \
+                value
+            if value is not None:
+                value._register_finalizable(self)
+        elif name in ("__name__", "__qualname__"):
+            if not isinstance(value, str):
+                raise TypeError(
+                    "%s must be set to a string object" % name)
+            setattr(object.__getattribute__(self, "_state"),
+                    name, value)
+        elif name.startswith("_") or name == "interp":
+            setattr(object.__getattribute__(self, "_state"),
+                    name, value)
+        else:
+            raise AttributeError(
+                "'generator' object has no attribute %r" % name)
+
+    @property
+    def gi_frame(self):
+        return self._state.gi_frame
+
+    @property
+    def gi_code(self):
+        return self._state.gi_code
+
+    @property
+    def gi_yieldfrom(self):
+        return self._state.gi_yieldfrom
+
+    @property
+    def gi_running(self):
+        return self._state.gi_running
+
+    @property
+    def gi_suspended(self):
+        return self._state.gi_suspended
+
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle 'generator' object")
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError("cannot pickle 'generator' object")
+
+    def __iter__(self, *args, **kwargs):
+        _check_wrapper_args("__iter__", args, kwargs)
+        return self
+
+    def __next__(self, *args, **kwargs):
+        _check_wrapper_args("__next__", args, kwargs)
+        return self._state.send(None)
+
+    def send(self, *args, **kwargs):
+        _check_method_args("generator", "send", args, kwargs,
+                           count=1)
+        return self._state.send(args[0])
+
+    def throw(self, *args, **kwargs):
+        _check_method_args("generator", "throw", args, kwargs)
+        exc = _throw_exc_from_args(self._state.interp, args)
+        return self._state.throw(exc, args)
+
+    def close(self, *args, **kwargs):
+        _check_method_args("generator", "close", args, kwargs,
+                           count=0)
+        return self._state.close()
+
+    def __del__(self):
+        # Dropping a started generator closes it, like
+        # CPython: GeneratorExit at the yield point, finally
+        # blocks run, and anything they raise (or a yield
+        # again) is an ignored exception.  An unstarted or
+        # finished generator has nothing to close.
+        try:
+            if object.__getattribute__(self, "_finalized"):
+                return
+            object.__setattr__(self, "_finalized", True)
+            state = object.__getattribute__(self, "_state")
+        except Exception:
+            return
+        try:
+            if not state._started or state._finished:
+                return
+        except Exception:
+            return
+        try:
+            state.close()
+        except BaseException as exc:
+            _print_exception_ignored(
+                self, exc, state.interp, state._frame_record)
 
     def __repr__(self):
         return "<generator object %s at %#x>" % (
@@ -5768,16 +6187,113 @@ class _PyroRaised(Exception):
         self.pyro_frames = None
 
 
-def _normalize_throw(interp, args):
-    """Accept throw(exc), throw(type) and throw(type, exc, tb)."""
-    if len(args) >= 2 and args[1] is not None:
-        return args[1]
-    exc = args[0]
-    if isinstance(exc, PyClass):
-        return interp.call_value(exc, [], {}, None)
-    if isinstance(exc, type) and issubclass(exc, BaseException):
-        return exc()
+def _is_exception_class(value):
+    """An exception class, host or interpreted."""
+    if isinstance(value, PyClass):
+        return any(isinstance(klass, type) and
+                   issubclass(klass, BaseException)
+                   for klass in value._full_mro)
+    return isinstance(value, type) and \
+        issubclass(value, BaseException)
+
+
+def _exception_instance_of(value, cls):
+    """isinstance(value, cls) for an exception value and an
+    exception class, either of which may be interpreted."""
+    if isinstance(value, PyInstance):
+        if isinstance(cls, PyClass):
+            return any(klass is cls
+                       for klass in value.cls._full_mro)
+        return any(isinstance(klass, type) and
+                   issubclass(klass, cls)
+                   for klass in value.cls._full_mro)
+    if isinstance(cls, PyClass):
+        # A host instance is never an instance of an
+        # interpreted subclass.
+        return False
+    return isinstance(value, cls)
+
+
+def _normalize_throw(interp, args, name="throw"):
+    """The exception throw()/athrow() arguments mean, with
+    CPython's validation: throw(exc), throw(type) and the
+    deprecated throw(type, value, tb), where a value that
+    is not an instance of type instantiates it (a tuple
+    value is its argument tuple), an instance may not have
+    a separate value, and tb must be a traceback.  Anything
+    else is a TypeError and the generator/coroutine is not
+    closed, like CPython."""
+    if not args:
+        raise TypeError(
+            "%s expected at least 1 argument, got 0" % name)
+    if len(args) > 3:
+        raise TypeError(
+            "%s expected at most 3 arguments, got %d"
+            % (name, len(args)))
+    exc_type = args[0]
+    value = args[1] if len(args) >= 2 else None
+    tb = args[2] if len(args) == 3 else None
+    if tb is not None and not _is_traceback(tb):
+        raise TypeError(
+            "throw() third argument must be a traceback "
+            "object")
+    if _is_exception_value(exc_type):
+        if value is not None:
+            raise TypeError(
+                "instance exception may not have a separate "
+                "value")
+        exc = exc_type
+    elif _is_exception_class(exc_type):
+        if value is None:
+            call_args = ()
+        elif _is_exception_value(value) and \
+                _exception_instance_of(value, exc_type):
+            exc = value
+            call_args = None
+        elif isinstance(value, tuple):
+            call_args = value
+        else:
+            call_args = (value,)
+        if call_args is not None:
+            if isinstance(exc_type, PyClass):
+                exc = interp.call_value(
+                    exc_type, list(call_args), {}, None)
+            else:
+                exc = exc_type(*call_args)
+    else:
+        raise TypeError(
+            "exceptions must be classes or instances "
+            "deriving from BaseException, not %s"
+            % _operand_name(exc_type))
+    if tb is not None:
+        # The supplied traceback stays under the frames the
+        # exception is about to pass through, like CPython.
+        if isinstance(tb, traceback):
+            entries = list(tb._entries[tb._index:])
+        else:
+            entries = []
+            host_tb = tb
+            while host_tb is not None:
+                entries.append((
+                    host_tb.tb_frame.f_code.co_filename,
+                    host_tb.tb_lineno,
+                    host_tb.tb_frame.f_code.co_name, None))
+                host_tb = host_tb.tb_next
+        _set_tb_entries(exc, entries, 0)
+        _mark_tb_caught(exc)
     return exc
+
+
+def _throw_exc_from_args(interp, args, name="throw"):
+    """throw() argument handling at the call site: the
+    argument count is checked first (no warning for a bad
+    count), then the deprecated multi-arg signature warns,
+    then the exception is validated and normalized."""
+    if not args or len(args) > 3:
+        return _normalize_throw(interp, args, name)
+    if len(args) >= 2:
+        _warn_throw_deprecated(interp, name)
+    return _normalize_throw(interp, args, name)
 
 
 def _raise_value(exc):
@@ -5846,7 +6362,7 @@ class _AsyncDriver:
         # "coroutine" or "async generator".  The thread
         # generator underneath must not convert on its own.
         self.kind = kind
-        self._gen = _ThreadGenerator(executor, kind=None)
+        self._gen = _GeneratorState(executor, kind=None)
         self._gen.interp = interp
         self._pending = None
         # True while the awaited object is being driven:
@@ -6075,7 +6591,8 @@ class _AsyncDriver:
 
 def _await_iterator(interp, awaitable):
     """Return a send/throw iterator driving an awaited object."""
-    if isinstance(awaitable, (PyroCoroutine, _AsyncGenStep)):
+    if isinstance(awaitable, (PyroCoroutine, _AsyncGenStep,
+                              _CoroutineWrapper, _AnextDefault)):
         return awaitable
     if isinstance(awaitable, PyInstance):
         method = awaitable.cls.lookup("__await__")
@@ -6085,7 +6602,9 @@ def _await_iterator(interp, awaitable):
         result = interp.call_value(interp.bind_maybe(method, awaitable),
                                    [], {}, None)
         if isinstance(result, (PyroCoroutine, _AsyncGenStep,
-                               _ThreadGenerator)):
+                               _ThreadGenerator,
+                               _CoroutineWrapper,
+                               _AnextDefault)):
             return result
         if isinstance(result, PyInstance):
             return _PyIterator(interp, result, None)
@@ -6120,6 +6639,9 @@ class PyroCoroutine(collections.abc.Coroutine):
         # the coroutine was created, innermost frame first.
         # Only interpreted frames are ours to record; host
         # frames above them (the loop itself) are absent.
+        self._finalized = False
+        if interp is not None:
+            interp._register_finalizable(self)
         self._cr_origin = None
         try:
             depth = sys.get_coroutine_origin_tracking_depth()
@@ -6182,7 +6704,19 @@ class PyroCoroutine(collections.abc.Coroutine):
     def __reduce_ex__(self, protocol=0):
         raise TypeError("cannot pickle 'coroutine' object")
 
-    def send(self, value):
+    def __getattr__(self, name):
+        raise AttributeError(
+            "'coroutine' object has no attribute %r" % name)
+
+    def _check_not_executing(self):
+        if self._driver._gen._executing:
+            raise ValueError("coroutine already executing")
+
+    def send(self, *args, **kwargs):
+        _check_method_args("coroutine", "send", args, kwargs,
+                           count=1)
+        value = args[0]
+        self._check_not_executing()
         if self._driver.finished:
             # A finished (or closed) coroutine cannot be driven
             # again, like CPython; only the send that finishes
@@ -6197,31 +6731,118 @@ class PyroCoroutine(collections.abc.Coroutine):
             raise _return_stop_iteration(result)
         return result
 
-    def throw(self, *args):
+    def throw(self, *args, **kwargs):
+        _check_method_args("coroutine", "throw", args, kwargs)
+        exc = _throw_exc_from_args(self._driver.interp, args)
+        self._check_not_executing()
         if self._driver.finished:
             raise RuntimeError("cannot reuse already awaited "
                                "coroutine")
-        exc = _normalize_throw(self._driver.interp, args)
         kind, result = self._driver.resume(throw_exc=exc)
         if kind == "return":
             raise _return_stop_iteration(result)
         return result
 
-    def close(self):
+    def close(self, *args, **kwargs):
+        _check_method_args("coroutine", "close", args, kwargs,
+                           count=0)
+        self._check_not_executing()
         self._driver.close()
 
-    def __await__(self):
-        value = None
-        while True:
-            try:
-                yielded = self.send(value)
-            except StopIteration as stop:
-                return stop.value
-            value = yield yielded
+    def __await__(self, *args, **kwargs):
+        _check_wrapper_args("__await__", args, kwargs)
+        return _CoroutineWrapper(self)
+
+    def __del__(self):
+        # Dropping a coroutine that was never awaited warns,
+        # like CPython; dropping a started one closes it
+        # (GeneratorExit at the await point, finally blocks
+        # run, anything they raise is an ignored exception).
+        try:
+            if self._finalized:
+                return
+            self._finalized = True
+            driver = self._driver
+        except Exception:
+            return
+        try:
+            if driver.finished:
+                return
+            if not driver.started:
+                _warn_unawaited_coroutine(driver.interp, self)
+                return
+        except Exception:
+            return
+        try:
+            driver.close()
+        except BaseException as exc:
+            _print_exception_ignored(
+                self, exc, driver.interp,
+                driver._gen._frame_record)
 
     def __repr__(self):
         return "<coroutine object %s at %#x>" % (
             self.__qualname__, id(self))
+
+
+class _CoroutineWrapper:
+    """What coroutine.__await__() returns, like CPython's
+    coroutine_wrapper: an iterator delegating send/throw/
+    close to the coroutine itself, so throwing into or
+    closing an unstarted wrapper closes the coroutine, and
+    a started one's finally blocks run on close."""
+
+    __slots__ = ("_coro", "__weakref__")
+
+    def __init__(self, coro):
+        object.__setattr__(self, "_coro", coro)
+
+    def __getattr__(self, name):
+        raise AttributeError(
+            "'coroutine_wrapper' object has no attribute %r"
+            % name)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(
+            "'coroutine_wrapper' object has no attribute %r"
+            % name)
+
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError(
+            "cannot pickle 'coroutine_wrapper' object")
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError(
+            "cannot pickle 'coroutine_wrapper' object")
+
+    def __iter__(self, *args, **kwargs):
+        _check_wrapper_args("__iter__", args, kwargs)
+        return self
+
+    def __next__(self, *args, **kwargs):
+        _check_wrapper_args("__next__", args, kwargs)
+        return self._coro.send(None)
+
+    def send(self, *args, **kwargs):
+        _check_method_args("coroutine_wrapper", "send", args,
+                           kwargs, count=1)
+        return self._coro.send(args[0])
+
+    def throw(self, *args, **kwargs):
+        _check_method_args("coroutine_wrapper", "throw", args,
+                           kwargs)
+        return self._coro.throw(*args)
+
+    def close(self, *args, **kwargs):
+        _check_method_args("coroutine_wrapper", "close", args,
+                           kwargs, count=0)
+        return self._coro.close()
+
+    def __repr__(self):
+        return "<coroutine_wrapper object at %#x>" % id(self)
 
 
 # The types CPython reports for an async generator's step
@@ -6231,6 +6852,10 @@ _ASYNC_GEN_ASEND_TYPE = type(
     "async_generator_asend", (), {"__module__": "builtins"})
 _ASYNC_GEN_ATHROW_TYPE = type(
     "async_generator_athrow", (), {"__module__": "builtins"})
+_COROUTINE_WRAPPER_TYPE = type(
+    "coroutine_wrapper", (), {"__module__": "builtins"})
+_ANEXT_AWAITABLE_TYPE = type(
+    "anext_awaitable", (), {"__module__": "builtins"})
 
 # dir() lists for generator-like values, by presented type
 # name, filled from a host sample on first use.
@@ -6284,13 +6909,33 @@ class _AsyncGenStep(collections.abc.Coroutine):
             return result
         if self._action == "close":
             if kind == "return":
-                raise StopIteration(None)
+                raise StopIteration()
             raise RuntimeError("async generator ignored GeneratorExit")
         if kind == "item":
             raise StopIteration(result)
         raise StopAsyncIteration()
 
-    def send(self, value):
+    def __getattr__(self, name):
+        raise AttributeError(
+            "%r object has no attribute %r"
+            % (self._presentation_name(), name))
+
+    def __await__(self, *args, **kwargs):
+        _check_wrapper_args("__await__", args, kwargs)
+        return self
+
+    def __iter__(self, *args, **kwargs):
+        _check_wrapper_args("__iter__", args, kwargs)
+        return self
+
+    def __next__(self, *args, **kwargs):
+        _check_wrapper_args("__next__", args, kwargs)
+        return self.send(None)
+
+    def send(self, *args, **kwargs):
+        _check_method_args(self._presentation_name(), "send",
+                           args, kwargs, count=1)
+        value = args[0]
         self._check_driveable()
         driver = self._agen._driver
         if driver.finished:
@@ -6298,7 +6943,7 @@ class _AsyncGenStep(collections.abc.Coroutine):
             if self._action in ("close", "throw"):
                 # aclose()/athrow() on a finished async
                 # generator complete with None, like CPython.
-                raise StopIteration(None)
+                raise StopIteration()
             raise StopAsyncIteration()
         self._agen._running_step = self
         try:
@@ -6308,8 +6953,9 @@ class _AsyncGenStep(collections.abc.Coroutine):
                     kind, result = driver.resume(
                         throw_exc=GeneratorExit(), yield_is_item=True)
                 elif self._action == "throw":
-                    exc = _normalize_throw(driver.interp,
-                                           self._throw_args)
+                    exc = _normalize_throw(
+                        driver.interp, self._throw_args,
+                        name="athrow")
                     if not driver.started:
                         # Throwing into a just-started async generator
                         # raises at once and closes it, like CPython.
@@ -6332,7 +6978,7 @@ class _AsyncGenStep(collections.abc.Coroutine):
         except GeneratorExit:
             self._finish_step()
             if self._action == "close":
-                raise StopIteration(None)
+                raise StopIteration()
             raise
         except BaseException:
             self._finish_step()
@@ -6349,10 +6995,20 @@ class _AsyncGenStep(collections.abc.Coroutine):
         self._finish_step()
         return self._map(kind, result)
 
-    def throw(self, *args):
+    def throw(self, *args, **kwargs):
+        _check_method_args(self._presentation_name(),
+                           "throw", args, kwargs)
         self._check_driveable()
         driver = self._agen._driver
-        exc = _normalize_throw(driver.interp, args)
+        try:
+            exc = _throw_exc_from_args(driver.interp, args)
+        except BaseException:
+            # A throw attempt with invalid arguments consumes
+            # an __anext__()/asend() step, but an aclose()/
+            # athrow() step stays driveable, like CPython.
+            if self._action not in ("close", "throw"):
+                self._finish_step()
+            raise
         if driver.finished:
             self._finish_step()
             _raise_value(exc)
@@ -6369,7 +7025,9 @@ class _AsyncGenStep(collections.abc.Coroutine):
         self._finish_step()
         return self._map(kind, result)
 
-    def close(self):
+    def close(self, *args, **kwargs):
+        _check_method_args(self._presentation_name(),
+                           "close", args, kwargs, count=0)
         if self._done:
             return
         was_started = self._started
@@ -6383,15 +7041,6 @@ class _AsyncGenStep(collections.abc.Coroutine):
             driver.close()
         except Exception:
             pass
-
-    def __await__(self):
-        value = None
-        while True:
-            try:
-                yielded = self.send(value)
-            except StopIteration as stop:
-                return stop.value
-            value = yield yielded
 
     def _presentation_name(self):
         return "async_generator_athrow" \
@@ -6472,6 +7121,8 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
         self._loop_proxy = None
         self._loop = None
         self._frame_record = None
+        if interp is not None:
+            interp._register_finalizable(self)
 
     @property
     def ag_frame(self):
@@ -6559,24 +7210,46 @@ class PyroAsyncGenerator(collections.abc.AsyncGenerator):
             return
         self._register_with_loop(loop)
 
-    def __aiter__(self):
+    def __getattr__(self, name):
+        raise AttributeError(
+            "'async_generator' object has no attribute %r"
+            % name)
+
+    def __aiter__(self, *args, **kwargs):
+        _check_wrapper_args("__aiter__", args, kwargs)
         return self
 
-    def __anext__(self):
+    def __anext__(self, *args, **kwargs):
+        _check_wrapper_args("__anext__", args, kwargs)
         self._firstiter()
         return _AsyncGenStep(self)
 
-    def aclose(self):
+    def aclose(self, *args, **kwargs):
+        _check_method_args("async_generator", "aclose", args,
+                           kwargs, count=0)
         self._firstiter()
         return _AsyncGenStep(self, action="close")
 
-    def asend(self, value):
+    def asend(self, *args, **kwargs):
+        _check_method_args("async_generator", "asend", args,
+                           kwargs, count=1)
         self._firstiter()
-        return _AsyncGenStep(self, action="send", send_value=value)
+        return _AsyncGenStep(self, action="send",
+                             send_value=args[0])
 
-    def athrow(self, *args):
+    def athrow(self, *args, **kwargs):
+        _check_method_args("async_generator", "athrow", args,
+                           kwargs)
         self._firstiter()
-        return _AsyncGenStep(self, action="throw", throw_args=args)
+        if len(args) >= 2:
+            # The deprecated signature warns at athrow()
+            # itself, even though the exception is only
+            # validated when the step is awaited, like
+            # CPython.
+            _warn_throw_deprecated(self._driver.interp,
+                                   "athrow")
+        return _AsyncGenStep(self, action="throw",
+                             throw_args=args)
 
     def __del__(self):
         # Finalizer, like CPython: only a generator that was
@@ -6696,14 +7369,48 @@ class _AnextDefault(collections.abc.Coroutine):
             self._done = True
             raise
 
-    def send(self, value):
-        return self._drive(value)
+    def __getattr__(self, name):
+        raise AttributeError(
+            "'anext_awaitable' object has no attribute %r"
+            % name)
 
-    def throw(self, *args):
-        exc = _normalize_throw(self._interp, args)
+    def __getstate__(self):
+        return None
+
+    def __reduce__(self):
+        raise TypeError(
+            "cannot pickle 'anext_awaitable' object")
+
+    def __reduce_ex__(self, protocol=0):
+        raise TypeError(
+            "cannot pickle 'anext_awaitable' object")
+
+    def __await__(self, *args, **kwargs):
+        _check_wrapper_args("__await__", args, kwargs)
+        return self
+
+    def __iter__(self, *args, **kwargs):
+        _check_wrapper_args("__iter__", args, kwargs)
+        return self
+
+    def __next__(self, *args, **kwargs):
+        _check_wrapper_args("__next__", args, kwargs)
+        return self.send(None)
+
+    def send(self, *args, **kwargs):
+        _check_method_args("anext_awaitable", "send", args,
+                           kwargs, count=1)
+        return self._drive(args[0])
+
+    def throw(self, *args, **kwargs):
+        _check_method_args("anext_awaitable", "throw", args,
+                           kwargs)
+        exc = _throw_exc_from_args(self._interp, args)
         return self._drive(throw_exc=exc)
 
-    def close(self):
+    def close(self, *args, **kwargs):
+        _check_method_args("anext_awaitable", "close", args,
+                           kwargs, count=0)
         self._done = True
         target = self._iterator if self._iterator is not None \
             else self._awaitable
@@ -6714,14 +7421,8 @@ class _AnextDefault(collections.abc.Coroutine):
             except Exception:
                 pass
 
-    def __await__(self):
-        value = None
-        while True:
-            try:
-                yielded = self.send(value)
-            except StopIteration as stop:
-                return stop.value
-            value = yield yielded
+    def __repr__(self):
+        return "<anext_awaitable object at %#x>" % id(self)
 
 
 _OBJECT_DIR = (
@@ -8983,7 +9684,31 @@ class _HostUnboundMethod:
         self.owner = owner
         self.name = name
 
-    def __call__(self, instance, *args, **kwargs):
+    def __call__(self, *args, **kwargs):
+        if not args:
+            raise TypeError(
+                "unbound method %s.%s() needs an argument"
+                % (self.owner.__name__, self.name))
+        instance, args = args[0], args[1:]
+        if self.owner in (types.GeneratorType,
+                          types.CoroutineType,
+                          types.AsyncGeneratorType):
+            # type(g).send(g, value) and friends dispatch to
+            # the interpreted object; a mismatched instance
+            # names its presented type, like CPython.
+            expected = {
+                types.GeneratorType: _ThreadGenerator,
+                types.CoroutineType: PyroCoroutine,
+                types.AsyncGeneratorType: PyroAsyncGenerator,
+            }[self.owner]
+            if isinstance(instance, expected):
+                return getattr(instance, self.name)(
+                    *args, **kwargs)
+            raise TypeError(
+                "descriptor %r for %r objects doesn't apply "
+                "to a %r object"
+                % (self.name, self.owner.__name__,
+                   _operand_name(instance)))
         payload = _payload(instance)
         target = instance if payload is _MISSING else payload
         if self.name.startswith("__") and \
@@ -11646,6 +12371,10 @@ def _operand_name(value):
         return "async_generator"
     if isinstance(value, _AsyncGenStep):
         return value._presentation_name()
+    if isinstance(value, _CoroutineWrapper):
+        return "coroutine_wrapper"
+    if isinstance(value, _AnextDefault):
+        return "anext_awaitable"
     if type(value) in (weakref.ProxyType,
                        weakref.CallableProxyType):
         return "weakref." + \
@@ -11692,6 +12421,10 @@ def _presentation_type(value):
         return _ASYNC_GEN_ATHROW_TYPE \
             if value._action in ("close", "throw") \
             else _ASYNC_GEN_ASEND_TYPE
+    if isinstance(value, _CoroutineWrapper):
+        return _COROUTINE_WRAPPER_TYPE
+    if isinstance(value, _AnextDefault):
+        return _ANEXT_AWAITABLE_TYPE
     return None
 
 
@@ -11719,6 +12452,12 @@ def _generator_like(value):
                 True)
     if isinstance(value, _AsyncGenStep):
         return (value._presentation_name(),
+                ("send", "throw", "close"), False)
+    if isinstance(value, _CoroutineWrapper):
+        return ("coroutine_wrapper",
+                ("send", "throw", "close"), False)
+    if isinstance(value, _AnextDefault):
+        return ("anext_awaitable",
                 ("send", "throw", "close"), False)
     return None
 
@@ -12305,6 +13044,14 @@ class PyInstance:
         self.cls = cls
         self.dict = {}
         self.slot_values = {}
+        self._pyro_del_called = False
+        try:
+            method = cls.lookup("__del__")
+        except Exception:
+            method = None
+        if isinstance(method, PyFunction) and \
+                method.interp is not None:
+            method.interp._register_finalizable(self)
         # For a subclass of a solid host type (int, str, list,
         # dict, ...) the real host value the instance carries;
         # _MISSING for ordinary interpreted instances.
@@ -12397,12 +13144,15 @@ class PyInstance:
         # is also what finalizes an async generator when
         # Pyroboros runs Pyroboros: the inner generator is a
         # PyInstance whose class defines __del__.
+        if getattr(self, "_pyro_del_called", False):
+            return
         try:
             method = self.cls.lookup("__del__")
         except Exception:
             return
         if method is None or isinstance(method, member_descriptor):
             return
+        self._pyro_del_called = True
         if isinstance(method, PyFunction):
             interp = method.interp
             try:
@@ -12411,7 +13161,8 @@ class PyInstance:
             except _Raise as exc:
                 print("Exception ignored in: %r" % (self,),
                       file=sys.stderr)
-                print(format_error(exc, interp), file=sys.stderr)
+                print(format_error(exc, interp, chain=False),
+                      file=sys.stderr)
             return
         if isinstance(method, _StaticMethod):
             method.func()
@@ -13661,7 +14412,113 @@ class Interpreter:
         # flag, so the compile builtin can inherit it from
         # the caller's module like CPython.
         self._future_annotations_by_globals = {}
+        # Finalizable interpreted objects (generators,
+        # coroutines, async generators, instances with
+        # __del__) in creation order, weakly held: at
+        # interpreter shutdown they are finalized like
+        # CPython's, even though parked body threads and
+        # module globals would otherwise keep them alive
+        # past the end of the program.
+        self._finalizables = {}
+        self._shutdown_done = False
         _install_threading_hook(self)
+
+    def _register_finalizable(self, obj):
+        key = id(obj)
+        if key in self._finalizables:
+            return
+        # The death callback is a C partial of dict.pop,
+        # not a Python lambda: a lambda frame would show
+        # up in a user's sys.settrace trace when the
+        # object dies under it, where CPython shows no
+        # frame at all.  dict.pop(key, ref) ignores the
+        # ref argument the callback is called with.
+        self._finalizables[key] = weakref.ref(
+            obj, _host_functools.partial(
+                self._finalizables.pop, key))
+
+    def shutdown(self):
+        """End-of-program finalization, like CPython's:
+        atexit handlers first, then finalizers of objects
+        still alive (a never-awaited coroutine warns, a
+        started generator/coroutine closes, __del__ runs),
+        then module globals are cleared and cycles
+        collected."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        # CPython flushes stdio before finalization, so
+        # warnings and finalizer output follow the program's
+        # own output even when it is redirected.
+        self._flush_stdio()
+        # A host object dropped while clearing module
+        # globals (an unclosed file's ResourceWarning) is
+        # attributed by CPython to sys:1, not to the
+        # interpreter's own clearing code; rewrite that
+        # filename for the duration of shutdown.  Calling
+        # the original showwarning directly also drops the
+        # tracemalloc line CPython does not print here.
+        original_showwarning = warnings.showwarning
+
+        def shutdown_showwarning(message, category, filename,
+                                 lineno, file=None, line=None):
+            if filename and os.path.abspath(filename) == \
+                    _PYROBOROS_FILE:
+                filename, lineno, line = "sys", 1, None
+            original_showwarning(message, category, filename,
+                                 lineno, file, line)
+
+        warnings.showwarning = shutdown_showwarning
+        try:
+            self._shutdown_finalize()
+        finally:
+            warnings.showwarning = original_showwarning
+
+    @staticmethod
+    def _flush_stdio():
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+    def _shutdown_finalize(self):
+        try:
+            atexit = importlib.import_module("atexit")
+            atexit._run_exitfuncs()
+        except Exception:
+            pass
+        self._flush_stdio()
+        seen = set()
+        while True:
+            pending = []
+            for key, ref in list(self._finalizables.items()):
+                if key in seen:
+                    continue
+                obj = ref()
+                if obj is not None:
+                    pending.append(obj)
+            if not pending:
+                break
+            for obj in pending:
+                seen.add(id(obj))
+                try:
+                    obj.__del__()
+                except Exception:
+                    pass
+        self._flush_stdio()
+        for module in reversed(list(self.modules.values())):
+            if isinstance(module, PyModule):
+                try:
+                    module.env.vars.clear()
+                except Exception:
+                    pass
+        self.modules.clear()
+        try:
+            gc = importlib.import_module("gc")
+            gc.collect()
+        except Exception:
+            pass
 
     @property
     def exception_stack(self):
@@ -14469,6 +15326,18 @@ class Interpreter:
             popped = frames.pop()
             if record is None:
                 record = popped
+        if record is not None and \
+                record.locals_dict is not None:
+            # Resync the locals snapshot to the frame's final
+            # locals (an except variable is deleted by then):
+            # a stale snapshot would keep the handled
+            # exception, and everything its traceback frames
+            # captured, alive in a cycle until gc, where
+            # CPython frees them by refcount.
+            try:
+                record.synced_locals()
+            except Exception:
+                pass
         if record is not None and record.state != "finished":
             record.state = "finished"
 
@@ -15238,6 +16107,14 @@ class Interpreter:
         result = None
         for stmt in body:
             result = self.exec_stmt(stmt, env)
+            if stmt.kind == "expr":
+                # An expression statement's value is discarded
+                # at once, like CPython: holding it in this
+                # local until the next statement would delay
+                # its finalizer (a never-awaited coroutine's
+                # warning, a generator's close) by one
+                # statement and misattribute its line.
+                result = None
         return result
 
     def exec_stmt(self, node, env):
@@ -15780,6 +16657,7 @@ class Interpreter:
                 raise
             except _Raise as exc:
                 self._note_raised(exc)
+                _clear_host_traceback(exc)
                 self._tb_arrive(exc.value, exc.pyro_frames,
                                 bare=exc.bare)
                 self._trace_exception(self._current_record(),
@@ -16997,6 +17875,7 @@ class Interpreter:
                 # Arriving at a try: chain from the enclosing
                 # handled exception if nothing inside did.
                 self._note_raised(exc)
+                _clear_host_traceback(exc)
                 self._tb_arrive(
                     value, getattr(exc, "pyro_frames", None),
                     bare=isinstance(exc, _Raise) and exc.bare)
@@ -17007,6 +17886,7 @@ class Interpreter:
                 return entry[1]
             if kind == "finally":
                 self._note_raised(exc)
+                _clear_host_traceback(exc)
                 self._tb_arrive(
                     value, getattr(exc, "pyro_frames", None),
                     bare=isinstance(exc, _Raise) and exc.bare)
@@ -17995,7 +18875,7 @@ class Interpreter:
                 delegate = delegate.iterator
             else:
                 delegate = delegate._inner
-        if isinstance(owner, _ThreadGenerator) and \
+        if isinstance(owner, _GeneratorState) and \
                 owner._kind == "generator":
             previous = owner._yieldfrom
             owner._yieldfrom = delegate
@@ -18066,8 +18946,19 @@ class Interpreter:
                     # interpreted exception instance; wrap it
                     # the way _AsyncDriver._throw_into does.
                     throw_args = (_PyroRaised(value),)
+                inner = iterator.iterator \
+                    if isinstance(iterator, _PyIterator) \
+                    else iterator
                 try:
-                    item = throw(*throw_args)
+                    if isinstance(inner, _ThreadGenerator):
+                        # Already normalized (and warned about,
+                        # for the deprecated signature) by the
+                        # outer throw(); delegating through the
+                        # facade would warn a second time.
+                        item = inner._state.throw(
+                            value, throw_args)
+                    else:
+                        item = throw(*throw_args)
                 except StopIteration as stop:
                     self._yield_from_done(iterator, stop)
                     return stop.value
@@ -20951,7 +21842,8 @@ class Interpreter:
         if isinstance(obj, (frame, traceback, _FunctionCode)):
             return obj.__dir__()
         if isinstance(obj, (_ThreadGenerator, PyroCoroutine,
-                            PyroAsyncGenerator, _AsyncGenStep)):
+                            PyroAsyncGenerator, _AsyncGenStep,
+                            _CoroutineWrapper, _AnextDefault)):
             # dir() of the host object this stands in for, so
             # the interpreter's own fields stay hidden.
             # Cached: attribute access consults this list.
@@ -20974,6 +21866,11 @@ class Interpreter:
                 sample = _sample_coro()
             elif isinstance(obj, PyroAsyncGenerator):
                 sample = _sample_agen()
+            elif isinstance(obj, _CoroutineWrapper):
+                sample = _sample_coro().__await__()
+            elif isinstance(obj, _AnextDefault):
+                sample_agen = _sample_agen()
+                sample = anext(sample_agen, None)
             else:
                 sample_agen = _sample_agen()
                 sample = sample_agen.athrow(ValueError) \
@@ -20992,7 +21889,8 @@ class Interpreter:
                         pass
                 else:
                     sample.close()
-                if isinstance(obj, _AsyncGenStep):
+                if isinstance(obj, (_AsyncGenStep,
+                                    _AnextDefault)):
                     # Closing the step leaves its async
                     # generator open; close that too so no
                     # finalizer warning escapes.
@@ -23711,6 +24609,13 @@ class Interpreter:
             return _wrap_host_iterator(iter(value))
         except _Raise:
             raise
+        except TypeError as exc:
+            if _generator_like(value) is not None:
+                self.error(
+                    "TypeError: %r object is not iterable"
+                    % _operand_name(value), node)
+            self._note_raised(exc)
+            raise _Raise(exc)
         except Exception as exc:
             self._note_raised(exc)
             raise _Raise(exc)
@@ -37143,6 +38048,11 @@ def make_builtins(interp):
         return result
 
     def _next(iterator, *default):
+        if isinstance(iterator, (PyroCoroutine,
+                                 PyroAsyncGenerator)):
+            raise TypeError(
+                "%r object is not an iterator"
+                % _operand_name(iterator))
         try:
             return next(interp.iterate(iterator, None)
                         if isinstance(iterator, PyInstance) else iterator)
@@ -37174,7 +38084,7 @@ def make_builtins(interp):
         method = getattr(value, "__aiter__", None)
         if method is None:
             raise TypeError("'%s' object is not an async iterable"
-                            % type(value).__name__)
+                            % _operand_name(value))
         return method()
 
     def _anext(*args):
@@ -37194,7 +38104,7 @@ def make_builtins(interp):
             if method is None:
                 raise TypeError("'%s' object is not an async "
                                 "iterator"
-                                % type(iterator).__name__)
+                                % _operand_name(iterator))
             awaitable = method()
         if len(args) == 2:
             return _AnextDefault(interp, awaitable, args[1])
@@ -38538,7 +39448,33 @@ def _install_threading_hook(interp):
     threading.excepthook = hook
 
 
-def format_error(exc, interp, _seen=None):
+def _suppress_chain(value):
+    if isinstance(value, PyInstance):
+        saved = (value.dict.get("__cause__", _MISSING),
+                 value.dict.get("__suppress_context__",
+                                _MISSING))
+        value.dict["__cause__"] = None
+        value.dict["__suppress_context__"] = True
+        return saved
+    saved = (value.__cause__, value.__suppress_context__)
+    value.__cause__ = None
+    value.__suppress_context__ = True
+    return saved
+
+
+def _restore_chain(value, saved):
+    if isinstance(value, PyInstance):
+        for key, item in zip(
+                ("__cause__", "__suppress_context__"), saved):
+            if item is _MISSING:
+                value.dict.pop(key, None)
+            else:
+                value.dict[key] = item
+        return
+    value.__cause__, value.__suppress_context__ = saved
+
+
+def format_error(exc, interp, _seen=None, chain=True):
     """An uncaught exception as CPython would print it: the
     traceback shim's formatting (interpreted frames only,
     source lines, chaining banners, exception groups), with
@@ -38576,8 +39512,19 @@ def format_error(exc, interp, _seen=None):
             value, getattr(exc, "pyro_frames", None),
             bare=isinstance(exc, _Raise) and exc.bare, top=True)
         module = _traceback_shim(interp)
-        te = module.env.vars["TracebackException"] \
-            .from_exception(value)
+        if not chain:
+            # Exception-ignored printing (a finalizer raising)
+            # shows only the final exception, no context
+            # chain, like CPython's PyErr_WriteUnraisable.
+            saved = _suppress_chain(value)
+            try:
+                te = module.env.vars["TracebackException"] \
+                    .from_exception(value)
+            finally:
+                _restore_chain(value, saved)
+        else:
+            te = module.env.vars["TracebackException"] \
+                .from_exception(value)
         text = "".join(te.format())
         return text[:-1] if text.endswith("\n") else text
     return "%s: %s" % (type(exc).__name__, exc)
@@ -38624,6 +39571,7 @@ def repl():
             line = input("... " if buffer else ">>> ")
         except EOFError:
             print()
+            interp.shutdown()
             return 0
         except KeyboardInterrupt:
             print()
@@ -38792,6 +39740,8 @@ def main(argv=None):
             print("RecursionError: maximum recursion depth "
                   "exceeded", file=sys.stderr)
         return 1
+    finally:
+        interp.shutdown()
     return 0
 
 

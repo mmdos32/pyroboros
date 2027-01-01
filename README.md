@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.54.0
+## What works in v0.55.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1072,6 +1072,32 @@ python3 pyroboros.py examples/demo.py
   error messages and `match` class patterns name the real
   types.
 
+- Generator/coroutine finalization and warnings like
+  CPython: a coroutine dropped before it was ever awaited
+  warns `RuntimeWarning: coroutine 'name' was never
+  awaited` at the dropping line (the renamed
+  `__qualname__`, `cr_origin` creation stack and
+  tracemalloc allocation traceback included, and
+  `sys:1` at shutdown), dropping a started generator or
+  coroutine closes it (`finally` blocks run, inner before
+  outer through `yield from`, cycles collected by `gc`,
+  and anything the `finally` raises or yields again is an
+  ignored exception), and interpreter shutdown runs
+  `atexit` handlers, then finalizes objects still alive,
+  then clears module globals.  `throw()`/`athrow()` with
+  the deprecated `(type, exc, tb)` signature warn
+  `DeprecationWarning` at the caller (for `athrow()`, when
+  it is created) and normalize/validate their arguments
+  exactly like CPython, `coroutine.__await__()` returns a
+  real `coroutine_wrapper` and `anext(it, default)` an
+  `anext_awaitable`, driving a generator/coroutine from
+  inside its own body raises `ValueError: ... already
+  executing` instead of deadlocking, and the C methods
+  (`send`/`throw`/`close`/`asend`/`athrow`/`aclose`, the
+  step and wrapper methods, unbound descriptor calls like
+  `types.GeneratorType.send(g, None)`) validate argument
+  counts and keywords with CPython's messages.
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1088,8 +1114,8 @@ python3 pyroboros.py examples/demo.py
   in the awaiting frame, host library functions profile as
   `c_call` rather than appearing as their own traced frames
   (and are not traced), a same-line `while` reports one
-  extra line event on its final test, dropping a generator
-  does not close it, `inspect.FrameInfo.positions` is
+  extra line event on its final test,
+  `inspect.FrameInfo.positions` is
   `None` and
   tracebacks carry no caret anchors under the failing
   expression (no column tracking), code objects carry no
@@ -1119,7 +1145,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-549 differential tests: every snippet must print exactly what CPython
+558 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

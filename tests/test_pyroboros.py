@@ -11652,6 +11652,299 @@ g3 = outer3()
 print(next(g3), g3.send('sent'), g3.gi_yieldfrom.__qualname__)
 """,
 
+    # never-awaited coroutine warning (v0.55)
+    """
+import warnings
+async def foo():
+    return 1
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter('always')
+    c = foo()
+    del c
+    c = foo(); c.close(); del c
+    c = foo()
+    try:
+        c.send(1)
+    except TypeError as e:
+        print('bad send', e)
+    del c
+    c = foo(); c.__qualname__ = 'renamed'; del c
+    lst = [foo()]; lst.clear()
+    foo()
+    print([(x.category.__name__, str(x.message), x.filename,
+            x.lineno) for x in w])
+""",
+    # dropping started generator/coroutine closes it (v0.55)
+    """
+import gc, warnings
+warnings.simplefilter('ignore')
+def gen():
+    try:
+        yield 1
+    finally:
+        print('gen finally')
+g = gen(); print(next(g)); del g
+print('after gen')
+def inner():
+    try:
+        yield 1
+    finally:
+        print('inner finally')
+def outer():
+    try:
+        yield from inner()
+    finally:
+        print('outer finally')
+g = outer(); print(next(g)); del g
+class Y:
+    def __await__(self):
+        yield 42
+async def coro():
+    try:
+        await Y()
+    finally:
+        print('coro finally')
+c = coro(); print(c.send(None)); del c
+print('after coro')
+lst = [gen()]
+print(next(lst[0]))
+lst.append(lst)
+del lst
+gc.collect()
+print('after cycle')
+""",
+    # throw() deprecation warning and normalization (v0.55)
+    """
+import warnings
+def gen():
+    try:
+        yield 1
+    except BaseException as e:
+        yield (type(e).__name__, e.args)
+def show(label, fn):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        try:
+            print(label, fn())
+        except BaseException as e:
+            print(label, type(e).__name__, e)
+        print(' warnings', [(x.category.__name__, x.lineno)
+                             for x in w])
+g = gen(); next(g)
+show('two-arg', lambda: g.throw(ValueError, 'msg'))
+g = gen(); next(g)
+show('tuple value', lambda: g.throw(ValueError, ('a', 'b')))
+g = gen(); next(g)
+show('instance as value', lambda: g.throw(ValueError, KeyError('k')))
+g = gen(); next(g)
+show('bad tb', lambda: g.throw(ValueError, 'msg', 'tb'))
+print('still open', g.gi_frame is not None)
+show('instance separate', lambda: g.throw(ValueError('i'), 'msg'))
+show('bad type', lambda: g.throw('x'))
+show('none', lambda: g.throw(None))
+show('count 0', lambda: g.throw())
+show('count 4', lambda: g.throw(1, 2, 3, 4))
+show('close', lambda: g.close())
+""",
+    # athrow() warning timing and step consumption (v0.55)
+    """
+import warnings
+async def agen():
+    try:
+        yield 1
+    except ValueError:
+        yield 2
+def show(label, fn):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        try:
+            r = fn()
+            print(label, type(r).__name__
+                  if type(r).__name__.startswith('async_')
+                  else r)
+        except BaseException as e:
+            print(label, type(e).__name__, e)
+        print(' warnings', [(x.category.__name__, x.lineno)
+                             for x in w])
+a = agen()
+show('athrow create', lambda: a.athrow(ValueError, 'msg'))
+s = a.athrow(ValueError, 'msg')
+show('athrow send', lambda: s.send(None))
+a = agen()
+s = a.aclose()
+show('aclose step bad throw', lambda: s.throw('bad'))
+show('aclose step send', lambda: s.send(None))
+a = agen()
+s = a.__anext__()
+show('anext step bad throw', lambda: s.throw('bad'))
+show('anext step send', lambda: s.send(None))
+""",
+    # reentrant drive from inside the body (v0.55)
+    """
+def gen():
+    try:
+        g.send(None)
+    except ValueError as e:
+        print('gen reentrant', e)
+    yield 1
+g = gen()
+print(next(g))
+g.close()
+async def coro():
+    try:
+        c.send(None)
+    except ValueError as e:
+        print('coro reentrant', e)
+    return 3
+c = coro()
+try:
+    c.send(None)
+except StopIteration as e:
+    print('coro done', e.value)
+""",
+    # method argument errors (v0.55)
+    """
+import warnings
+warnings.simplefilter('ignore')
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+g, c, a = gen(), coro(), agen()
+step = a.__anext__()
+wrapper = c.__await__()
+objs = [('gen', g), ('coro', c), ('wrapper', wrapper),
+        ('agen', a), ('step', step)]
+for label, obj in objs:
+    for name in ('send', 'throw', 'close', 'asend', 'athrow',
+                 'aclose'):
+        fn = getattr(obj, name, None)
+        if fn is None:
+            continue
+        for args, kwargs in [((), {}), ((1, 2), {}),
+                             ((), {'x': 1})]:
+            if label == 'agen' and name == 'athrow' and kwargs:
+                continue
+            try:
+                r = fn(*args, **kwargs)
+                print(label, name, args, kwargs, '->',
+                      type(r).__name__)
+            except BaseException as e:
+                print(label, name, args, kwargs,
+                      type(e).__name__, e)
+try:
+    a.athrow(x=1)
+except TypeError as e:
+    print('agen athrow kwargs', e)
+g.close(); c.close()
+try:
+    a.aclose().send(None)
+except StopIteration:
+    pass
+""",
+    # unbound descriptor calls (v0.55)
+    """
+import types, warnings
+warnings.simplefilter('ignore')
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+g, c, a = gen(), coro(), agen()
+print(types.GeneratorType.send(g, None))
+print(types.CoroutineType.close(c))
+print(type(a.aclose()).__name__)
+for fn, args in [
+        (types.GeneratorType.send, ()),
+        (types.GeneratorType.send, (1, None)),
+        (types.GeneratorType.send, (c, None)),
+        (types.CoroutineType.send, (g, None)),
+        (types.AsyncGeneratorType.asend, (g, None)),
+        (list.append, ())]:
+    try:
+        print(fn(*args))
+    except BaseException as e:
+        print(type(e).__name__, e)
+g.close()
+try:
+    a.aclose().send(None)
+except StopIteration:
+    pass
+""",
+    # coroutine_wrapper and anext_awaitable (v0.55)
+    """
+import warnings
+warnings.simplefilter('ignore')
+async def coro():
+    return 5
+c = coro()
+w = c.__await__()
+print(type(w).__name__, repr(w).split(' at ')[0], dir(w))
+print(iter(w) is w)
+try:
+    w.send(1)
+except TypeError as e:
+    print('wrapper bad send', e)
+try:
+    print(w.send(None))
+except StopIteration as e:
+    print('wrapper done', e.value)
+try:
+    list(w)
+except RuntimeError as e:
+    print('wrapper reuse', e)
+c = coro()
+w = c.__await__()
+w.close()
+print('closed unstarted', c.cr_frame)
+async def agen():
+    yield 1
+a = agen()
+s = anext(a, 'default')
+print(type(s).__name__, repr(s).split(' at ')[0],
+      s.__await__() is s, iter(s) is s)
+try:
+    print(s.send(None))
+except StopIteration as e:
+    print('anext done', e.value)
+s = anext(a, 'default')
+try:
+    print(s.send(None))
+except StopIteration as e:
+    print('anext default', e.value)
+""",
+    # iteration protocol messages (v0.55)
+    """
+import warnings
+warnings.simplefilter('ignore')
+def gen():
+    yield 1
+async def coro():
+    return 1
+async def agen():
+    yield 1
+g, c, a = gen(), coro(), agen()
+for label, fn in [('iter coro', lambda: iter(c)),
+                  ('next coro', lambda: next(c)),
+                  ('iter agen', lambda: iter(a)),
+                  ('next agen', lambda: next(a)),
+                  ('aiter gen', lambda: aiter(g)),
+                  ('anext gen', lambda: anext(g)),
+                  ('aiter coro', lambda: aiter(c))]:
+    try:
+        print(label, fn())
+    except BaseException as e:
+        print(label, type(e).__name__, e)
+g.close(); c.close()
+try:
+    a.aclose().send(None)
+except StopIteration:
+    pass
+""",
 ]
 
 
@@ -12085,6 +12378,53 @@ class BytecodeTests(unittest.TestCase):
         self.assertTrue(
             text.endswith("ZeroDivisionError: integer division "
                           "or modulo by zero"))
+
+
+class ShutdownFinalizationTests(unittest.TestCase):
+    def test_cli_shutdown_finalizes_like_cpython(self):
+        # End of program: atexit handlers, then finalizers of
+        # objects still alive (a never-awaited coroutine
+        # warns at sys:1, a started generator closes, __del__
+        # runs), in CPython's order.
+        import re
+        import subprocess
+        import tempfile
+        source = (
+            "import atexit\n"
+            "atexit.register(lambda: print('atexit'))\n"
+            "def gen():\n"
+            "    try:\n"
+            "        yield 1\n"
+            "    finally:\n"
+            "        print('gen finally')\n"
+            "g = gen(); next(g)\n"
+            "async def foo():\n"
+            "    return 1\n"
+            "c = foo()\n"
+            "class C:\n"
+            "    def __del__(self):\n"
+            "        print('C del')\n"
+            "obj = C()\n"
+            "print('main done')\n")
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with tempfile.TemporaryDirectory() as tmp:
+            prog = os.path.join(tmp, "prog.py")
+            with open(prog, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            results = []
+            for argv in ([sys.executable, prog],
+                         [sys.executable,
+                          os.path.join(root, "pyroboros.py"), prog]):
+                result = subprocess.run(
+                    argv, capture_output=True, text=True,
+                    timeout=60)
+                results.append((
+                    result.returncode,
+                    re.sub(r"0x[0-9a-f]+", "0xADDR",
+                           result.stdout),
+                    re.sub(r"0x[0-9a-f]+", "0xADDR",
+                           result.stderr)))
+        self.assertEqual(results[0], results[1])
 
 
 class SelfHostingTests(unittest.TestCase):
