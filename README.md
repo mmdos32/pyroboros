@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.56.0
+## What works in v0.57.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1123,6 +1123,48 @@ python3 pyroboros.py examples/demo.py
   text, and malformed escapes (`'\x4'`, `'\N{NOPE}'`)
   are `SyntaxError`s with CPython's messages too
 
+- Buffer protocol, `__bytes__`, `tzinfo`, `sqlite3`
+  adapters, `print` pieces and `sys.unraisablehook` like
+  CPython: an interpreted `__buffer__(flags)`/
+  `__release_buffer__(view)` is honoured by
+  `memoryview()`/`bytes()`/`bytearray()` and by host C
+  consumers (`hashlib`, `zlib`, `base64`, `io` writes,
+  `os.write`, bytes `join`) with CPython's flags and
+  release timing (a child view keeps the exporter alive),
+  `bytes()` honours `__bytes__` (including a `bytes`
+  subclass override, which wins for `bytes()` while its
+  `__buffer__` wins for `memoryview()`/`join`) and
+  validates its return, `bytes`/`bytearray`/`memoryview`
+  take their keyword forms with CPython's argument
+  errors, and a writable `memoryview(bytearray(...))` or
+  `memoryview(array(...))` mutates the original.  A
+  `datetime.tzinfo` subclass instance works in
+  `datetime`/`time` (`utcoffset`/`tzname`/`dst`/
+  `fromutc`, `astimezone`, `replace`, `combine`,
+  subclass-of-subclass, `__init__` state) and survives
+  `copy`/`deepcopy`/pickle with its datetime.  `sqlite3`
+  is implemented in Pyroboros itself for adapters:
+  `register_adapter(InterpretedClass, fn)` (exact class
+  only, like CPython), `__conform__(PrepareProtocol)`,
+  `sqlite3.adapt()`, converters, and `int`/`str`/`float`/
+  `bytes` subclass parameters binding as their host
+  values, with unsupported parameters (including
+  functions and classes) raising CPython's
+  `InterfaceError` naming the class and parameter index.
+  `print()` writes each argument, separator and end as
+  separate pieces (converting each argument only when
+  its turn comes), `sep=None`/`end=None` mean the
+  defaults, and invalid `sep`/`end`/`file` raise
+  CPython's `TypeError`/`AttributeError` messages.
+  `sys.unraisablehook` is honoured for exceptions in
+  `__del__`, generator/coroutine finalizers, weakref and
+  `finalize` callbacks, `atexit` callbacks and
+  `gc.callbacks`, with CPython's default format, hook
+  argument fields, and hook-raising/non-callable-hook
+  reports; `atexit` and `gc` are implemented in
+  Pyroboros itself for this (the rest of both modules
+  keeps its host identity)
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1160,8 +1202,20 @@ python3 pyroboros.py examples/demo.py
   doctest's unexpected-exception traceback shows the
   example frame instead of CPython's `doctest.py` exec
   frame, `doctest.debug`/`debug_src` still use the host
-  debugger, and mock `autospec` of an interpreted class
-  does not enforce its methods' signatures).
+  debugger, mock `autospec` of an interpreted class
+  does not enforce its methods' signatures,
+  `memoryview(obj).obj` is the payload/wrapper rather
+  than the interpreted instance, a `tzinfo` subclass
+  finalizes only after a gc cycle (its payload keeps it
+  alive), assigning `gc.callbacks = [...]` does not
+  reach the collector, a `weakref.finalize` callback
+  raising at interpreter shutdown is reported as
+  unraisable instead of through `sys.excepthook`, and
+  at the nested self-hosting level a `datetime` holding
+  an interpreted `tzinfo` and `sqlite3` adapter
+  registration do not work yet, though buffer/`__bytes__`,
+  `print` pieces, unraisable reporting and subclass
+  parameter binding do).
   PEP 695 type parameters/aliases are implemented in Pyroboros
   itself (the host `typing` objects evaluate eagerly);
   `isinstance` and `typing.get_origin`/`get_args` recognise
@@ -1170,7 +1224,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-571 differential tests: every snippet must print exactly what CPython
+583 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

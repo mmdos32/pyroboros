@@ -12214,6 +12214,457 @@ show('is then return', 'x is 1\\nreturn')
 show('return is', 'return x is 1')
 show('escape then return', "x='\\\\d'\\nreturn")
 """,
+    # tzinfo subclass instances in datetime/time (v0.57)
+    """
+from datetime import datetime, timedelta, tzinfo, timezone, time, date
+class Fixed(tzinfo):
+    def utcoffset(self, dt): return timedelta(hours=3, minutes=30)
+    def tzname(self, dt): return 'IRST'
+    def dst(self, dt): return timedelta(0)
+dt = datetime(2027, 1, 2, 12, 0, tzinfo=Fixed())
+print(dt.utcoffset(), dt.tzname(), dt.dst())
+print(dt.astimezone(timezone.utc).hour, dt.isoformat())
+print(datetime(2027, 1, 2, tzinfo=timezone.utc).astimezone(Fixed()).hour)
+print(time(12, 0, tzinfo=Fixed()).utcoffset())
+f = Fixed()
+print(isinstance(f, tzinfo), type(f).__name__, f.utcoffset(None), vars(f))
+print(dt.replace(tzinfo=Fixed()).utcoffset())
+print(datetime.combine(date(2027, 1, 2), time(12, 0),
+                       tzinfo=Fixed()).utcoffset())
+print(dt.tzinfo.utcoffset(dt), type(dt.tzinfo).__name__,
+      dt.tzinfo is dt.tzinfo)
+""",
+    # tzinfo subclass state, fromutc, copy/pickle (v0.57)
+    """
+from datetime import datetime, timedelta, tzinfo, timezone
+import copy, pickle
+class Fixed(tzinfo):
+    def utcoffset(self, dt): return timedelta(hours=3, minutes=30)
+    def tzname(self, dt): return 'IRST'
+    def dst(self, dt): return timedelta(0)
+class Sub(Fixed):
+    pass
+print(datetime(2027, 1, 2, tzinfo=Sub()).utcoffset())
+class WithInit(tzinfo):
+    def __init__(self, hours): self.hours = hours
+    def utcoffset(self, dt): return timedelta(hours=self.hours)
+    def tzname(self, dt): return 'W'
+    def dst(self, dt): return timedelta(0)
+print(datetime(2027, 1, 2, tzinfo=WithInit(5)).utcoffset())
+class NoImpl(tzinfo):
+    pass
+try:
+    print(datetime(2027, 1, 2, tzinfo=NoImpl()).utcoffset())
+except NotImplementedError as e:
+    print('NotImplementedError', e)
+class FromUTC(tzinfo):
+    def utcoffset(self, dt): return timedelta(hours=2)
+    def tzname(self, dt): return 'F'
+    def dst(self, dt): return timedelta(0)
+    def fromutc(self, dt):
+        print('fromutc called')
+        return dt + timedelta(hours=2)
+print(datetime(2027, 1, 2, 12,
+               tzinfo=timezone.utc).astimezone(FromUTC()))
+f = Fixed()
+dt = datetime(2027, 1, 2, 12, 0, tzinfo=Fixed())
+print(copy.copy(f) is f, type(pickle.loads(pickle.dumps(f))).__name__)
+print(datetime(2027, 1, 2,
+               tzinfo=pickle.loads(pickle.dumps(f))).utcoffset())
+print(pickle.loads(pickle.dumps(dt)).utcoffset())
+print(copy.deepcopy(dt).utcoffset(), copy.deepcopy(f).utcoffset(None))
+print(copy.copy(dt).utcoffset())
+""",
+    # __buffer__/__release_buffer__ (v0.57)
+    """
+class B:
+    def __init__(self, data=b'abc'):
+        self.data = bytearray(data)
+        self.log = []
+    def __buffer__(self, flags):
+        self.log.append(('buffer', flags))
+        return memoryview(self.data)
+    def __release_buffer__(self, view):
+        self.log.append(('release', type(view).__name__))
+b = B()
+mv = memoryview(b)
+print(mv.tobytes(), mv.format, mv.readonly,
+      type(mv).__name__, isinstance(mv, memoryview))
+print(b.log)
+child = mv[1:]
+mv.release()
+print('after parent', b.log, child.tobytes())
+child.release()
+print('after child', b.log)
+b2 = B()
+print(bytes(b2), b2.log)
+b3 = B()
+print(bytearray(b3), b3.log)
+class Bad:
+    def __buffer__(self, flags): return b'abc'
+try:
+    memoryview(Bad())
+except TypeError as e:
+    print('bad', e)
+class Plain:
+    pass
+for fn in [lambda: memoryview(Plain()), lambda: bytes(Plain()),
+           lambda: bytearray(Plain())]:
+    try:
+        fn()
+    except TypeError as e:
+        print('TypeError', e)
+""",
+    # buffer objects in host consumers (v0.57)
+    """
+import array, base64, hashlib, io, struct, zlib
+class B:
+    def __init__(self, data=b'abc'):
+        self.data = bytearray(data)
+        self.log = []
+    def __buffer__(self, flags):
+        self.log.append(('buffer', flags))
+        return memoryview(self.data)
+    def __release_buffer__(self, view):
+        self.log.append(('release', type(view).__name__))
+b = B()
+print(hashlib.md5(b).hexdigest()[:6], b.log)
+b = B()
+buf = io.BytesIO()
+buf.write(b)
+print(buf.getvalue(), b.log)
+b = B()
+print(zlib.decompress(zlib.compress(b)), b.log)
+b = B()
+print(base64.b64encode(b), b.log)
+b = B()
+print(b','.join([b]), b.log)
+try:
+    print(struct.pack('3s', B()))
+except Exception as e:
+    print('struct', type(e).__name__, e)
+try:
+    print(array.array('b', B()))
+except TypeError as e:
+    print('array', e)
+class Bad:
+    def __buffer__(self, flags): raise ValueError('buffer boom')
+try:
+    hashlib.md5(Bad())
+except ValueError as e:
+    print('hashlib bad', e)
+try:
+    b','.join([Bad()])
+except TypeError as e:
+    print('join bad', e)
+try:
+    b','.join([1, b'a'])
+except TypeError as e:
+    print('join item', e)
+print(b','.join([memoryview(b'a'), bytearray(b'b')]))
+""",
+    # __bytes__ (v0.57)
+    """
+class C:
+    def __bytes__(self): return b'xyz'
+print(bytes(C()))
+try:
+    print(bytearray(C()))
+except TypeError as e:
+    print('bytearray C', e)
+class SubBytes(bytes):
+    def __bytes__(self): return b'override'
+    def __buffer__(self, flags):
+        print('sub buffer', flags)
+        return memoryview(b'bufview')
+print(bytes(SubBytes(b'abc')),
+      memoryview(SubBytes(b'abc')).tobytes())
+print(b','.join([SubBytes(b'abc')]))
+class MyInt(int):
+    def __bytes__(self): return b'myint'
+print(bytes(MyInt(3)))
+class BadRet:
+    def __bytes__(self): return bytearray(b'x')
+try:
+    print(bytes(BadRet()))
+except TypeError as e:
+    print('bad return', e)
+class SubRet:
+    def __bytes__(self): return SubBytes(b'abc')
+print(bytes(SubRet()), type(bytes(SubRet())).__name__)
+class Both:
+    def __bytes__(self): return b'frombytes'
+    def __iter__(self): return iter([65])
+print(bytes(Both()))
+""",
+    # memoryview of writable/subclass buffers (v0.57)
+    """
+import array
+mv = memoryview(bytearray(b'xyz'))
+mv[0] = 65
+print(mv.tobytes(), mv.tolist(), mv.readonly)
+print(memoryview(array.array('i', [1, 2])).tolist())
+print(memoryview(array.array('i', [1, 2])).format)
+class MyBytes(bytes): pass
+class MyByteArray(bytearray): pass
+class MyArray(array.array): pass
+print(memoryview(MyBytes(b'ab')).tobytes())
+ba = MyByteArray(b'xy')
+mv = memoryview(ba)
+mv[0] = 65
+print(ba, mv.tobytes())
+print(memoryview(MyArray('i', [3, 4])).tolist())
+print(memoryview(object=b'ab').tobytes())
+for fn in [lambda: memoryview(), lambda: memoryview(b'a', b'b'),
+           lambda: memoryview(1), lambda: memoryview('ab')]:
+    try:
+        fn()
+    except TypeError as e:
+        print('TypeError', e)
+print(type(memoryview).__name__,
+      isinstance(memoryview(b'a'), memoryview))
+try:
+    class MyMV(memoryview):
+        pass
+except TypeError as e:
+    print('MyMV', e)
+""",
+    # bytes/bytearray arguments (v0.57)
+    """
+print(bytes(), bytes(3), bytes([65, 66]), bytes('ab', 'utf-8'))
+print(bytearray(), bytearray(2), bytearray(b'ab'))
+print(bytes(source=b'ab'), bytearray(source=b'ab'))
+print(bytes(source='ab', encoding='utf-8'))
+class Iter:
+    def __iter__(self): return iter([65, 66])
+print(bytes(Iter()), bytearray(Iter()))
+def gen():
+    yield 65
+    yield 66
+print(bytes(gen()))
+for fn in [lambda: bytes(None), lambda: bytearray(None),
+           lambda: bytes(3.5), lambda: bytes(-1),
+           lambda: bytes([65, 256]), lambda: bytes(['a']),
+           lambda: bytes(b'ab', 'utf-8'),
+           lambda: bytes('ab', errors='strict'),
+           lambda: bytes(errors='strict'),
+           lambda: bytes(foo=1),
+           lambda: bytes(b'ab', source=b'cd'),
+           lambda: bytes(b'ab', encoding=None),
+           lambda: bytes('ab', 'utf-8', errors=None),
+           lambda: bytes(encoding=None),
+           lambda: bytes(1, 2, 3, 4)]:
+    try:
+        print(fn())
+    except Exception as e:
+        print(type(e).__name__, e)
+""",
+    # print writes piece by piece (v0.57)
+    """
+class W:
+    def __init__(self): self.parts = []
+    def write(self, s):
+        self.parts.append(s)
+        return len(s)
+    def flush(self): self.parts.append('<flush>')
+w = W()
+print('a', 'b', sep='-', end='!', file=w, flush=True)
+print(w.parts)
+w = W()
+print(file=w)
+print(w.parts)
+w = W()
+print('x', file=w)
+print(w.parts)
+print('a', sep=None, end=None)
+for fn in [lambda: print('a', sep=1), lambda: print('a', end=1),
+           lambda: print('a', file=object())]:
+    try:
+        fn()
+    except Exception as e:
+        print(type(e).__name__, e)
+class Bad:
+    def __str__(self): raise ValueError('str boom')
+w = W()
+try:
+    print('a', Bad(), 'c', file=w)
+except ValueError as e:
+    print(e, w.parts)
+class MyStr(str): pass
+w = W()
+print('a', 'b', sep=MyStr('-'), end=MyStr('!'), file=w)
+print(w.parts)
+""",
+    # sys.unraisablehook (v0.57)
+    """
+import gc, sys, weakref
+log = []
+old = sys.unraisablehook
+sys.unraisablehook = lambda a: log.append(
+    (a.exc_type.__name__, str(a.exc_value), a.err_msg,
+     type(a.object).__name__,
+     getattr(a.object, '__qualname__', None),
+     a.exc_traceback is not None, len(a), isinstance(a, tuple)))
+class C:
+    def __del__(self):
+        raise ValueError('del boom')
+c = C()
+del c
+gc.collect()
+print('del', log)
+log.clear()
+class MyErr(Exception): pass
+class D:
+    def __del__(self):
+        raise MyErr('custom del')
+d = D()
+del d
+gc.collect()
+print('custom del', log)
+log.clear()
+def gen():
+    try:
+        yield 1
+    finally:
+        raise ValueError('gen close')
+g = gen()
+next(g)
+del g
+gc.collect()
+print('gen', log)
+log.clear()
+class E: pass
+e = E()
+r = weakref.ref(e, lambda ref: 1 / 0)
+del e
+gc.collect()
+print('weakref', log)
+log.clear()
+e2 = E()
+weakref.finalize(e2, lambda: 1 / 0)
+del e2
+gc.collect()
+print('finalize', log)
+log.clear()
+def badcb(phase, info):
+    raise MyErr('gc boom')
+gc.callbacks.append(badcb)
+print('callbacks', badcb in gc.callbacks,
+      gc.callbacks[-1] is badcb, list(gc.callbacks)[-1] is badcb)
+gc.collect()
+print('gc', log)
+gc.callbacks.remove(badcb)
+print('callbacks after remove', badcb in gc.callbacks)
+sys.unraisablehook = old
+""",
+    # atexit callback exceptions are unraisable (v0.57)
+    """
+import atexit, sys
+log = []
+old = sys.unraisablehook
+sys.unraisablehook = lambda a: log.append(
+    (a.exc_type.__name__, str(a.exc_value), a.err_msg,
+     type(a.object).__name__))
+class MyErr(Exception): pass
+def bye():
+    raise MyErr('custom bye')
+print(atexit.register(bye) is bye)
+atexit._run_exitfuncs()
+print(log)
+sys.unraisablehook = old
+try:
+    atexit.register(42)
+except TypeError as e:
+    print('TypeError', e)
+calls = []
+def f(x):
+    calls.append(x)
+atexit.register(f, 1)
+atexit.unregister(f)
+atexit._run_exitfuncs()
+print('calls', calls)
+""",
+    # sqlite3 adapters and converters (v0.57)
+    """
+import sqlite3
+con = sqlite3.connect(':memory:')
+con.execute('create table t (a, b)')
+class Point:
+    def __init__(self, x, y): self.x, self.y = x, y
+sqlite3.register_adapter(Point, lambda p: f'{p.x};{p.y}')
+sqlite3.register_converter(
+    'point', lambda b: Point(*map(int, b.decode().split(';'))))
+con.execute('insert into t values (?, ?)', (Point(3, 4), 1))
+print(con.execute('select a, b from t').fetchall())
+con2 = sqlite3.connect(':memory:',
+                       detect_types=sqlite3.PARSE_DECLTYPES)
+con2.execute('create table p (pt point)')
+con2.execute('insert into p values (?)', (Point(5, 6),))
+pt = con2.execute('select pt from p').fetchone()[0]
+print(pt.x, pt.y, type(pt).__name__)
+class MyInt(int): pass
+class MyStr(str): pass
+class MyFloat(float): pass
+class MyBytes(bytes): pass
+con.execute('insert into t values (?, ?)', (MyInt(5), MyStr('x')))
+con.execute('insert into t values (?, ?)',
+            (MyFloat(1.5), MyBytes(b'y')))
+print(con.execute(
+    'select a, typeof(a), b, typeof(b) from t').fetchall()[1:])
+con.executemany('insert into t values (?, ?)',
+                [(Point(1, 1), 0), (Point(2, 2), 0)])
+con.execute('insert into t values (:pt, :n)',
+            {'pt': Point(9, 9), 'n': 3})
+print(con.execute('select a, b from t').fetchall()[-1])
+""",
+    # sqlite3 __conform__, adapt, unsupported types (v0.57)
+    """
+import sqlite3
+con = sqlite3.connect(':memory:')
+con.execute('create table t (a, b)')
+class Conform:
+    def __conform__(self, protocol):
+        print('conform', protocol is sqlite3.PrepareProtocol)
+        return 'conformed'
+con.execute('insert into t values (?, ?)', (Conform(), 2))
+print(con.execute('select a from t').fetchall()[-1])
+class Unsupported: pass
+for value in [Unsupported(), lambda: 1, Unsupported]:
+    try:
+        con.execute('insert into t values (?, ?)', (1, value))
+    except Exception as e:
+        print(type(e).__name__, e)
+class Point:
+    def __init__(self, x, y): self.x, self.y = x, y
+class SubPoint(Point): pass
+sqlite3.register_adapter(Point, lambda p: f'{p.x};{p.y}')
+try:
+    con.execute('insert into t values (?, ?)', (SubPoint(1, 2), 0))
+except Exception as e:
+    print('subclass', type(e).__name__, e)
+class BadAdapter: pass
+sqlite3.register_adapter(BadAdapter, lambda v: 1 / 0)
+try:
+    con.execute('insert into t values (?, ?)', (BadAdapter(), 0))
+except ZeroDivisionError as e:
+    print('adapter raises', e)
+class MyErr(Exception): pass
+class BadAdapter2: pass
+def bad_adapter(v):
+    raise MyErr('adapter custom')
+sqlite3.register_adapter(BadAdapter2, bad_adapter)
+try:
+    con.execute('insert into t values (?, ?)', (BadAdapter2(), 0))
+except MyErr as e:
+    print('adapter custom', e)
+print(sqlite3.adapt(Point(7, 8), sqlite3.PrepareProtocol))
+print(sqlite3.adapt(Conform(), sqlite3.PrepareProtocol))
+try:
+    sqlite3.adapt(Unsupported(), sqlite3.PrepareProtocol)
+except Exception as e:
+    print('adapt unsupported', type(e).__name__, e)
+print(sqlite3.adapt(Unsupported(), sqlite3.PrepareProtocol, 'alt'))
+""",
 ]
 
 
@@ -12674,6 +13125,58 @@ class ShutdownFinalizationTests(unittest.TestCase):
             "    def __del__(self):\n"
             "        print('C del')\n"
             "obj = C()\n"
+            "print('main done')\n")
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with tempfile.TemporaryDirectory() as tmp:
+            prog = os.path.join(tmp, "prog.py")
+            with open(prog, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            results = []
+            for argv in ([sys.executable, prog],
+                         [sys.executable,
+                          os.path.join(root, "pyroboros.py"), prog]):
+                result = subprocess.run(
+                    argv, capture_output=True, text=True,
+                    timeout=60)
+                results.append((
+                    result.returncode,
+                    re.sub(r"0x[0-9a-f]+", "0xADDR",
+                           result.stdout),
+                    re.sub(r"0x[0-9a-f]+", "0xADDR",
+                           result.stderr)))
+        self.assertEqual(results[0], results[1])
+
+
+class UnraisableTests(unittest.TestCase):
+    def test_cli_unraisable_matches_cpython(self):
+        # The default sys.unraisablehook format for a
+        # __del__ and an atexit callback, a hook that itself
+        # raises, and a non-callable hook (v0.57).
+        import re
+        import subprocess
+        import tempfile
+        source = (
+            "import atexit, gc, sys\n"
+            "class C:\n"
+            "    def __del__(self):\n"
+            "        raise ValueError('del boom')\n"
+            "c = C()\n"
+            "del c\n"
+            "gc.collect()\n"
+            "def bad_hook(args):\n"
+            "    raise KeyError('hook boom')\n"
+            "sys.unraisablehook = bad_hook\n"
+            "c = C()\n"
+            "del c\n"
+            "gc.collect()\n"
+            "sys.unraisablehook = 42\n"
+            "c = C()\n"
+            "del c\n"
+            "gc.collect()\n"
+            "sys.unraisablehook = sys.__unraisablehook__\n"
+            "def bye():\n"
+            "    raise ValueError('bye boom')\n"
+            "atexit.register(bye)\n"
             "print('main done')\n")
         root = os.path.join(os.path.dirname(__file__), "..")
         with tempfile.TemporaryDirectory() as tmp:

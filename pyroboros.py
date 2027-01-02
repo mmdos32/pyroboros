@@ -28,7 +28,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.56.0"
+VERSION = "0.57.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -6252,8 +6252,6 @@ def _warn_unawaited_coroutine(interp, coro):
                         source=coro)
     except BaseException as exc:
         try:
-            warn_line = "    warn(msg, category=" \
-                "RuntimeWarning, stacklevel=2, source=coro)"
             warn_lineno = 0
             code = warnings._warn_unawaited_coroutine.__code__
             linecache = importlib.import_module("linecache")
@@ -6264,64 +6262,199 @@ def _warn_unawaited_coroutine(interp, coro):
                         .startswith("warn(msg,"):
                     warn_lineno = lineno
                     break
-            print("Exception ignored in: %r" % (coro,),
-                  file=sys.stderr)
-            print("Traceback (most recent call last):",
-                  file=sys.stderr)
-            print('  File "%s", line %d, in '
-                  "_warn_unawaited_coroutine"
-                  % (warnings.__file__, warn_lineno),
-                  file=sys.stderr)
-            print(warn_line, file=sys.stderr)
-            print("%s: %s" % (type(exc).__name__, exc),
-                  file=sys.stderr)
+            _report_unraisable(
+                coro, exc, interp,
+                frames_override=[(
+                    warnings.__file__, warn_lineno,
+                    "_warn_unawaited_coroutine", None)])
         except Exception:
             pass
 
 
-def _print_exception_ignored(obj, exc, interp, body_record=None):
-    """An exception escaping a generator/coroutine close in
-    its finalizer, reported the way CPython reports a
-    deallocator exception: "Exception ignored in: <...>"
-    and the interpreted traceback.  The frames above the
-    body (the del statement and its callers) are not in
-    CPython's traceback for an exception the body raised,
-    so they are stripped; a RuntimeError for a body that
-    yielded again has only the dropping frame, which the
-    caller snapshot supplies."""
+class _UnraisableHookArgs(tuple):
+    """sys.unraisablehook's argument: a tuple of
+    (exc_type, exc_value, exc_traceback, err_msg, object)
+    with named fields, like CPython's UnraisableHookArgs
+    (which sys itself does not expose in 3.12)."""
+
+    __slots__ = ()
+
+    @property
+    def exc_type(self):
+        return self[0]
+
+    @property
+    def exc_value(self):
+        return self[1]
+
+    @property
+    def exc_traceback(self):
+        return self[2]
+
+    @property
+    def err_msg(self):
+        return self[3]
+
+    @property
+    def object(self):
+        return self[4]
+
+    def __repr__(self):
+        return ("UnraisableHookArgs(exc_type=%r, "
+                "exc_value=%r, exc_traceback=%r, "
+                "err_msg=%r, object=%r)" % tuple(self))
+
+
+_UnraisableHookArgs.__module__ = "sys"
+_UnraisableHookArgs.__qualname__ = "UnraisableHookArgs"
+_UnraisableHookArgs.__name__ = "UnraisableHookArgs"
+
+
+def _write_stderr(interp, text):
+    stream = sys.stderr
+    if isinstance(stream, PyInstance) and interp is not None:
+        write = interp.get_attr(stream, "write", None)
+        interp.call_value(write, [text], {}, None)
+    else:
+        stream.write(text)
+
+
+def _report_unraisable(obj, exc, interp, err_msg=None,
+                       body_record=None, strip_name=None,
+                       frames_override=None):
+    """An exception with nowhere to propagate -- a __del__,
+    a generator/coroutine close in its finalizer, a weakref
+    or finalize callback, an atexit callback -- reported
+    through sys.unraisablehook the way CPython reports it:
+    a custom hook receives UnraisableHookArgs, the default
+    prints "Exception ignored in: <...>" (or the err_msg)
+    and the traceback with no context chain, and a hook
+    that itself raises is reported under
+    "Exception ignored in sys.unraisablehook:".  The frames
+    above the body (the del statement and its callers) are
+    not in CPython's traceback for an exception the body
+    raised, so they are stripped; a RuntimeError for a body
+    that yielded again has only the dropping frame, which
+    the caller snapshot supplies."""
     try:
         if isinstance(exc, _Raise):
             raised = exc
+        elif isinstance(exc, _PyroRaised):
+            raised = _Raise(exc.value)
+            raised.pyro_frames = exc.pyro_frames
         else:
             raised = _Raise(exc)
             raised.pyro_frames = getattr(
                 exc, "pyro_frames", None)
+        if frames_override is not None:
+            raised.pyro_frames = frames_override
         frames = raised.pyro_frames
         if frames and body_record is not None:
             for index, entry in enumerate(frames):
                 if len(entry) > 3 and entry[3] is body_record:
                     frames = frames[index:]
                     raised.pyro_frames = frames
-                    if _is_exception_value(raised.value):
-                        _set_tb_entries(raised.value, frames, 0)
                     break
-        if not raised.pyro_frames and interp is not None:
+        elif frames and strip_name is not None:
+            for index, entry in enumerate(frames):
+                if entry[2] == strip_name:
+                    raised.pyro_frames = frames[index:]
+                    break
+        if not raised.pyro_frames and interp is not None \
+                and frames_override is None:
             record = _caller_record(interp)
             if record is not None:
                 raised.pyro_frames = [
                     (record.filename, record.line, record.name,
                      record)]
-        if not raised.pyro_frames and \
-                _is_exception_value(raised.value):
-            # No interpreted frame to show (shutdown): do
-            # not leak the interpreter's own host frames.
-            _clear_host_traceback(raised.value)
-        print("Exception ignored in: %r" % (obj,),
-              file=sys.stderr)
-        print(format_error(raised, interp, chain=False),
-              file=sys.stderr)
+        if _is_exception_value(raised.value):
+            if raised.pyro_frames:
+                _set_tb_entries(
+                    raised.value, raised.pyro_frames, 0)
+            else:
+                # No interpreted frame to show (shutdown):
+                # do not leak the interpreter's own host
+                # frames.
+                _clear_host_traceback(raised.value)
+        hook = sys.unraisablehook
+        if hook is sys.__unraisablehook__:
+            header = "%s: %r" % (
+                err_msg or "Exception ignored in", obj)
+            _write_stderr(interp, header + "\n")
+            if interp is not None:
+                _write_stderr(
+                    interp,
+                    format_error(raised, interp, chain=False)
+                    + "\n")
+            else:
+                value = raised.value
+                _write_stderr(
+                    interp, "%s: %s\n" % (
+                        type(value).__name__, value))
+            return
+        value = raised.value
+        exc_type = value.cls if isinstance(value, PyInstance) \
+            else type(value)
+        args = _UnraisableHookArgs((
+            exc_type, value,
+            _get_traceback(value)
+            if _is_exception_value(value) else None,
+            err_msg, obj))
+        try:
+            if interp is not None:
+                interp.call_value(hook, [args], {}, None)
+            else:
+                hook(args)
+        except BaseException as hook_exc:
+            if isinstance(hook_exc, _Raise):
+                hook_raised = hook_exc
+            elif isinstance(hook_exc, _PyroRaised):
+                hook_raised = _Raise(hook_exc.value)
+                hook_raised.pyro_frames = \
+                    hook_exc.pyro_frames
+            else:
+                hook_raised = _Raise(hook_exc)
+                hook_raised.pyro_frames = getattr(
+                    hook_exc, "pyro_frames", None)
+            hook_name = getattr(hook, "name", None) or \
+                getattr(hook, "__name__", None)
+            frames = hook_raised.pyro_frames
+            if frames and hook_name is not None:
+                for index, entry in enumerate(frames):
+                    if entry[2] == hook_name:
+                        hook_raised.pyro_frames = \
+                            frames[index:]
+                        break
+                else:
+                    hook_raised.pyro_frames = None
+            _write_stderr(
+                interp,
+                "Exception ignored in sys.unraisablehook: "
+                "%r\n" % (hook,))
+            if hook_raised.pyro_frames:
+                _write_stderr(
+                    interp,
+                    format_error(
+                        hook_raised, interp, chain=False)
+                    + "\n")
+            else:
+                hook_value = hook_raised.value
+                if isinstance(hook_value, PyInstance):
+                    text = "%s: %s" % (
+                        hook_value.cls.name,
+                        interp.to_str(hook_value)
+                        if interp is not None else "")
+                else:
+                    text = "%s: %s" % (
+                        type(hook_value).__name__, hook_value)
+                _write_stderr(interp, text + "\n")
     except Exception:
         pass
+
+
+def _print_exception_ignored(obj, exc, interp, body_record=None):
+    _report_unraisable(
+        obj, exc, interp, body_record=body_record)
 
 
 def _check_method_args(owner, name, args, kwargs, count=None):
@@ -10379,7 +10512,10 @@ def _resolve_type(value):
         return value
     try:
         return _TYPE_WRAPPERS.get(value, value)
-    except TypeError:
+    except (TypeError, ValueError):
+        # Unhashable (list/dict/set: TypeError) or a writable
+        # memoryview, whose hash raises ValueError: neither is
+        # a type wrapper.
         return value
 
 
@@ -11010,7 +11146,13 @@ class PyClass:
         host subclass of the base (see _payload_class_for)
         whose attribute access delegates back to the
         interpreted subclass, so handle_starttag and other
-        overrides dispatch like CPython."""
+        overrides dispatch like CPython.  A plain C base
+        (datetime.tzinfo: same size as object, no Python
+        methods) needs the payload too: host C code
+        type-checks its instances (datetime(tzinfo=...)
+        rejects the wrapper outright) and calls the
+        subclass's utcoffset/tzname/dst/fromutc through
+        the payload's delegating attribute access."""
         for entry in self._full_mro[1:]:
             if not isinstance(entry, type) or \
                     entry is _host_builtins.object:
@@ -11026,6 +11168,20 @@ class PyClass:
                 return entry
             if type(entry) is type and \
                     _uses_zero_arg_super(entry):
+                self._plain_host_base = True
+                return entry
+            if type(entry) is type and \
+                    entry.__module__ != "typing" and \
+                    not any(isinstance(
+                        value,
+                        (types.FunctionType, classmethod,
+                         staticmethod, property))
+                        for klass in entry.__mro__[:-1]
+                        for value in klass.__dict__.values()):
+                # A plain C base (datetime.tzinfo).  typing
+                # is excluded: Generic/Protocol carry no
+                # Python methods either, and their instances
+                # must not gain a payload.
                 self._plain_host_base = True
                 return entry
         return None
@@ -11045,6 +11201,17 @@ class PyClass:
                 "__qualname__": self.namespace.get(
                     "__qualname__", self.name),
                 "_pyroboros_plain_payload": True,
+                # The payload keeps its interpreted owner
+                # alive, the way a host object holding the
+                # subclass instance would: a datetime holds
+                # its tzinfo, so datetime(tzinfo=Fixed())
+                # must not lose the Fixed instance (and its
+                # utcoffset override) to the collector while
+                # the datetime lives.  A slot, not the shared
+                # __dict__, so vars() stays clean; the
+                # resulting instance<->payload cycle is
+                # collectable like any other.
+                "__slots__": ("_pyroboros_owner",),
                 "__getattribute__":
                     _plain_payload_getattribute,
                 "__getattr__": _plain_payload_getattr,
@@ -11512,6 +11679,56 @@ def _check_weakrefable(obj):
             % obj.cls.name)
 
 
+def _interp_of_callable(value):
+    interp = getattr(value, "interp", None)
+    if interp is not None:
+        return interp
+    if isinstance(value, PyInstance):
+        method = value.cls.find("__call__")
+        return getattr(method, "interp", None)
+    return None
+
+
+def _call_callback(callback, args):
+    """Call a host-invoked callback (weakref, finalize,
+    atexit, gc) the interpreted way when it is interpreted,
+    so its exceptions travel as _Raise with frames."""
+    interp = _interp_of_callable(callback)
+    if interp is not None:
+        return interp.call_value(
+            callback, list(args), {}, None)
+    return callback(*args)
+
+
+def _wrap_unraisable_callback(callback, obj=None,
+                              err_msg=None):
+    """A host-invoked callback whose exception CPython
+    reports through sys.unraisablehook (a weakref callback,
+    whose unraisable object is the callback itself; a
+    finalize/atexit callback, whose object/err_msg the
+    caller supplies) instead of propagating it into host
+    machinery, where a custom exception would leak as
+    _PyroRaised."""
+    def wrapped(*args, **kwargs):
+        try:
+            if kwargs:
+                interp = _interp_of_callable(callback)
+                if interp is not None:
+                    return interp.call_value(
+                        callback, list(args), kwargs, None)
+                return callback(*args, **kwargs)
+            return _call_callback(callback, args)
+        except BaseException as exc:
+            _report_unraisable(
+                callback if obj is None else obj, exc,
+                _interp_of_callable(callback),
+                err_msg=err_msg,
+                strip_name=getattr(callback, "name", None)
+                or getattr(callback, "__name__", None))
+            return None
+    return wrapped
+
+
 class _WeakRef(weakref.ref):
     """weakref.ref for interpreted code: the referent is the
     interpreted instance itself, never its host payload (a
@@ -11527,7 +11744,8 @@ class _WeakRef(weakref.ref):
         _check_weakrefable(obj)
         if callback is None:
             return super().__new__(cls, obj)
-        return super().__new__(cls, obj, callback)
+        return super().__new__(
+            cls, obj, _wrap_unraisable_callback(callback))
 
     def __call__(self):
         # Explicit, so the reference stays callable when
@@ -12529,6 +12747,13 @@ _PLAIN_PAYLOAD_CLASSES = {}
 
 
 def _plain_payload_owner(payload):
+    try:
+        owner = object.__getattribute__(
+            payload, "_pyroboros_owner")
+    except AttributeError:
+        owner = None
+    if owner is not None:
+        return owner
     entry = _PLAIN_PAYLOAD_OWNERS.get(id(payload))
     if entry is None or entry[0]() is not payload:
         return None
@@ -12589,6 +12814,11 @@ def _register_plain_payload(instance, payload):
     def cleanup(_ref, key=id(payload)):
         _PLAIN_PAYLOAD_OWNERS.pop(key, None)
     try:
+        object.__setattr__(
+            payload, "_pyroboros_owner", instance)
+    except (AttributeError, TypeError):
+        pass
+    try:
         _PLAIN_PAYLOAD_OWNERS[id(payload)] = (
             weakref.ref(payload, cleanup),
             weakref.ref(instance))
@@ -12612,7 +12842,8 @@ def _plain_payload_defining_entry(cls, name):
 
 def _plain_payload_getattribute(payload, name):
     if name in ("__class__", "__dict__", "__weakref__",
-                "_pyroboros_plain_payload"):
+                "_pyroboros_plain_payload",
+                "_pyroboros_owner"):
         return object.__getattribute__(payload, name)
     owner = _plain_payload_owner(payload)
     if owner is None:
@@ -13937,18 +14168,23 @@ class PyInstance:
             try:
                 interp.call_value(interp.bind_maybe(method, self),
                                   [], {}, None)
-            except _Raise as exc:
-                print("Exception ignored in: %r" % (self,),
-                      file=sys.stderr)
-                print(format_error(exc, interp, chain=False),
-                      file=sys.stderr)
+            except BaseException as exc:
+                # CPython's unraisable object for a __del__
+                # is the destructor function itself, and
+                # the traceback starts at its frame.
+                _report_unraisable(
+                    method, exc, interp, strip_name="__del__")
             return
-        if isinstance(method, _StaticMethod):
-            method.func()
-        elif isinstance(method, _ClassMethod):
-            method.func(self.cls)
-        elif callable(method):
-            method(self)
+        try:
+            if isinstance(method, _StaticMethod):
+                method.func()
+            elif isinstance(method, _ClassMethod):
+                method.func(self.cls)
+            elif callable(method):
+                method(self)
+        except BaseException as exc:
+            interp = getattr(method, "interp", None)
+            _report_unraisable(method, exc, interp)
 
     def __repr__(self):
         method = self.cls.find("__repr__")
@@ -14143,6 +14379,38 @@ class PyInstance:
             return False
         raise TypeError("argument of type %r is not iterable"
                         % self.cls.name)
+
+    def __buffer__(self, flags):
+        # PEP 688: host C code requesting a buffer (hashlib,
+        # zlib, io writes, memoryview itself) reaches the
+        # interpreted __buffer__ through here, with the
+        # consumer's own flags, and the returned memoryview
+        # is validated by the host wrapper exactly as
+        # CPython validates a Python-level __buffer__.
+        result = _host_dunder(self, "__buffer__", (flags,))
+        if result is not _MISSING:
+            return result
+        payload = _payload(self)
+        if payload is not _MISSING:
+            try:
+                return memoryview(payload)
+            except (TypeError, ValueError):
+                pass
+        # No buffer to give: the message most consumers
+        # (zlib, io, os.write, bytes.join, ...) format
+        # themselves in CPython.  memoryview()/bytes()/
+        # bytearray() format theirs in the builtins below,
+        # before the host ever asks here.
+        raise TypeError(
+            "a bytes-like object is required, not %r"
+            % self.cls.name)
+
+    def __release_buffer__(self, view):
+        result = _host_dunder(
+            self, "__release_buffer__", (view,))
+        if result is _MISSING:
+            return None
+        return result
 
     def __getitem__(self, key):
         result = _host_dunder(self, "__getitem__", (key,))
@@ -22288,6 +22556,17 @@ class Interpreter:
                 return (func, args, state) + tuple(rv[3:])
             return (func, args)
         if protocol < 2:
+            if cls._plain_host_base and \
+                    payload is not _MISSING:
+                # The payload class carries an owner slot,
+                # so its own protocol-0 reduce refuses
+                # ("a class that defines __slots__ without
+                # defining __getstate__ cannot be pickled");
+                # the form it produced before the slot --
+                # _reconstructor(cls, object, None) plus
+                # state -- is the answer directly.
+                return (copyreg._reconstructor,
+                        (cls, object, None), state)
             if host_base is not None and \
                     payload is not _MISSING and \
                     host_base.__module__ != "builtins":
@@ -23242,22 +23521,54 @@ class Interpreter:
         items, like CPython."""
         def join(iterable):
             items = []
+            originals = []
             for index, item in enumerate(
                     self.iterate(iterable, node)):
+                originals.append(item)
                 item_payload = _payload(item)
-                if item_payload is not _MISSING:
+                if item_payload is not _MISSING and not (
+                        isinstance(payload, (bytes, bytearray))
+                        and isinstance(item, PyInstance)
+                        and item.cls.find("__buffer__")
+                        is not _MISSING):
+                    # A buffer override wins over the payload
+                    # for bytes/bytearray join, like CPython;
+                    # the item itself goes to the host join,
+                    # which requests its buffer.
                     item = item_payload
-                if not isinstance(item, type(payload)) and \
-                        not (isinstance(payload, bytearray)
-                             and isinstance(
-                                 item, (bytes, bytearray))):
-                    self.error(
-                        "TypeError: sequence item %d: "
-                        "expected %s instance, %s found"
-                        % (index, type(payload).__name__,
-                           self._type_name(item)), node)
+                if isinstance(payload, str):
+                    if not isinstance(item, str):
+                        self.error(
+                            "TypeError: sequence item %d: "
+                            "expected str instance, %s found"
+                            % (index,
+                               self._type_name(
+                                   originals[index])), node)
                 items.append(item)
-            return payload.join(items)
+            if isinstance(payload, str):
+                return payload.join(items)
+            try:
+                return payload.join(items)
+            except TypeError:
+                # Name the first item whose buffer request
+                # fails the way CPython does (a __buffer__
+                # raising anything counts); the host join
+                # would name the PyInstance wrapper.
+                for index, item in enumerate(originals):
+                    try:
+                        view = memoryview(
+                            item if isinstance(
+                                item, PyInstance)
+                            else _unwrap(item))
+                    except Exception:
+                        self.error(
+                            "TypeError: sequence item %d: "
+                            "expected a bytes-like object, "
+                            "%s found"
+                            % (index, self._type_name(item)),
+                            node)
+                    view.release()
+                raise
         return join
 
     def _wrap_payload_result(self, cls, result):
@@ -27220,7 +27531,9 @@ class Interpreter:
             if callback is None:
                 return _register_proxy(weakref.proxy(obj), obj)
             return _register_proxy(
-                weakref.proxy(obj, callback), obj)
+                weakref.proxy(
+                    obj, _wrap_unraisable_callback(callback)),
+                obj)
 
         def getweakrefcount(obj):
             return weakref.getweakrefcount(obj)
@@ -27298,7 +27611,50 @@ class Interpreter:
 
             def __init__(self, obj, func, *args, **kwargs):
                 _check_weakrefable(obj)
-                super().__init__(obj, func, *args, **kwargs)
+                # A callback exception at the referent's
+                # death (or at shutdown) is unraisable with
+                # this finalize as its object, like
+                # CPython; a manual call propagates it, so
+                # __call__ below marks the manual path.
+                self._pyro_manual = False
+                holder = [self]
+
+                def wrapped(*call_args, **call_kwargs):
+                    interp = _interp_of_callable(func)
+                    try:
+                        if interp is not None:
+                            return interp.call_value(
+                                func, list(call_args),
+                                call_kwargs, None)
+                        return func(*call_args, **call_kwargs)
+                    except BaseException as exc:
+                        if holder[0]._pyro_manual:
+                            raise
+                        _report_unraisable(
+                            holder[0], exc, interp,
+                            strip_name=getattr(
+                                func, "name", None)
+                            or getattr(
+                                func, "__name__", None))
+                        return None
+
+                super().__init__(obj, wrapped, *args, **kwargs)
+
+            def __call__(self, _=None):
+                # The weakref callback passes the reference
+                # (death: unraisable); a bare call is manual
+                # (propagates), except weakref's own
+                # _exitfunc at shutdown, whose callback
+                # exception CPython prints through
+                # excepthook -- reporting it unraisable here
+                # at least keeps interpreter frames out.
+                caller = sys._getframe(1).f_code.co_name
+                self._pyro_manual = _ is None and \
+                    caller != "_exitfunc"
+                try:
+                    return super().__call__(_)
+                finally:
+                    self._pyro_manual = False
 
         for cls in (WeakValueDictionary, WeakKeyDictionary,
                     WeakSet, finalize):
@@ -27309,6 +27665,319 @@ class Interpreter:
         env.vars["WeakSet"] = WeakSet
         env.vars["finalize"] = finalize
         return PyModule("weakref", env)
+
+    def _atexit_module(self):
+        # A callback exception at shutdown is unraisable
+        # with err_msg "Exception ignored in atexit
+        # callback" in CPython; registered directly with
+        # the host atexit, an interpreted callback's custom
+        # exception leaked as _PyroRaised in a host
+        # traceback.  `import atexit` therefore returns the
+        # host namespace with register/unregister replaced
+        # by wrapping versions; _run_exitfuncs/_ncallbacks
+        # keep their host identity.  A local atexit.py
+        # still wins (checked in import_module).
+        host = importlib.import_module("atexit")
+        interp = self
+        wrappers = {}
+
+        def register(func, *args, **kwargs):
+            if not interp._is_callable_value(func):
+                raise _Raise(TypeError(
+                    "the first argument must be callable"))
+            wrapped = _wrap_unraisable_callback(
+                func, obj=func,
+                err_msg="Exception ignored in atexit callback")
+            wrappers.setdefault(id(func), []).append(
+                (func, wrapped))
+            host.register(wrapped, *args, **kwargs)
+            return func
+
+        def unregister(func):
+            for _func, wrapped in wrappers.pop(
+                    id(func), []):
+                host.unregister(wrapped)
+            # A function registered with the host directly
+            # (weakref.finalize's _exitfunc) unregisters
+            # through the host too.
+            host.unregister(func)
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "atexit"
+        env.vars["register"] = register
+        env.vars["unregister"] = unregister
+        return PyModule("atexit", env)
+
+    def _gc_module(self):
+        # A gc callback exception is unraisable with the
+        # callback as its object in CPython; appended
+        # directly to the host list, an interpreted
+        # callback's custom exception leaked as
+        # _PyroRaised.  `import gc` therefore returns the
+        # host namespace with callbacks replaced by a list
+        # that wraps appended callbacks and mirrors them
+        # into the host list the collector actually reads;
+        # everything else keeps its host identity.  A local
+        # gc.py still wins (checked in import_module).
+        host = importlib.import_module("gc")
+        host_callbacks = host.callbacks
+
+        class GcCallbacks(list):
+            _pyroboros_keep_args = True
+
+            def _wrap(self, callback):
+                wrapped = _wrap_unraisable_callback(callback)
+                wrapped._pyro_original = callback
+                return wrapped
+
+            def _originals(self):
+                return [getattr(item, "_pyro_original", item)
+                        for item in list.__iter__(self)]
+
+            def append(self, callback):
+                wrapped = self._wrap(callback)
+                list.append(self, wrapped)
+                host_callbacks.append(wrapped)
+
+            def extend(self, callbacks):
+                for callback in callbacks:
+                    self.append(callback)
+
+            def insert(self, index, callback):
+                wrapped = self._wrap(callback)
+                list.insert(self, index, wrapped)
+                host_callbacks.insert(index, wrapped)
+
+            def remove(self, callback):
+                for index, original in enumerate(
+                        self._originals()):
+                    if original is callback or \
+                            original == callback:
+                        del self[index]
+                        return
+                raise ValueError(
+                    "list.remove(x): x not in list")
+
+            def pop(self, index=-1):
+                wrapped = list.pop(self, index)
+                host_callbacks.pop(index)
+                return getattr(
+                    wrapped, "_pyro_original", wrapped)
+
+            def clear(self):
+                list.clear(self)
+                host_callbacks.clear()
+
+            def __setitem__(self, index, callback):
+                if isinstance(index, slice):
+                    callbacks = list(callback)
+                    wrapped = [self._wrap(item)
+                               for item in callbacks]
+                    list.__setitem__(self, index, wrapped)
+                    host_callbacks[index] = wrapped
+                else:
+                    wrapped = self._wrap(callback)
+                    list.__setitem__(self, index, wrapped)
+                    host_callbacks[index] = wrapped
+
+            def __delitem__(self, index):
+                list.__delitem__(self, index)
+                del host_callbacks[index]
+
+            def __iter__(self):
+                return iter(self._originals())
+
+            def __contains__(self, callback):
+                return any(
+                    original is callback or
+                    original == callback
+                    for original in self._originals())
+
+            def __getitem__(self, index):
+                result = list.__getitem__(self, index)
+                if isinstance(index, slice):
+                    return [getattr(
+                        item, "_pyro_original", item)
+                        for item in result]
+                return getattr(result, "_pyro_original",
+                               result)
+
+            def index(self, callback, *args):
+                return self._originals().index(
+                    callback, *args)
+
+            def count(self, callback):
+                return self._originals().count(callback)
+
+            def __repr__(self):
+                return repr(self._originals())
+
+            def __eq__(self, other):
+                if isinstance(other, list):
+                    return self._originals() == list(other)
+                return NotImplemented
+
+            def reverse(self):
+                list.reverse(self)
+                host_callbacks.reverse()
+
+        callbacks = GcCallbacks()
+        # Adopt whatever the host list already holds
+        # (wrappers from an earlier interpreter in this
+        # process unwrap to their originals), so the two
+        # lists start in sync.
+        existing = [getattr(item, "_pyro_original", item)
+                    for item in host_callbacks]
+        host_callbacks.clear()
+        for callback in existing:
+            callbacks.append(callback)
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "gc"
+        env.vars["callbacks"] = callbacks
+        return PyModule("gc", env)
+
+    def _sqlite3_module(self):
+        # The host sqlite3 adapter registry is keyed by the
+        # exact host type, so an interpreted class could not
+        # be adapted at all ("type 'PyInstance' is not
+        # supported") and even a MyInt/MyStr parameter was
+        # rejected instead of binding as int/text.  `import
+        # sqlite3` therefore returns the host namespace with
+        # register_adapter/adapt replaced: adapters for
+        # interpreted classes dispatch through one host
+        # adapter registered for PyInstance, __conform__ is
+        # honoured, payload instances bind as their payload,
+        # and an unsupported interpreted value answers a
+        # sentinel of a host class named like the
+        # interpreted class, so the C binding error names
+        # it ("type 'Point' is not supported") with the
+        # right parameter index.  Everything else (connect,
+        # register_converter, the exception classes, ...)
+        # keeps its host identity.  A local sqlite3.py
+        # still wins (checked in import_module).
+        host = importlib.import_module("sqlite3")
+        interp = self
+        adapters = {}
+        sentinels = {}
+
+        def sentinel(name):
+            cls = sentinels.get(name)
+            if cls is None:
+                cls = type(name, (), {})
+                sentinels[name] = cls
+            return cls()
+
+        def adapt_result(result):
+            if isinstance(result, PyInstance):
+                payload = _payload(result)
+                if payload is not _MISSING:
+                    return payload
+                return sentinel(result.cls.name)
+            if isinstance(result, (PyFunction, PyClass,
+                                   PyModule)):
+                return sentinel(interp._type_name(result))
+            return result
+
+        def call_adapter(adapter, value):
+            if _interp_of_callable(adapter) is not None:
+                return interp.call_value(
+                    adapter, [value], {}, None)
+            return adapter(value)
+
+        def dispatch(value):
+            entry = adapters.get(id(value.cls))
+            if entry is not None and entry[0] is value.cls:
+                return adapt_result(
+                    call_adapter(entry[1], value))
+            # sqlite3.adapters[Point] = fn set directly.
+            adapter = host.adapters.get(value.cls)
+            if adapter is not None:
+                return adapt_result(
+                    call_adapter(adapter, value))
+            conform = value.cls.find("__conform__")
+            if conform is not _MISSING:
+                result = interp.call_value(
+                    interp.bind_maybe(conform, value),
+                    [host.PrepareProtocol], {}, None)
+                if result is not None:
+                    return adapt_result(result)
+            payload = _payload(value)
+            if payload is not _MISSING:
+                return payload
+            return sentinel(value.cls.name)
+
+        def presented_dispatch(value):
+            return sentinel(interp._type_name(value))
+
+        # One host adapter per internal presentation type,
+        # so binding a function/class/module/generator
+        # names it the way CPython does instead of leaking
+        # PyFunction/PyClass/_ThreadGenerator.  Registering
+        # replaces any earlier interpreter's dispatch in
+        # this process; its adapter table is keyed by class
+        # identity, so a stale table cannot match a new
+        # class and payload binding still works.
+        host.register_adapter(PyInstance, dispatch)
+        for internal in (PyFunction, PyClass, PyModule,
+                         _ThreadGenerator, PyroCoroutine,
+                         PyroAsyncGenerator, _BoundClassMethod,
+                         _BoundGeneratedMethod,
+                         _BoundHostMethod, _SlotWrapper,
+                         _HostUnboundMethod, _Property,
+                         _StaticMethod, _ClassMethod,
+                         member_descriptor):
+            host.register_adapter(internal, presented_dispatch)
+
+        def register_adapter(type_, adapter):
+            if isinstance(type_, PyClass):
+                adapters[id(type_)] = (type_, adapter)
+            elif isinstance(type_, type):
+                host.register_adapter(
+                    _resolve_type(type_), adapter)
+            else:
+                # CPython validates nothing here; the entry
+                # simply never matches a bound value.
+                host.register_adapter(type_, adapter)
+            return None
+
+        def adapt(obj, protocol=None, alternate=None):
+            if isinstance(obj, PyInstance):
+                entry = adapters.get(id(obj.cls))
+                if entry is not None and entry[0] is obj.cls:
+                    return call_adapter(entry[1], obj)
+                adapter = host.adapters.get(obj.cls)
+                if adapter is not None:
+                    return call_adapter(adapter, obj)
+                conform = obj.cls.find("__conform__")
+                if conform is not _MISSING:
+                    result = interp.call_value(
+                        interp.bind_maybe(conform, obj),
+                        [protocol], {}, None)
+                    if result is not None:
+                        return result
+                if alternate is not None:
+                    return alternate
+                raise _Raise(host.ProgrammingError(
+                    "can't adapt"))
+            try:
+                return host.adapt(obj, protocol, alternate)
+            except _PyroRaised as exc:
+                wrapped = _Raise(exc.value)
+                wrapped.pyro_frames = exc.pyro_frames
+                raise wrapped
+            except Exception as exc:
+                interp._note_raised(exc)
+                raise _Raise(exc)
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "sqlite3"
+        env.vars["register_adapter"] = register_adapter
+        env.vars["adapt"] = adapt
+        return PyModule("sqlite3", env)
 
     def _contextlib_module(self):
         # The host contextlib cannot finish an
@@ -30533,6 +31202,21 @@ class Interpreter:
                 y = call_any(func, list(args))
             if deep:
                 memo[id(x)] = y
+            # A plain host base's payload carries its
+            # interpreted owner in a slot (see
+            # _payload_class_for); the state strip below
+            # removes it as bookkeeping, so a copied payload
+            # (a deepcopy of a datetime holding a tzinfo
+            # subclass instance) would lose the owner whose
+            # overrides it delegates to.  Keep it aside and
+            # reattach after the state is restored: the
+            # copied owner adopts the copied payload, so
+            # memo identity between the two stays coherent.
+            payload_owner = None
+            if isinstance(state, tuple) and len(state) == 2 \
+                    and isinstance(state[1], dict):
+                payload_owner = state[1].get(
+                    "_pyroboros_owner")
             if state is not None:
                 state = _strip_pyro_state(state)
                 if deep:
@@ -30577,6 +31261,15 @@ class Interpreter:
                                 interp.set_attr(y, key, value, None)
                             else:
                                 setattr(y, key, value)
+            if payload_owner is not None and \
+                    getattr(type(y),
+                            "_pyroboros_plain_payload", False):
+                if deep:
+                    copied_owner = deepcopy(
+                        payload_owner, memo)
+                    _adopt_payload(copied_owner, y)
+                else:
+                    _register_plain_payload(payload_owner, y)
             if listiter is not None:
                 for item in listiter:
                     if deep:
@@ -38143,6 +38836,33 @@ class Interpreter:
             module = self._doctest_module()
             self.modules[dotted] = module
             return module
+        if dotted == "atexit":
+            # Same reason: a callback exception at shutdown
+            # is unraisable in CPython, and a custom
+            # exception leaked as _PyroRaised from the host
+            # registry.  A local atexit.py (checked just
+            # above) still wins.
+            module = self._atexit_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "gc":
+            # Same reason: a gc callback exception is
+            # unraisable in CPython, and a custom exception
+            # leaked as _PyroRaised from the host list.  A
+            # local gc.py (checked just above) still wins.
+            module = self._gc_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "sqlite3":
+            # Same reason: the host adapter registry is
+            # keyed by exact host type, so interpreted
+            # classes could not be adapted and payload
+            # instances were rejected naming PyInstance.  A
+            # local sqlite3.py (checked just above) still
+            # wins.
+            module = self._sqlite3_module()
+            self.modules[dotted] = module
+            return module
         try:
             module = importlib.import_module(dotted)
         except Exception as exc:
@@ -38414,10 +39134,61 @@ def _abc_class_matches(abc, cls):
 
 def make_builtins(interp):
     def _print(*args, sep=" ", end="\n", file=None, flush=False):
-        text = sep.join(interp.to_str(arg) for arg in args) + end
-        (file or sys.stdout).write(text)
-        if flush:
-            (file or sys.stdout).flush()
+        # CPython writes each piece separately (arg, sep,
+        # arg, ..., end), looking write up per piece and
+        # converting each argument only when its turn
+        # comes, so a file object sees the same write
+        # calls -- and a failing __str__ leaves the earlier
+        # pieces written, with no end.
+        if sep is None:
+            sep = " "
+        elif isinstance(_unwrap(sep), str):
+            sep = _unwrap(sep)
+        else:
+            raise _Raise(TypeError(
+                "sep must be None or a string, not %s"
+                % interp._type_name(sep)))
+        if end is None:
+            end = "\n"
+        elif isinstance(_unwrap(end), str):
+            end = _unwrap(end)
+        else:
+            raise _Raise(TypeError(
+                "end must be None or a string, not %s"
+                % interp._type_name(end)))
+        if file is None:
+            file = sys.stdout
+
+        def write_piece(text):
+            if isinstance(file, PyInstance):
+                write = interp.get_attr(file, "write", None)
+            else:
+                try:
+                    write = getattr(file, "write")
+                except AttributeError:
+                    raise _Raise(AttributeError(
+                        "%r object has no attribute 'write'"
+                        % interp._type_name(file)))
+            interp.call_value(write, [text], {}, None)
+
+        for index, arg in enumerate(args):
+            if index:
+                write_piece(sep)
+            write_piece(interp.to_str(arg))
+        write_piece(end)
+        if interp.truthy(flush):
+            if isinstance(file, PyInstance):
+                flush_method = interp.get_attr(
+                    file, "flush", None)
+            else:
+                try:
+                    flush_method = getattr(file, "flush")
+                except AttributeError:
+                    raise _Raise(AttributeError(
+                        "%r object has no attribute 'flush'"
+                        % interp._type_name(file)))
+            interp.call_value(flush_method, [], {}, None)
+        return None
 
     def _len(value):
         if isinstance(value, PyInstance):
@@ -40033,17 +40804,156 @@ def make_builtins(interp):
     def _frozenset(value=()):
         return frozenset(_items(value))
 
-    def _bytes(*args):
-        if len(args) == 1 and isinstance(args[0], PyInstance) and \
-                _payload(args[0]) is _MISSING:
-            return bytes(_items(args[0]))
-        return bytes(*[_unwrap(arg) for arg in args])
+    def _bytes_like_args(name, args, kwargs):
+        # bytes(source, encoding, errors) / bytearray(...),
+        # positional or by keyword, with CPython's errors.
+        names = ("source", "encoding", "errors")
+        if len(args) > 3:
+            raise _Raise(TypeError(
+                "%s() takes at most 3 arguments (%d given)"
+                % (name, len(args))))
+        values = {}
+        for index, arg in enumerate(args):
+            values[names[index]] = arg
+        for key, value in kwargs.items():
+            if key not in names:
+                raise _Raise(TypeError(
+                    "%r is an invalid keyword argument for %s()"
+                    % (key, name)))
+            if key in values:
+                raise _Raise(TypeError(
+                    "argument for %s() given by name (%r) and "
+                    "position (%d)"
+                    % (name, key, names.index(key) + 1)))
+            values[key] = value
+        return (values.get("source", _MISSING),
+                values.get("encoding", _MISSING),
+                values.get("errors", _MISSING))
 
-    def _bytearray(*args):
-        if len(args) == 1 and isinstance(args[0], PyInstance) and \
-                _payload(args[0]) is _MISSING:
-            return bytearray(_items(args[0]))
-        return bytearray(*[_unwrap(arg) for arg in args])
+    def _bytes_like(name, make, args, kwargs):
+        source, encoding, errors = _bytes_like_args(
+            name, args, kwargs)
+        for label, value in (("encoding", encoding),
+                             ("errors", errors)):
+            if value is not _MISSING and not isinstance(
+                    _unwrap(value), str):
+                raise _Raise(TypeError(
+                    "%s() argument %r must be str, not %s"
+                    % (name, label,
+                       "None" if value is None
+                       else interp._type_name(value))))
+        if source is _MISSING:
+            if encoding is not _MISSING:
+                raise _Raise(TypeError(
+                    "encoding without a string argument"))
+            if errors is not _MISSING:
+                raise _Raise(TypeError(
+                    "errors without a string argument"))
+            return make()
+        if encoding is not _MISSING or errors is not _MISSING:
+            payload = _unwrap(source)
+            if not isinstance(payload, str):
+                raise _Raise(TypeError(
+                    "%s without a string argument"
+                    % ("encoding"
+                       if encoding is not _MISSING
+                       else "errors")))
+            if encoding is _MISSING:
+                raise _Raise(TypeError(
+                    "string argument without an encoding"))
+            return make(payload, _unwrap(encoding),
+                        _unwrap(errors)
+                        if errors is not _MISSING
+                        else "strict")
+        if isinstance(source, PyInstance):
+            if name == "bytes":
+                method = source.cls.find("__bytes__")
+                if method is not _MISSING:
+                    result = interp.call_value(
+                        interp.bind_maybe(method, source),
+                        [], {}, None)
+                    if isinstance(result, bytes) or \
+                            isinstance(_payload(result),
+                                       bytes):
+                        return result
+                    raise _Raise(TypeError(
+                        "__bytes__ returned non-bytes (type %s)"
+                        % interp._type_name(result)))
+            payload = _payload(source)
+            if payload is not _MISSING:
+                try:
+                    return make(payload)
+                except TypeError as exc:
+                    if str(exc).startswith("cannot convert"):
+                        raise _Raise(TypeError(
+                            "cannot convert %r object to %s"
+                            % (source.cls.name, name)))
+                    raise
+            if source.cls.find("__buffer__") is not _MISSING:
+                # Through PyInstance.__buffer__, with the
+                # flags CPython's bytes()/bytearray()
+                # request and __release_buffer__ after.
+                return make(source)
+            if source.cls.find("__iter__") is not _MISSING or \
+                    source.cls.find("__getitem__") \
+                    is not _MISSING:
+                return make(_items(source))
+            raise _Raise(TypeError(
+                "cannot convert %r object to %s"
+                % (source.cls.name, name)))
+        if isinstance(source, (PyFunction, PyClass, PyModule)) \
+                or _generator_like(source) is not None and \
+                _generator_like(source)[0] != "generator":
+            raise _Raise(TypeError(
+                "cannot convert %r object to %s"
+                % (interp._type_name(source), name)))
+        return make(_unwrap(source))
+
+    def _bytes(*args, **kwargs):
+        return _bytes_like("bytes", bytes, args, kwargs)
+
+    def _bytearray(*args, **kwargs):
+        return _bytes_like(
+            "bytearray", bytearray, args, kwargs)
+
+    def _memoryview(*args, **kwargs):
+        if len(args) > 1:
+            raise _Raise(TypeError(
+                "memoryview() takes at most 1 argument "
+                "(%d given)" % len(args)))
+        if args and "object" in kwargs:
+            raise _Raise(TypeError(
+                "argument for memoryview() given by name "
+                "('object') and position (1)"))
+        if not args and "object" not in kwargs:
+            raise _Raise(TypeError(
+                "memoryview() missing required argument "
+                "'object' (pos 1)"))
+        for key in kwargs:
+            if key != "object":
+                raise _Raise(TypeError(
+                    "%r is an invalid keyword argument for "
+                    "memoryview()" % key))
+        source = args[0] if args else kwargs["object"]
+        if isinstance(source, PyInstance):
+            if source.cls.find("__buffer__") is not _MISSING:
+                # The override wins even over a bytes
+                # payload, like CPython.
+                return memoryview(source)
+            payload = _payload(source)
+            if payload is not _MISSING:
+                try:
+                    return memoryview(payload)
+                except (TypeError, ValueError):
+                    pass
+            raise _Raise(TypeError(
+                "memoryview: a bytes-like object is required, "
+                "not %r" % source.cls.name))
+        if isinstance(source, (PyFunction, PyClass, PyModule)):
+            raise _Raise(TypeError(
+                "memoryview: a bytes-like object is required, "
+                "not %r" % interp._type_name(source)))
+        return memoryview(_unwrap(source))
 
     def _complex(*args):
         if len(args) == 1 and isinstance(args[0], PyInstance):
@@ -40060,6 +40970,7 @@ def make_builtins(interp):
         _str: type(""), _bool: type(True), _type: type,
         _range: range, _frozenset: frozenset, _bytes: bytes,
         _bytearray: bytearray, _complex: complex,
+        _memoryview: memoryview,
     })
     for _wrapper, _wrapper_name in (
             (_list, "list"), (_tuple, "tuple"), (_dict, "dict"),
@@ -40067,7 +40978,7 @@ def make_builtins(interp):
             (_str, "str"), (_bool, "bool"), (_type, "type"),
             (_range, "range"), (_frozenset, "frozenset"),
             (_bytes, "bytes"), (_bytearray, "bytearray"),
-            (_complex, "complex")):
+            (_complex, "complex"), (_memoryview, "memoryview")):
         _wrapper.__name__ = _wrapper_name
         _wrapper.__qualname__ = _wrapper_name
 
@@ -40103,7 +41014,7 @@ def make_builtins(interp):
         "classmethod": _classmethod,
         "property": _property,
         "all": _all, "any": _any, "slice": slice,
-        "memoryview": memoryview,
+        "memoryview": _memoryview,
         "eval": _evaluate_builtin, "exec": _execute_builtin,
         "compile": _compile_builtin,
         "breakpoint": _breakpoint_builtin,
