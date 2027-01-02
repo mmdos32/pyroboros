@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.58.0
+## What works in v0.59.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1199,7 +1199,44 @@ python3 pyroboros.py examples/demo.py
   `sys.intern` takes an exact `str` only: a `str` subclass
   instance is `TypeError: can't intern S`, other types
   name their class, and arity/keyword errors match
-  CPython
+  CPython.
+- `pydoc` and the builtin `help()` are implemented in
+  Pyroboros itself (the host module documented the
+  interpreter's wrapper types: `help(f)` said "Help on
+  PyFunction", a class page listed the wrapper's own
+  methods, and documenting a module crashed):
+  `describe`/`render_doc`/`doc`/`help`, the text and HTML
+  renderers, `resolve`/`locate`/`safeimport`/`importfile`,
+  `allmethods`/`classname`/`getdoc` (comment blocks above a
+  definition count, like CPython) and `writedoc` read the
+  interpreted namespaces, with methods/classmethods/
+  staticmethods/properties/data descriptors segregated by
+  defining class, inherited sections for subclasses
+  (dataclass, enum, ABC and host-base subclasses included),
+  instances documented through their class, and builtin
+  wrappers (`int`, `len`, ...) documented as the host
+  builtins they stand for.  `inspect.getcomments` works
+  the same way, and a dataclass without a docstring gets
+  CPython's generated-signature `__doc__`.
+- `dis` is implemented in Pyroboros itself too (the host
+  module died on interpreted code objects, and `dis(len)`
+  disassembled the interpreter's own builtin wrapper):
+  `dis`/`get_instructions`/`Bytecode`/`code_info`/
+  `show_code`/`findlabels`/`findlinestarts`/`stack_effect`
+  compile the interpreted body with Pyroboros's own
+  bytecode compiler and present its instructions, for
+  functions, methods, classes and modules (member by
+  member), source strings, `compile()` code objects,
+  generators/coroutines and nested definitions (recursed
+  into, `depth=0` suppresses), with CPython's
+  "don't know how to disassemble ... objects" `TypeError`
+  for builtins and plain values.  The opcode tables
+  (`opname`/`opmap`/`hasarg`/...) describe Pyroboros
+  bytecode: opcode numbers are Pyroboros's own, offsets
+  are instruction indices, and names are CPython-like
+  where they exist.  `co_consts` now lists the docstring
+  and the literal constants the body itself loads, in
+  first-use order.
 
 ## Honest limitations
 
@@ -1222,8 +1259,11 @@ python3 pyroboros.py examples/demo.py
   `None` and
   tracebacks carry no caret anchors under the failing
   expression (no column tracking), code objects carry no
-  bytecode (`co_code` is empty and `co_consts` is not
-  constant-folded), `compile()` with `PyCF_ONLY_AST` or an
+  host bytecode (`co_code` is empty; `dis` shows
+  Pyroboros bytecode instead, with Pyroboros opcode
+  numbering, no column positions, an estimated stack size,
+  and tuple/set displays and nested code objects absent
+  from `co_consts`), `compile()` with `PyCF_ONLY_AST` or an
   AST source is not supported, the default `breakpoint()`
   hook enters the host debugger, and a custom exception
   class instance
@@ -1265,7 +1305,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-589 differential tests: every snippet must print exactly what CPython
+595 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

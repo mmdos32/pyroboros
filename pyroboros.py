@@ -28,7 +28,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.58.0"
+VERSION = "0.59.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -4240,6 +4240,43 @@ _OP_EXC_STAR_DONE = 86
 _OP_EXC_STAR_FINISH = 87
 _OP_LOOP_HEAD = 88
 
+# Instruction names for the dis shim (v0.59.0): the VM's own
+# opcodes, named the way CPython names the corresponding
+# operation where there is one (LOAD_FAST, BINARY_OP,
+# RETURN_VALUE, ...), so a disassembly reads familiarly even
+# though the encoding (a list of (op, arg, line) tuples) and
+# some operations (LOAD_CELL, MAKE_GENEXP, MATCH_PATTERN) are
+# Pyroboros's own.
+_OP_NAMES = (
+    "LOAD_CONST", "LOAD_FAST", "STORE_FAST", "LOAD_NAME",
+    "POP_TOP", "DUP_TOP", "ROT_TWO", "ROT_THREE", "BINARY_OP",
+    "AUGMENTED_OP", "UNARY_OP", "COMPARE_OP", "JUMP",
+    "POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE",
+    "JUMP_IF_FALSE_OR_POP", "JUMP_IF_TRUE_OR_POP",
+    "CHAIN_JUMP_IF_FALSE", "CALL", "RETURN_VALUE",
+    "BUILD_LIST", "BUILD_TUPLE", "BUILD_SET", "BUILD_DICT",
+    "BUILD_SLICE", "LOAD_ATTR", "STORE_ATTR", "BINARY_SUBSCR",
+    "STORE_SUBSCR", "GET_ITER", "FOR_ITER", "UNPACK_SEQUENCE",
+    "BUILD_STRING", "FORMAT_VALUE", "RAISE", "RERAISE",
+    "RAISE_ASSERT", "CALL_EX", "LIST_APPEND", "LIST_EXTEND",
+    "SET_ADD", "SET_UPDATE", "DICT_SET", "DICT_UPDATE",
+    "LIST_TO_TUPLE", "DUP_TOP_TWO", "SETUP_EXCEPT",
+    "SETUP_FINALLY", "SETUP_WITH", "POP_HANDLER", "MATCH_EXC",
+    "RERAISE_SLOT", "PUSH_EXC", "POP_EXC", "POP_EXC_STACK",
+    "END_FINALLY", "DELETE_FAST", "DELETE_ATTR",
+    "DELETE_SUBSCR", "INSTANTIATE_EXC", "RAISE_FROM",
+    "IMPORT_NAME", "IMPORT_FROM", "STORE_GLOBAL",
+    "STORE_NONLOCAL", "DELETE_GLOBAL", "DELETE_NONLOCAL",
+    "MATCH_PATTERN", "LOAD_CELL", "STORE_CELL", "DELETE_CELL",
+    "MAKE_FUNCTION", "MAKE_CLASS", "MAKE_COMP_ENV",
+    "STORE_COMP_CELL", "MAKE_GENEXP", "YIELD_VALUE",
+    "YIELD_FROM", "AWAIT", "GET_AITER", "ASYNC_FOR_ITER",
+    "SET_HANDLER_BINDING", "EXC_STAR_BEGIN", "EXC_STAR_PUSH",
+    "EXC_STAR_SPLIT", "EXC_STAR_ARM", "EXC_STAR_DONE",
+    "EXC_STAR_FINISH", "LOOP_HEAD",
+)
+assert len(_OP_NAMES) == _OP_LOOP_HEAD + 1
+
 # Instructions that never produce a trace 'line' event of their
 # own (synthetic setup/cleanup); the statement lines around them
 # still do.  See Interpreter._trace_line.
@@ -8377,6 +8414,61 @@ class _Cell:
         return "<cell: %r>" % (self.cell_contents,)
 
 
+def _body_consts(body, doc=None):
+    """co_consts for a function body: the docstring first,
+    then the literal constants the body itself loads, in
+    first-use order and deduplicated, like CPython.  A nested
+    def/lambda/class contributes only what runs in this body
+    (decorators, defaults, bases, keywords) and a generator
+    expression only its outermost iterable; their own bodies
+    have their own code objects.  Tuple/set displays are not
+    constant-folded into one const, unlike CPython."""
+    consts = []
+
+    def add(value):
+        for existing in consts:
+            if type(existing) is type(value) and \
+                    existing == value:
+                return
+        consts.append(value)
+
+    add(doc)
+
+    def walk(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+            return
+        if not isinstance(value, Node):
+            return
+        kind = value.kind
+        if kind == "const":
+            add(value.value)
+            return
+        if kind in ("def", "lambda"):
+            walk(getattr(value, "decorators", []))
+            walk(list(value.params["defaults"].values()))
+            walk(list(value.params["kwdefaults"].values()))
+            return
+        if kind == "class":
+            walk(value.decorators)
+            walk(value.bases)
+            walk(list(getattr(value, "keywords", {}).values()))
+            return
+        if kind == "genexp":
+            if value.generators:
+                walk(value.generators[0].iter)
+            return
+        walk(list(value.fields.values()))
+
+    walk(body)
+    return tuple(consts)
+
+
 class _FunctionCode:
     """Enough of a code object for inspect/library code:
     co_name/co_varnames/co_filename/co_firstlineno and friends,
@@ -8385,7 +8477,7 @@ class _FunctionCode:
 
     _pyroboros_code = True
 
-    __slots__ = ("_co_name", "_co_qualname", "_co_varnames", "_co_argcount", "_co_posonlyargcount", "_co_kwonlyargcount", "_co_filename", "_co_firstlineno", "_co_freevars", "_co_cellvars", "_co_consts", "_co_names", "_co_flags", "_co_nlocals", "_co_stacksize", "_co_code", "_co_linetable", "_co_lnotab", "_co_exceptiontable", "_co_tree", "_co_mode", "_co_func", "_co_future_annotations", "_co_top_await",)
+    __slots__ = ("_co_name", "_co_qualname", "_co_varnames", "_co_argcount", "_co_posonlyargcount", "_co_kwonlyargcount", "_co_filename", "_co_firstlineno", "_co_freevars", "_co_cellvars", "_co_consts", "_co_names", "_co_flags", "_co_nlocals", "_co_stacksize", "_co_code", "_co_linetable", "_co_lnotab", "_co_exceptiontable", "_co_tree", "_co_mode", "_co_func", "_co_future_annotations", "_co_top_await", "_co_vm_code",)
 
     @property
     def co_name(self):
@@ -8496,7 +8588,7 @@ class _FunctionCode:
             posonlyargcount = len(params["posonly"])
             kwonlyargcount = len(params["kwonly"])
             freevars = _true_freevars(func)
-            consts = (func.doc,)
+            consts = _body_consts(func.body, func.doc)
             names = _code_names(func)
             flags = 0x01 | 0x02  # CO_OPTIMIZED | CO_NEWLOCALS
             if params["vararg"]:
@@ -8545,6 +8637,9 @@ class _FunctionCode:
             else func
         self._co_future_annotations = future_annotations
         self._co_top_await = top_await
+        # The compiled bytecode behind a genexp code object,
+        # so dis can show it; functions recompile on demand.
+        self._co_vm_code = None
 
     def co_lines(self):
         yield (0, 0, self.co_firstlineno)
@@ -8589,6 +8684,7 @@ class _FunctionCode:
         result._co_future_annotations = \
             self._co_future_annotations
         result._co_top_await = self._co_top_await
+        result._co_vm_code = self._co_vm_code
         return result
 
     def __dir__(self):
@@ -10527,6 +10623,8 @@ class member_descriptor:
     def __init__(self, name, owner_name):
         self.name = name
         self.owner_name = owner_name
+        self.owner_class = None
+        self.__doc__ = None
 
     def __get__(self, obj, objtype=None):
         if obj is None:
@@ -10598,6 +10696,11 @@ class _HostUnboundMethod:
         self.raw = raw
         self.owner = owner
         self.name = name
+        self.__name__ = name
+        self.__qualname__ = "%s.%s" % (owner.__qualname__, name)
+        self.__module__ = owner.__module__
+        self.__doc__ = getattr(raw, "__doc__", None)
+        self.__objclass__ = owner
 
     def __call__(self, *args, **kwargs):
         if not args:
@@ -10891,6 +10994,18 @@ def _set_owner_class(value, cls):
     if isinstance(value, PyFunction):
         value.owner_class = cls
         return
+    if isinstance(value, _GeneratedMethod):
+        value.owner_class = cls
+        value.__module__ = cls.namespace.get(
+            "__module__", "__main__")
+        if value.__qualname__ == value.name:
+            value.__qualname__ = "%s.%s" % (
+                cls.namespace.get("__qualname__", cls.name),
+                value.name)
+        return
+    if isinstance(value, member_descriptor):
+        value.owner_class = cls
+        return
     func = getattr(value, "func", None)
     if isinstance(func, PyFunction):
         func.owner_class = cls
@@ -11002,8 +11117,9 @@ class PyClass:
                 if slot not in ("__dict__", "__weakref__") and \
                         mangled not in self.own_slots:
                     self.own_slots.append(mangled)
-                    namespace[mangled] = member_descriptor(
-                        mangled, name)
+                    descriptor = member_descriptor(mangled, name)
+                    descriptor.owner_class = self
+                    namespace[mangled] = descriptor
             if self.own_slots:
                 # Variable-length host types (int, tuple,
                 # bytes) do not support nonempty __slots__ in
@@ -15291,6 +15407,7 @@ class _Property:
             doc = fget.doc if isinstance(fget, PyFunction) else \
                 getattr(fget, "__doc__", None)
         self.doc = doc
+        self.__doc__ = doc
 
     def setter(self, fset):
         return _Property(self.fget, fset, self.fdel, self.doc)
@@ -15337,6 +15454,8 @@ class _GeneratedMethod:
         # tuples; _MISSING marks an empty default/annotation.
         # None means: derive it from the host function.
         self.signature = signature
+        self.__doc__ = None
+        self.owner_class = None
 
     def bind(self, instance):
         return _BoundGeneratedMethod(self, instance)
@@ -15429,10 +15548,15 @@ class InitVar:
 
     def __repr__(self):
         if isinstance(self.type, PyClass):
-            shown = "<class '%s'>" % self.type.name
+            shown = self.type.name
+        elif isinstance(self.type, type) or \
+                getattr(self.type, "__name__", None) and \
+                getattr(self.type, "__module__", None) == \
+                "builtins":
+            shown = self.type.__name__
         else:
             shown = repr(self.type)
-        return "dataclasses.InitVar(%s)" % shown
+        return "dataclasses.InitVar[%s]" % shown
 
 
 class Field:
@@ -19386,6 +19510,7 @@ class Interpreter:
                         argcount=1),
                     gen_env.root().vars, None, parked=True)
                 record.is_genexp = True
+                record.code._co_vm_code = gen_code
                 provider = self._vm_locals_provider(
                     gen_code, gen_slots, {"env": gen_env}, None,
                     record)
@@ -21814,6 +21939,16 @@ class Interpreter:
                     argcount=1),
                 parent_scope[0], genexp_locals, parked=True)
             record.is_genexp = True
+            try:
+                _gen_compiler = _BytecodeCompiler(
+                    {"posonly": [], "args": [], "kwonly": [],
+                     "vararg": None, "kwarg": None,
+                     "defaults": {}, "kwdefaults": {}},
+                    set(), set(), set(), set(), False)
+                record.code._co_vm_code = \
+                    _gen_compiler.genexp_code(node)[0]
+            except _VMUnsupported:
+                pass
             record.clear_callback = comp_env.vars.clear
 
             def executor(yield_fn, _is_async=is_async_gen,
@@ -24826,8 +24961,9 @@ class Interpreter:
                             kwargs, node, cls_arg))
                     return instance
                 return _BoundHostMethod(
-                    host_new, OBJECT_CLASS, "__new__",
-                    "object.__new__", kind="builtin-type")
+                    host_new, obj._host_base, "__new__",
+                    "%s.__new__" % obj._host_base.__name__,
+                    kind="builtin-type")
             for owner in obj._host_base.__mro__:
                 if name not in owner.__dict__:
                     continue
@@ -26766,8 +26902,9 @@ class Interpreter:
             cls.own_slots = [f.name for f in real_fields
                              if f.name not in base_slots]
             for slot in cls.own_slots:
-                cls.namespace[slot] = member_descriptor(
-                    slot, cls.name)
+                descriptor = member_descriptor(slot, cls.name)
+                descriptor.owner_class = cls
+                cls.namespace[slot] = descriptor
             cls.namespace["__slots__"] = tuple(cls.own_slots)
             cls.has_dict = base_has_dict
         cls.namespace["__dataclass_fields__"] = {
@@ -26779,9 +26916,20 @@ class Interpreter:
                 f.name for f in init_fields if not f.kw_only)
         for value in cls.namespace.values():
             if isinstance(value, _GeneratedMethod):
-                value.__qualname__ = "%s.%s" % (
-                    cls.namespace.get("__qualname__", cls.name),
-                    value.name)
+                _set_owner_class(value, cls)
+        if cls.namespace.get("__doc__") is None:
+            # CPython's dataclass decorator documents a class
+            # without a docstring with its generated signature:
+            # D(x: int, y: str = 'a').
+            try:
+                signature = self._inspect_module().env.vars[
+                    "signature"](cls)
+                text = str(signature)
+                if text.endswith(" -> None"):
+                    text = text[:-len(" -> None")]
+                cls.namespace["__doc__"] = cls.name + text
+            except BaseException:
+                pass
         return cls
 
     def _typing_module(self):
@@ -33706,6 +33854,9 @@ class Interpreter:
         # getmembers/getattr_static walk the interpreted
         # namespaces.  Host objects are delegated to the real
         # inspect module.
+        cached = getattr(self, "_inspect_module_cache", None)
+        if cached is not None:
+            return cached
         interp = self
         host = importlib.import_module("inspect")
         host_functools = importlib.import_module("functools")
@@ -34557,6 +34708,69 @@ class Interpreter:
                 return host.cleandoc(doc)
             return None
 
+        def getcomments(obj):
+            filename = None
+            first_line = None
+            if isinstance(obj, PyFunction):
+                filename, first_line = obj.filename, obj.line
+            elif isinstance(obj, _BoundClassMethod) and \
+                    isinstance(obj.func, PyFunction):
+                filename = obj.func.filename
+                first_line = obj.func.line
+            elif isinstance(obj, PyClass):
+                filename, first_line = obj.filename, obj.line
+            elif isinstance(obj, PyModule):
+                filename = obj.env.vars.get("__file__")
+                first_line = 1
+            else:
+                return host.getcomments(obj)
+            if not filename or not first_line:
+                return None
+            try:
+                lines = host_linecache.getlines(filename)
+            except Exception:
+                return None
+            if not lines:
+                return None
+            if isinstance(obj, PyModule):
+                comments = []
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.startswith("#!"):
+                        continue
+                    if stripped.startswith("#"):
+                        comments.append(line.rstrip("\n"))
+                    elif stripped:
+                        break
+                return "\n".join(comments) + "\n" \
+                    if comments else None
+            try:
+                _source, reported = getsourcelines(obj)
+                if reported:
+                    first_line = reported
+            except BaseException:
+                pass
+            index = first_line - 2
+            while index >= 0 and \
+                    lines[index].strip().startswith("@"):
+                index -= 1
+            comments = []
+            while index >= 0 and \
+                    lines[index].strip().startswith("#"):
+                comments.append(lines[index].rstrip("\n"))
+                index -= 1
+            if not comments:
+                return None
+            comments.reverse()
+            indent = comments[0][:len(comments[0]) -
+                                  len(comments[0].lstrip())]
+            if indent:
+                comments = [
+                    line[len(indent):]
+                    if line.startswith(indent) else line
+                    for line in comments]
+            return "\n".join(comments) + "\n"
+
         def get_annotations(obj, *, globals=None, locals=None,
                             eval_str=False):
             if isinstance(obj, PyFunction):
@@ -34941,6 +35155,7 @@ class Interpreter:
             "getattr_static": getattr_static,
             "classify_class_attrs": classify_class_attrs,
             "getdoc": getdoc,
+            "getcomments": getcomments,
             "get_annotations": get_annotations,
             "getmro": getmro,
             "getclasstree": getclasstree,
@@ -34965,7 +35180,9 @@ class Interpreter:
                 value.__module__ = "inspect"
                 value.__qualname__ = name
             env.vars[name] = value
-        return PyModule("inspect", env)
+        module = PyModule("inspect", env)
+        self._inspect_module_cache = module
+        return module
 
 
     def _traceback_module(self):
@@ -37826,7 +38043,15 @@ class Interpreter:
                     if func is not None else None
             if isinstance(obj, types.ModuleType):
                 return obj.__name__
-            return getattr(obj, "__module__", None)
+            module = getattr(obj, "__module__", None)
+            if module is None:
+                owner = getattr(obj, "__objclass__", None) or \
+                    getattr(obj, "owner", None)
+                if isinstance(owner, type):
+                    module = owner.__module__
+                elif isinstance(owner, PyClass):
+                    module = owner.namespace.get("__module__")
+            return module
 
         def module_of(obj):
             if isinstance(obj, PyModule):
@@ -38901,6 +39126,3073 @@ class Interpreter:
             return list(module.env.vars.keys())
         return dir(module)
 
+    def _pydoc_module(self):
+        """The pydoc module, implemented here: the host module
+        cannot see interpreted objects, so render_doc(f) said
+        "PyFunction", render_doc(C) documented the PyClass
+        wrapper's own methods, describe(C()) said "PyInstance",
+        render_doc of a module crashed, and the builtin help()
+        (which goes through pydoc) showed all of that too.
+        `import pydoc` therefore returns the host namespace
+        with describe/render_doc/doc/help, the TextDoc/HTMLDoc
+        renderers, resolve/locate/safeimport/importfile,
+        allmethods/classname/getdoc and writedoc replaced by
+        versions that read the interpreted namespaces (the
+        inspect shim supplies signatures); host objects are
+        delegated to the real pydoc, and a builtin wrapper
+        (int, len, ...) is documented as the host builtin it
+        stands for.  A local pydoc.py still wins (checked in
+        import_module)."""
+        interp = self
+        host = importlib.import_module("pydoc")
+        host_inspect = importlib.import_module("inspect")
+        host_linecache = importlib.import_module("linecache")
+        host_re = importlib.import_module("re")
+        host_pkgutil = importlib.import_module("pkgutil")
+        _re_sub = getattr(host_re, "sub")
+
+        def inspect_shim():
+            module = getattr(interp, "_pydoc_inspect", None)
+            if module is None:
+                module = interp._inspect_module()
+                interp._pydoc_inspect = module
+            return module.env.vars
+
+        def builtin_name(obj):
+            for name, value in interp.builtins.items():
+                if value is obj:
+                    return name
+            if isinstance(obj, types.FunctionType) and \
+                    getattr(obj, "__module__", None) in (
+                        "__main__", "pyroboros", "builtins") and \
+                    getattr(obj, "__name__", None) in \
+                    interp.builtins:
+                return obj.__name__
+            return None
+
+        def host_builtin(obj):
+            name = builtin_name(obj)
+            if name is not None and hasattr(_host_builtins, name):
+                return getattr(_host_builtins, name)
+            return None
+
+        def host_standin_class(obj):
+            if obj is OBJECT_CLASS:
+                return object
+            if obj is EXCEPTION_GROUP_CLASS:
+                return _HOST_EXCEPTION_GROUP
+            if obj is BASE_EXCEPTION_GROUP_CLASS:
+                return _HOST_BASE_EXCEPTION_GROUP
+            return None
+
+        def is_routine(obj):
+            if isinstance(obj, (PyFunction, _GeneratedMethod,
+                                _BoundGeneratedMethod,
+                                _BoundClassMethod,
+                                _BoundHostMethod, _SlotWrapper,
+                                _HostUnboundMethod)):
+                return True
+            if isinstance(obj, (PyInstance, PyClass, PyModule,
+                                _Property, member_descriptor,
+                                _tuplegetter)):
+                return False
+            if host_builtin(obj) is not None:
+                return True
+            return host_inspect.isroutine(obj)
+
+        def is_class(obj):
+            if isinstance(obj, PyClass):
+                return True
+            real = host_builtin(obj)
+            if real is not None:
+                return isinstance(real, type)
+            return host_inspect.isclass(obj)
+
+        def is_module(obj):
+            return isinstance(obj, (PyModule, types.ModuleType))
+
+        def resolve_main(obj):
+            # sys.modules["__main__"] is the host pyroboros.py
+            # module; the program interpreted code means is the
+            # interpreter's __main__.
+            if isinstance(obj, types.ModuleType) and \
+                    obj.__name__ == "__main__" and \
+                    "__main__" in interp.modules:
+                return interp.modules["__main__"]
+            return obj
+
+        def name_of(obj):
+            if isinstance(obj, PyModule):
+                return obj.name
+            if isinstance(obj, PyFunction):
+                return obj.name
+            if isinstance(obj, PyClass):
+                return obj.name
+            if isinstance(obj, (_GeneratedMethod,
+                                _BoundGeneratedMethod,
+                                _BoundClassMethod)):
+                return obj.__name__
+            if isinstance(obj, (_StaticMethod, _ClassMethod)):
+                return name_of(obj.func)
+            if isinstance(obj, _Property):
+                return name_of(obj.fget) if obj.fget else None
+            if isinstance(obj, member_descriptor):
+                return obj.name
+            real = host_builtin(obj)
+            if real is not None:
+                return getattr(real, "__name__", None)
+            name = getattr(obj, "__name__", None)
+            return name if isinstance(name, str) else None
+
+        def qualname_of(obj):
+            if isinstance(obj, PyFunction):
+                return obj.qualname
+            if isinstance(obj, PyClass):
+                return obj.namespace.get("__qualname__", obj.name)
+            if isinstance(obj, (_GeneratedMethod,
+                                _BoundGeneratedMethod,
+                                _BoundClassMethod)):
+                return obj.__qualname__
+            real = host_builtin(obj)
+            if real is not None:
+                return getattr(real, "__qualname__", None)
+            return getattr(obj, "__qualname__", None)
+
+        def module_name_of(obj):
+            if isinstance(obj, PyModule):
+                return obj.name
+            if isinstance(obj, PyFunction):
+                if obj.module_name is not None:
+                    return obj.module_name
+                return obj.closure.root().vars.get(
+                    "__name__", "__main__")
+            if isinstance(obj, PyClass):
+                return obj.namespace.get("__module__", "__main__")
+            if isinstance(obj, PyInstance):
+                return obj.cls.namespace.get(
+                    "__module__", "__main__")
+            if isinstance(obj, (_StaticMethod, _ClassMethod)):
+                return module_name_of(obj.func)
+            if isinstance(obj, _Property):
+                return module_name_of(obj.fget) \
+                    if obj.fget is not None else None
+            if isinstance(obj, _BoundClassMethod):
+                return module_name_of(obj.func)
+            if isinstance(obj, (_GeneratedMethod,
+                                _BoundGeneratedMethod)):
+                return getattr(obj, "__module__", None)
+            real = host_builtin(obj)
+            if real is not None:
+                return getattr(real, "__module__", "builtins")
+            module = getattr(obj, "__module__", None)
+            if module is None:
+                owner = getattr(obj, "__objclass__", None) or \
+                    getattr(obj, "owner", None)
+                if isinstance(owner, type):
+                    module = owner.__module__
+                elif isinstance(owner, PyClass):
+                    module = owner.namespace.get("__module__")
+            return module
+
+        def module_of(obj):
+            if isinstance(obj, PyModule):
+                return obj
+            if isinstance(obj, types.ModuleType):
+                return resolve_main(obj)
+            name = module_name_of(obj)
+            if name is not None and name in interp.modules:
+                return interp.modules[name]
+            if name is not None:
+                return sys.modules.get(name)
+            return None
+
+        def get_attr(obj, name):
+            return interp.get_attr(obj, name, None)
+
+        def has_attr(obj, name):
+            try:
+                get_attr(obj, name)
+            except _Raise as exc:
+                if interp._is_attribute_error(exc):
+                    return False
+                raise
+            return True
+
+        def signature_text(obj):
+            if isinstance(obj, _BoundHostMethod) and \
+                    obj.__name__ == "__new__":
+                return "(*args, **kwargs)"
+            if isinstance(obj, _BoundHostMethod) and \
+                    obj.__name__ == "__class_getitem__":
+                return "(...)"
+            underlying = None
+            if isinstance(obj, _HostUnboundMethod):
+                underlying = obj.raw
+            elif isinstance(obj, _SlotWrapper):
+                owner = obj.__objclass__
+                if owner is OBJECT_CLASS:
+                    underlying = _host_builtins.object.__dict__.get(
+                        obj.__name__)
+                elif isinstance(owner, type):
+                    underlying = owner.__dict__.get(obj.__name__)
+                if underlying is None:
+                    underlying = obj._func
+            elif isinstance(obj, _BoundHostMethod) and \
+                    obj._kind != "method":
+                underlying = obj._func
+            if underlying is not None:
+                try:
+                    return str(host_inspect.signature(
+                        underlying))
+                except BaseException:
+                    pass
+            try:
+                signature = inspect_shim()["signature"](obj)
+            except BaseException:
+                return None
+            return str(signature) if signature is not None \
+                else None
+
+        def comments_of(obj):
+            # inspect.getcomments for an interpreted function,
+            # class or module: the comment block immediately
+            # above the definition (decorators included in the
+            # definition's first line where the inspect shim
+            # reports it).
+            filename = None
+            first_line = None
+            if isinstance(obj, PyFunction):
+                filename, first_line = obj.filename, obj.line
+            elif isinstance(obj, _BoundClassMethod) and \
+                    isinstance(obj.func, PyFunction):
+                filename = obj.func.filename
+                first_line = obj.func.line
+            elif isinstance(obj, PyClass):
+                filename, first_line = obj.filename, obj.line
+            elif isinstance(obj, PyModule):
+                filename = obj.env.vars.get("__file__")
+                first_line = 1
+            if not filename or not first_line:
+                return None
+            try:
+                lines = host_linecache.getlines(filename)
+            except Exception:
+                return None
+            if not lines:
+                return None
+            if isinstance(obj, PyModule):
+                comments = []
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.startswith("#!"):
+                        continue
+                    if stripped.startswith("#"):
+                        comments.append(line.rstrip("\n"))
+                    elif stripped:
+                        break
+                return "\n".join(comments) + "\n" \
+                    if comments else None
+            try:
+                _source, reported = inspect_shim()[
+                    "getsourcelines"](obj)
+                if reported:
+                    first_line = reported
+            except BaseException:
+                pass
+            index = first_line - 2
+            # A decorator line directly above the def/class
+            # line belongs to the definition; comments above
+            # it are the definition's comments.
+            while index >= 0 and \
+                    lines[index].strip().startswith("@"):
+                index -= 1
+            comments = []
+            while index >= 0 and \
+                    lines[index].strip().startswith("#"):
+                comments.append(lines[index].rstrip("\n"))
+                index -= 1
+            if not comments:
+                return None
+            comments.reverse()
+            # Dedent by the first comment's indentation, like
+            # CPython's tokenize-based getcomments.
+            indent = comments[0][:len(comments[0]) -
+                                  len(comments[0].lstrip())]
+            if indent:
+                comments = [
+                    line[len(indent):]
+                    if line.startswith(indent) else line
+                    for line in comments]
+            return "\n".join(comments) + "\n"
+
+        def own_doc(obj):
+            if isinstance(obj, PyFunction):
+                return obj.doc
+            if isinstance(obj, PyClass):
+                return obj.namespace.get("__doc__")
+            if isinstance(obj, PyModule):
+                return obj.env.vars.get("__doc__")
+            if isinstance(obj, _Property):
+                return obj.doc
+            if isinstance(obj, _BoundClassMethod):
+                return obj.func.doc if isinstance(
+                    obj.func, PyFunction) else getattr(
+                        obj.func, "__doc__", None)
+            if isinstance(obj, (_GeneratedMethod,
+                                _BoundGeneratedMethod)):
+                return None
+            if isinstance(obj, member_descriptor):
+                owner = obj.owner_class
+                if isinstance(owner, PyClass):
+                    slots = owner.namespace.get("__slots__")
+                    if isinstance(slots, dict):
+                        doc = slots.get(obj.name)
+                        return doc if isinstance(doc, str) \
+                            else None
+                return None
+            if isinstance(obj, _tuplegetter):
+                return obj.__doc__
+            return None
+
+        def inherited_doc(obj):
+            # pydoc._finddoc: a method/property/descriptor
+            # without its own doc inherits the doc of the
+            # same-named attribute in a base class.
+            name = name_of(obj)
+            owner = None
+            if isinstance(obj, PyFunction):
+                owner = obj.owner_class
+            elif isinstance(obj, _BoundClassMethod):
+                owner = obj.cls if isinstance(obj.cls, PyClass) \
+                    else None
+            elif isinstance(obj, (_GeneratedMethod,
+                                  _BoundGeneratedMethod)):
+                method = obj if isinstance(
+                    obj, _GeneratedMethod) else obj.method
+                owner = method.owner_class
+            elif isinstance(obj, member_descriptor):
+                owner = obj.owner_class
+            if owner is None or name is None:
+                return None
+            for entry in owner._full_mro[1:]:
+                raw, _found = raw_in([entry], name)
+                if raw is _MISSING:
+                    if entry is OBJECT_CLASS:
+                        raw = getattr(object, name, _MISSING)
+                    else:
+                        continue
+                if raw is _MISSING:
+                    continue
+                if isinstance(raw, _StaticMethod) or \
+                        isinstance(raw, _ClassMethod):
+                    raw = raw.func
+                doc = own_doc(raw) if isinstance(raw, (
+                    PyFunction, _Property, _GeneratedMethod,
+                    member_descriptor)) else getattr(
+                        raw, "__doc__", None)
+                if doc:
+                    return doc
+            return None
+
+        def getdoc(obj):
+            obj = resolve_main(obj)
+            real = host_builtin(obj)
+            if real is not None:
+                return host.getdoc(real)
+            if isinstance(obj, PyInstance):
+                # pydoc.getdoc(instance) is the instance's own
+                # __doc__, not its class's (inspect.getdoc
+                # answers the class doc instead).
+                doc = obj.dict.get("__doc__")
+                if not isinstance(doc, str) or \
+                        doc == obj.cls.namespace.get("__doc__"):
+                    return ""
+                return _re_sub("^ *\n", "",
+                               host_inspect.cleandoc(doc)
+                               .rstrip()) or ""
+            if isinstance(obj, (_BoundHostMethod, _SlotWrapper,
+                                _HostUnboundMethod)):
+                doc = getattr(obj, "__doc__", None)
+                if not doc:
+                    raw = getattr(obj, "raw", None)
+                    if raw is not None:
+                        doc = getattr(raw, "__doc__", None)
+                if not doc:
+                    name = name_of(obj)
+                    owner = getattr(obj, "__objclass__", None) \
+                        or getattr(obj, "owner", None)
+                    if isinstance(owner, type) and name:
+                        doc = getattr(
+                            getattr(owner, name, None),
+                            "__doc__", None)
+                    elif isinstance(owner, PyClass) and name:
+                        raw, _found = raw_in(
+                            owner._full_mro, name)
+                        if raw is not _MISSING:
+                            doc = own_doc(raw) if isinstance(
+                                raw, (PyFunction, _Property,
+                                      _GeneratedMethod,
+                                      member_descriptor)) \
+                                else getattr(
+                                    raw, "__doc__", None)
+                if not doc:
+                    name = name_of(obj)
+                    if name:
+                        doc = getattr(
+                            getattr(_host_builtins.object, name,
+                                    None), "__doc__", None) or \
+                            getattr(
+                                getattr(_host_builtins.type, name,
+                                        None), "__doc__", None) or \
+                            ("See PEP 585" if name ==
+                             "__class_getitem__" else None)
+                if not doc or not isinstance(doc, str):
+                    return ""
+                return _re_sub("^ *\n", "",
+                               host_inspect.cleandoc(doc)
+                               .rstrip()) or ""
+            if isinstance(obj, (PyFunction, PyClass, PyModule,
+                                _Property, _BoundClassMethod,
+                                _GeneratedMethod,
+                                _BoundGeneratedMethod,
+                                member_descriptor, _tuplegetter)):
+                doc = own_doc(obj)
+                if doc is None and isinstance(obj, PyClass):
+                    # A subclass without a docstring inherits
+                    # its base's, like inspect.getdoc.
+                    doc = inspect_shim()["getdoc"](obj)
+                if not doc:
+                    doc = inherited_doc(obj)
+                if not doc:
+                    doc = comments_of(obj)
+                    if doc:
+                        doc = host_inspect.cleandoc(doc)
+                if not doc or not isinstance(doc, str):
+                    return ""
+                return _re_sub("^ *\n", "",
+                               host_inspect.cleandoc(doc)
+                               .rstrip()) or ""
+            return host.getdoc(obj)
+
+        def describe(obj):
+            obj = resolve_main(obj)
+            if isinstance(obj, PyModule):
+                if obj.name in sys.builtin_module_names:
+                    return "built-in module " + obj.name
+                if "__path__" in obj.env.vars:
+                    return "package " + obj.name
+                return "module " + obj.name
+            real = host_builtin(obj)
+            if real is not None:
+                return host.describe(real)
+            if isinstance(obj, member_descriptor):
+                return "member descriptor %s.%s.%s" % (
+                    module_name_of_owner(obj), obj.owner_name,
+                    obj.name)
+            if isinstance(obj, _BoundHostMethod):
+                if obj._kind == "method-wrapper":
+                    return "method-wrapper"
+                if obj._kind == "method":
+                    return "method " + obj.__name__
+                return "built-in function " + obj.__name__
+            if isinstance(obj, _SlotWrapper):
+                return "wrapper_descriptor" \
+                    if obj._kind == "slot" \
+                    else "method_descriptor"
+            if isinstance(obj, _HostUnboundMethod):
+                return "wrapper_descriptor" \
+                    if type(obj.raw).__name__ == \
+                    "wrapper_descriptor" \
+                    else "method_descriptor"
+            if isinstance(obj, PyClass):
+                return "class " + obj.name
+            if isinstance(obj, PyFunction):
+                if obj.bound_self is not None:
+                    return "method " + obj.name
+                return "function " + obj.name
+            if isinstance(obj, (_BoundClassMethod,
+                                _BoundGeneratedMethod)):
+                return "method " + obj.__name__
+            if isinstance(obj, _GeneratedMethod):
+                return "function " + obj.name
+            if isinstance(obj, PyInstance):
+                return obj.cls.name
+            if isinstance(obj, _StaticMethod):
+                return "staticmethod"
+            if isinstance(obj, _ClassMethod):
+                return "classmethod"
+            if isinstance(obj, _Property):
+                return "property"
+            return host.describe(obj)
+
+        def module_name_of_owner(descriptor):
+            owner = descriptor.owner_class
+            if isinstance(owner, PyClass):
+                return owner.namespace.get(
+                    "__module__", "__main__")
+            return "__main__"
+
+        def classname(obj, modname):
+            name = name_of(obj)
+            module = module_name_of(obj)
+            if module != modname:
+                name = "%s.%s" % (module, name)
+            return name
+
+        def parentname(obj, modname):
+            qualname = qualname_of(obj) or ""
+            module = module_name_of(obj)
+            if "." in qualname:
+                name = qualname.rpartition(".")[0]
+                if module != modname:
+                    return "%s.%s" % (module, name)
+                return name
+            if module != modname:
+                return module
+            return None
+
+        def visiblename(name, all=None, obj=None):
+            if name in {"__author__", "__builtins__",
+                        "__cached__", "__credits__", "__date__",
+                        "__doc__", "__file__", "__spec__",
+                        "__loader__", "__module__", "__name__",
+                        "__package__", "__path__", "__qualname__",
+                        "__slots__", "__version__"}:
+                return 0
+            if name.startswith("__") and name.endswith("__"):
+                return 1
+            if name.startswith("_") and obj is not None and \
+                    has_attr(obj, "_fields"):
+                return True
+            if all is not None:
+                return name in all
+            return not name.startswith("_")
+
+        def sort_attributes(attrs, obj):
+            fields = []
+            if obj is not None:
+                try:
+                    fields = get_attr(obj, "_fields") or []
+                except _Raise:
+                    fields = []
+            try:
+                field_order = {
+                    name: index - len(fields)
+                    for index, name in enumerate(fields)}
+            except TypeError:
+                field_order = {}
+            attrs.sort(key=lambda attr: (
+                field_order.get(attr[0], 0), attr[0]))
+
+        def isdata(obj):
+            if isinstance(obj, (PyModule, PyClass, PyFunction,
+                                _GeneratedMethod,
+                                _BoundGeneratedMethod,
+                                _BoundClassMethod, frame,
+                                traceback, _FunctionCode)):
+                return False
+            if host_builtin(obj) is not None:
+                return False
+            return host.isdata(obj)
+
+        def allmethods(cls):
+            cls = resolve_main(cls)
+            if not isinstance(cls, PyClass):
+                real = host_builtin(cls)
+                return host.allmethods(
+                    real if real is not None else cls)
+            methods = {}
+            for name in interp._dir_names(cls):
+                try:
+                    value = get_attr(cls, name)
+                except _Raise as exc:
+                    if interp._is_attribute_error(exc):
+                        continue
+                    raise
+                if is_routine(value):
+                    methods[name] = value
+            return methods
+
+        # -- class attribute classification -------------------
+
+        def dict_owner(cls):
+            # The class in the MRO that introduced __dict__.
+            owner = None
+            for entry in cls._full_mro:
+                if isinstance(entry, PyClass):
+                    if entry is OBJECT_CLASS:
+                        continue
+                    if entry.has_dict:
+                        owner = entry
+                elif isinstance(entry, type):
+                    if getattr(entry, "__dictoffset__", 0):
+                        owner = entry
+            return owner
+
+        def weakref_owner(cls):
+            owner = None
+            for entry in cls._full_mro:
+                if isinstance(entry, PyClass):
+                    if entry is OBJECT_CLASS:
+                        continue
+                    declared = entry.namespace.get("__slots__")
+                    if isinstance(declared, str):
+                        declared = (declared,)
+                    if declared and "__weakref__" in declared:
+                        owner = entry
+                    elif declared is None and \
+                            _weakrefable_class(entry) and not any(
+                                _base_provides_weakref(base)
+                                for base in entry.bases):
+                        owner = entry
+                elif isinstance(entry, type):
+                    if getattr(entry, "__weakrefoffset__", 0) < 0:
+                        owner = entry
+            return owner
+
+        def raw_in(entries, name):
+            for entry in entries:
+                if isinstance(entry, PyClass):
+                    if name in entry.namespace:
+                        return entry.namespace[name], entry
+                    if name in entry.own_slots:
+                        descriptor = member_descriptor(
+                            name, entry.name)
+                        descriptor.owner_class = entry
+                        return descriptor, entry
+                elif isinstance(entry, type):
+                    if name in entry.__dict__:
+                        return entry.__dict__[name], entry
+            return _MISSING, None
+
+        def metaclass_entries(cls):
+            metaclass = cls.metaclass
+            if metaclass is None:
+                return []
+            if isinstance(metaclass, PyClass):
+                return [entry for entry in metaclass._full_mro
+                        if entry is not OBJECT_CLASS]
+            return [entry for entry in metaclass.__mro__
+                    if entry not in (type, object)]
+
+        def classify(cls):
+            """(name, kind, owner, raw) for every attribute of
+            an interpreted class, in dir() order, with the
+            kinds pydoc's renderers segregate by.  Owners are
+            the defining class in the MRO (host object for
+            OBJECT_CLASS) or the metaclass, like CPython."""
+            names = list(interp._dir_names(cls))
+            for entry in cls._full_mro:
+                if isinstance(entry, type):
+                    for key, value in entry.__dict__.items():
+                        if type(value).__name__ == \
+                                "DynamicClassAttribute" and \
+                                getattr(value, "fget", None) \
+                                is not None and \
+                                key not in names:
+                            names.append(key)
+            mro = [object if entry is OBJECT_CLASS else entry
+                   for entry in cls._full_mro]
+            meta = metaclass_entries(cls)
+            results = []
+            for name in names:
+                raw, owner = raw_in(cls._full_mro, name)
+                if raw is _MISSING:
+                    raw, owner = raw_in(meta, name)
+                if raw is _MISSING:
+                    if name == "__dict__":
+                        owner = dict_owner(cls)
+                        raw = _DictDescriptor(owner)
+                    elif name == "__weakref__":
+                        owner = weakref_owner(cls)
+                        raw = _WeakrefDescriptor(owner)
+                    elif name in ("__annotations__",
+                                  "__abstractmethods__"):
+                        owner = cls
+                        try:
+                            raw = get_attr(cls, name)
+                        except _Raise:
+                            continue
+                    else:
+                        # A name dir() reports that lives
+                        # nowhere in the MRO or metaclass
+                        # (a custom __dir__, say): CPython
+                        # discards it too.
+                        continue
+                if owner is OBJECT_CLASS:
+                    owner = object
+                if isinstance(raw, (_ClassMethod,)) or \
+                        type(raw).__name__ == \
+                        "classmethod_descriptor" or \
+                        isinstance(raw, _host_builtins.classmethod):
+                    kind = "class method"
+                elif isinstance(raw, _StaticMethod) or \
+                        isinstance(raw,
+                                   _host_builtins.staticmethod) or \
+                        type(raw).__name__ == \
+                        "builtin_function_or_method":
+                    kind = "static method"
+                elif isinstance(raw, _Property) or \
+                        isinstance(raw, _host_builtins.property):
+                    fset = raw.fset
+                    kind = "readonly property" if fset is None \
+                        else "data descriptor"
+                elif isinstance(raw, (member_descriptor,
+                                      _tuplegetter,
+                                      _DictDescriptor,
+                                      _WeakrefDescriptor)) or \
+                        host_inspect.isdatadescriptor(raw):
+                    kind = "data descriptor"
+                elif isinstance(raw, (PyFunction,
+                                      _GeneratedMethod,
+                                      _BoundClassMethod,
+                                      _BoundGeneratedMethod)) or \
+                        host_inspect.isroutine(raw):
+                    # A bound method stored in the class is a
+                    # static method for pydoc's purposes.
+                    if isinstance(raw, PyFunction) and \
+                            raw.bound_self is not None:
+                        kind = "static method"
+                    else:
+                        kind = "method"
+                else:
+                    kind = "data"
+                if isinstance(raw, member_descriptor) and \
+                        raw.owner_class is None and \
+                        isinstance(owner, PyClass):
+                    raw.owner_class = owner
+                results.append((name, kind, owner, raw))
+            return results
+
+        class _DictDescriptor:
+            def __init__(self, owner):
+                self.owner = owner
+                self.__doc__ = \
+                    "dictionary for instance variables"
+
+        class _WeakrefDescriptor:
+            def __init__(self, owner):
+                self.owner = owner
+                self.__doc__ = \
+                    "list of weak references to the object"
+
+        # -- routine / class / module info --------------------
+
+        def routine_info(obj, name, mod, cl, homecls):
+            realname = name_of(obj)
+            name = name or realname
+            if homecls is None:
+                homecls = cl
+            note = ""
+            note_target = None
+            skipdocs = False
+            imfunc = None
+            bound_self = _MISSING
+            if isinstance(obj, PyFunction) and \
+                    obj.bound_self is not None:
+                bound_self = obj.bound_self
+            elif isinstance(obj, (_BoundClassMethod,
+                                  _BoundGeneratedMethod,
+                                  _BoundHostMethod)):
+                bound_self = obj.__self__
+            elif host_inspect.ismethod(obj):
+                bound_self = obj.__self__
+            if bound_self is not _MISSING:
+                if bound_self is cl:
+                    imfunc = obj
+                elif is_class(bound_self):
+                    note = " class method of "
+                    note_target = bound_self
+                else:
+                    note = " method of "
+                    note_target = bound_self.cls \
+                        if isinstance(bound_self, PyInstance) \
+                        else type(bound_self)
+                    note = " method of %s instance"
+            elif type(obj).__name__ in (
+                    "method_descriptor", "wrapper_descriptor",
+                    "classmethod_descriptor") or isinstance(
+                        obj, (_SlotWrapper, _HostUnboundMethod)):
+                objclass = getattr(obj, "__objclass__", None) \
+                    or getattr(obj, "owner", None)
+                if objclass is not None:
+                    if cl is None:
+                        note = " unbound %s method"
+                        note_target = objclass
+                    elif objclass is not homecls and not (
+                            isinstance(obj, _SlotWrapper) and
+                            objclass is OBJECT_CLASS and
+                            homecls is not None):
+                        note = " from %s"
+                        note_target = objclass
+                imfunc = obj
+            else:
+                imfunc = obj
+            if imfunc is not None and homecls is not None and \
+                    is_routine(imfunc) and not (
+                        isinstance(imfunc, _SlotWrapper) and
+                        imfunc.__objclass__ is OBJECT_CLASS):
+                qualname = qualname_of(imfunc)
+                if (module_name_of(imfunc) is not None and
+                        module_name_of(imfunc) !=
+                        module_name_of(homecls)) or \
+                        qualname != "%s.%s" % (
+                            qualname_of(homecls), realname):
+                    pname = parentname(imfunc, mod)
+                    if pname:
+                        note = " from %s"
+                        note_target = ("parent", pname, imfunc)
+            async_qualifier = ""
+            if isinstance(obj, PyFunction) and obj.is_async:
+                async_qualifier = "async "
+            elif host_inspect.iscoroutinefunction(obj) or \
+                    host_inspect.isasyncgenfunction(obj):
+                async_qualifier = "async "
+            if name != realname and cl is not None:
+                try:
+                    static = raw_in(
+                        cl._full_mro, realname)[0] \
+                        if isinstance(cl, PyClass) else \
+                        host_inspect.getattr_static(
+                            cl, realname, [])
+                except Exception:
+                    static = []
+                if static is obj:
+                    skipdocs = True
+                    if note.startswith(" from "):
+                        note = ""
+                        note_target = None
+            argspec = signature_text(obj)
+            if argspec:
+                if realname == "<lambda>":
+                    annotations = obj.annotations \
+                        if isinstance(obj, PyFunction) else \
+                        getattr(obj, "__annotations__", {})
+                    if not annotations:
+                        argspec = argspec[1:-1]
+            else:
+                argspec = "(...)"
+            return {
+                "realname": realname, "name": name,
+                "argspec": argspec, "note": note,
+                "note_target": note_target,
+                "async": async_qualifier,
+                "skipdocs": skipdocs, "doc": getdoc(obj),
+            }
+
+        def note_text(info, mod, link=None):
+            note = info["note"]
+            target = info["note_target"]
+            if not note:
+                return ""
+            if target is None:
+                return note
+            if isinstance(target, tuple):
+                # ("parent", parentname, function)
+                if link is not None:
+                    return note % link(target[2], mod,
+                                       target[1])
+                return note % target[1]
+            if "%s" in note:
+                if link is not None:
+                    return note % link(target, mod)
+                return note % classname(target, mod)
+            return note + classname(target, mod)
+
+        def class_sections(cls):
+            attrs = [(name, kind, owner, raw)
+                     for name, kind, owner, raw in classify(cls)
+                     if visiblename(name, obj=cls)]
+            mro = [object if entry is OBJECT_CLASS else entry
+                   for entry in cls._full_mro]
+            queue = list(mro)
+            sections = []
+            while attrs:
+                if queue:
+                    thisclass = queue.pop(0)
+                else:
+                    thisclass = attrs[0][2]
+                here = [attr for attr in attrs
+                        if attr[2] is thisclass]
+                attrs = [attr for attr in attrs
+                         if attr[2] is not thisclass]
+                if thisclass is object and cls is not OBJECT_CLASS:
+                    continue
+                sort_attributes(here, cls)
+                sections.append((thisclass, here))
+            return mro, sections
+
+        def module_members(module):
+            members = []
+            for name in interp._dir_names(module):
+                try:
+                    value = get_attr(module, name)
+                except _Raise as exc:
+                    if interp._is_attribute_error(exc):
+                        continue
+                    raise
+                members.append((name, value))
+            return members
+
+        def module_parts(module):
+            name = module.name
+            all_names = module.env.vars.get("__all__")
+            members = module_members(module)
+            classes = []
+            for key, value in members:
+                real = host_builtin(value)
+                if real is not None and isinstance(real, type):
+                    value = real
+                if is_class(value) and (
+                        all_names is not None or
+                        module_name_of(value) == name) and \
+                        visiblename(key, all_names, module):
+                    classes.append((key, value))
+            funcs = []
+            for key, value in members:
+                if is_routine(value) and (
+                        all_names is not None or
+                        host_builtin(value) is not None or
+                        host_inspect.isbuiltin(value) or
+                        module_name_of(value) == name) and \
+                        visiblename(key, all_names, module):
+                    funcs.append((key, value))
+            data = []
+            for key, value in members:
+                if isdata(value) and \
+                        visiblename(key, all_names, module):
+                    data.append((key, value))
+            return name, all_names, classes, funcs, data
+
+        # -- text renderer ------------------------------------
+
+        class TextDoc(host.TextDoc):
+            def document(self, object, name=None, *args):
+                object = resolve_main(object)
+                if isinstance(object, PyModule):
+                    return self.docmodule(object, name, *args)
+                if isinstance(object, PyClass):
+                    return self.docclass(object, name, *args)
+                if isinstance(object, (PyFunction,
+                                       _GeneratedMethod,
+                                       _BoundGeneratedMethod,
+                                       _BoundClassMethod,
+                                       _BoundHostMethod,
+                                       _SlotWrapper,
+                                       _HostUnboundMethod)):
+                    return self.docroutine(object, name, *args)
+                real = host_builtin(object) or \
+                    host_standin_class(object)
+                if real is not None:
+                    return host.TextDoc.document(
+                        self, real, name, *args)
+                return host.TextDoc.document(
+                    self, object, name, *args)
+
+            def docroutine(self, object, name=None, mod=None,
+                           cl=None, homecls=None):
+                if not isinstance(object, (
+                        PyFunction, _GeneratedMethod,
+                        _BoundGeneratedMethod,
+                        _BoundClassMethod, _BoundHostMethod,
+                        _SlotWrapper, _HostUnboundMethod)):
+                    real = host_builtin(object)
+                    return host.TextDoc.docroutine(
+                        self, real if real is not None else object,
+                        name, mod, cl, homecls)
+                info = routine_info(object, name, mod, cl,
+                                    homecls)
+                if info["realname"] == "<lambda>" and \
+                        info["name"] == info["realname"]:
+                    title = self.bold(info["name"]) + " lambda "
+                elif info["name"] == info["realname"]:
+                    title = self.bold(info["realname"])
+                else:
+                    title = self.bold(info["name"]) + " = " + \
+                        info["realname"]
+                decl = info["async"] + title + info["argspec"] + \
+                    note_text(info, mod)
+                if info["skipdocs"]:
+                    return decl + "\n"
+                doc = info["doc"]
+                return decl + "\n" + (
+                    doc and self.indent(doc).rstrip() + "\n")
+
+            def docclass(self, object, name=None, mod=None,
+                         *ignored):
+                standin = host_standin_class(object)
+                if standin is not None:
+                    return host.TextDoc.docclass(
+                        self, standin, name, mod, *ignored)
+                if not isinstance(object, PyClass):
+                    real = host_builtin(object)
+                    return host.TextDoc.docclass(
+                        self, real if real is not None else object,
+                        name, mod, *ignored)
+                realname = object.name
+                name = name or realname
+                bases = tuple(
+                    _host_builtins.object if base is OBJECT_CLASS else
+                    _resolve_type(base) for base in object.bases)
+                if name == realname:
+                    title = "class " + self.bold(realname)
+                else:
+                    title = self.bold(name) + " = class " + \
+                        realname
+                if bases:
+                    title = title + "(%s)" % ", ".join(
+                        classname(base, object.namespace.get(
+                            "__module__", "__main__"))
+                        for base in bases)
+                contents = []
+                push = contents.append
+                argspec = signature_text(object)
+                if argspec and argspec != "()":
+                    push(name + argspec + "\n")
+                doc = getdoc(object)
+                if doc:
+                    push(doc + "\n")
+                mro, sections = class_sections(object)
+                if len(mro) > 2:
+                    push("Method resolution order:")
+                    for base in mro:
+                        push("    " + classname(
+                            base, object.namespace.get(
+                                "__module__", "__main__")))
+                    push("")
+                need_rule = [0]
+
+                def spill(msg, attrs, predicate):
+                    ok = [attr for attr in attrs
+                          if predicate(attr)]
+                    rest = [attr for attr in attrs
+                            if not predicate(attr)]
+                    if ok:
+                        if need_rule[0]:
+                            push("-" * 70)
+                        need_rule[0] = 1
+                        push(msg)
+                        for attr_name, kind, homecls, raw in ok:
+                            if kind in ("readonly property",
+                                        "data descriptor"):
+                                push(self.docdata(
+                                    raw, attr_name, mod))
+                            elif kind == "data":
+                                value_doc = getdoc(raw)
+                                try:
+                                    value = get_attr(
+                                        object, attr_name)
+                                except _Raise:
+                                    value = raw
+                                push(self.docother(
+                                    value, attr_name, mod,
+                                    maxlen=70, doc=value_doc)
+                                    + "\n")
+                            else:
+                                try:
+                                    value = get_attr(
+                                        object, attr_name)
+                                except _Raise:
+                                    push(self.docdata(
+                                        raw, attr_name, mod))
+                                else:
+                                    push(self.document(
+                                        value, attr_name, mod,
+                                        object, homecls))
+                    return rest
+
+                for thisclass, attrs in sections:
+                    if thisclass is object:
+                        tag = "defined here"
+                    else:
+                        tag = "inherited from %s" % classname(
+                            thisclass, object.namespace.get(
+                                "__module__", "__main__"))
+                    attrs = spill(
+                        "Methods %s:\n" % tag, attrs,
+                        lambda t: t[1] == "method")
+                    attrs = spill(
+                        "Class methods %s:\n" % tag, attrs,
+                        lambda t: t[1] == "class method")
+                    attrs = spill(
+                        "Static methods %s:\n" % tag, attrs,
+                        lambda t: t[1] == "static method")
+                    attrs = spill(
+                        "Readonly properties %s:\n" % tag, attrs,
+                        lambda t: t[1] == "readonly property")
+                    attrs = spill(
+                        "Data descriptors %s:\n" % tag, attrs,
+                        lambda t: t[1] == "data descriptor")
+                    attrs = spill(
+                        "Data and other attributes %s:\n" % tag,
+                        attrs, lambda t: t[1] == "data")
+                contents = "\n".join(contents)
+                if not contents:
+                    return title + "\n"
+                return title + "\n" + self.indent(
+                    contents.rstrip(), " |  ") + "\n"
+
+            def docdata(self, object, name=None, mod=None,
+                        cl=None, *ignored):
+                if isinstance(object, (_Property,
+                                       member_descriptor,
+                                       _tuplegetter,
+                                       _DictDescriptor,
+                                       _WeakrefDescriptor)):
+                    results = []
+                    if name:
+                        results.append(self.bold(name) + "\n")
+                    doc = getdoc(object) or \
+                        getattr(object, "__doc__", None) or ""
+                    if isinstance(object, _Property):
+                        doc = object.doc or ""
+                        doc = host_inspect.cleandoc(doc) \
+                            if doc else ""
+                    if doc:
+                        results.append(self.indent(doc) + "\n")
+                    return "".join(results)
+                return host.TextDoc.docdata(
+                    self, object, name, mod, cl, *ignored)
+
+            def docother(self, object, name=None, mod=None,
+                         parent=None, *ignored, maxlen=None,
+                         doc=None):
+                try:
+                    text = interp.to_repr(object)
+                except BaseException:
+                    text = None
+                if text is not None:
+                    if maxlen:
+                        line = (name and name + " = " or "") + text
+                        chop = maxlen - len(line)
+                        if chop < 0:
+                            text = text[:chop] + "..."
+                    line = (name and self.bold(name) + " = "
+                            or "") + text
+                    if not doc:
+                        doc = getdoc(object)
+                    if doc:
+                        line += "\n" + self.indent(str(doc)) + "\n"
+                    return line
+                return host.TextDoc.docother(
+                    self, object, name, mod, parent, *ignored,
+                    maxlen=maxlen, doc=doc)
+
+            def docmodule(self, object, name=None, mod=None,
+                          *ignored):
+                if not isinstance(object, PyModule):
+                    return host.TextDoc.docmodule(
+                        self, resolve_main(object), name, mod,
+                        *ignored)
+                name, all_names, classes, funcs, data = \
+                    module_parts(object)
+                synop, desc = host.splitdoc(getdoc(object))
+                result = self.section(
+                    "NAME", name + (synop and " - " + synop))
+                if desc:
+                    result = result + self.section(
+                        "DESCRIPTION", desc)
+                if "__path__" in object.env.vars:
+                    modpkgs = []
+                    for _importer, modname, ispkg in \
+                            host_pkgutil.iter_modules(
+                                object.env.vars["__path__"]):
+                        modpkgs.append(
+                            modname + " (package)" if ispkg
+                            else modname)
+                    modpkgs.sort()
+                    result = result + self.section(
+                        "PACKAGE CONTENTS", "\n".join(modpkgs))
+                submodules = []
+                for key, value in module_members(object):
+                    if is_module(value) and \
+                            name_of(value).startswith(name + "."):
+                        submodules.append(key)
+                if submodules:
+                    submodules.sort()
+                    result = result + self.section(
+                        "SUBMODULES", "\n".join(submodules))
+                if classes:
+                    contents = [self.formattree(
+                        inspect_shim()["getclasstree"](
+                            [value for _key, value in classes],
+                            1), name)]
+                    for key, value in classes:
+                        contents.append(
+                            self.document(value, key, name))
+                    result = result + self.section(
+                        "CLASSES", "\n".join(contents))
+                if funcs:
+                    contents = [
+                        self.document(value, key, name)
+                        for key, value in funcs]
+                    result = result + self.section(
+                        "FUNCTIONS", "\n".join(contents))
+                if data:
+                    contents = [
+                        self.docother(value, key, name,
+                                      maxlen=70)
+                        for key, value in data]
+                    result = result + self.section(
+                        "DATA", "\n".join(contents))
+                for attr, title in (("__version__", "VERSION"),
+                                    ("__date__", "DATE"),
+                                    ("__author__", "AUTHOR"),
+                                    ("__credits__", "CREDITS")):
+                    if attr in object.env.vars:
+                        value = str(object.env.vars[attr])
+                        if attr == "__version__" and \
+                                value[:11] == "$" + "Revision: " \
+                                and value[-1:] == "$":
+                            value = value[11:-1].strip()
+                        result = result + self.section(title, value)
+                result = result + self.section(
+                    "FILE", object.env.vars.get(
+                        "__file__", "(built-in)"))
+                return result
+
+        class _PlainTextDoc(TextDoc):
+            def bold(self, text):
+                return text
+
+        # -- HTML renderer ------------------------------------
+
+        class HTMLDoc(host.HTMLDoc):
+            def classlink(self, object, modname):
+                module = module_of(object)
+                name = name_of(object)
+                if module is not None and name is not None:
+                    try:
+                        found = get_attr(module, name)
+                    except _Raise:
+                        found = None
+                    if found is object:
+                        return '<a href="%s.html#%s">%s</a>' % (
+                            module_name_of(object), name,
+                            classname(object, modname))
+                return classname(object, modname)
+
+            def parentlink(self, object, modname):
+                module = module_of(object)
+                name = name_of(object)
+                link = None
+                if module is not None and name is not None:
+                    try:
+                        found = get_attr(module, name)
+                    except _Raise:
+                        found = None
+                    if found is object:
+                        qualname = qualname_of(object) or ""
+                        if "." in qualname:
+                            parent = qualname.rpartition(".")[0]
+                            if module_name_of(object) != modname:
+                                link = "%s.html#%s" % (
+                                    module_name_of(object),
+                                    parent)
+                            else:
+                                link = "#%s" % parent
+                        elif module_name_of(object) != modname:
+                            link = "%s.html" % \
+                                module_name_of(object)
+                if link:
+                    return '<a href="%s">%s</a>' % (
+                        link, parentname(object, modname))
+                return parentname(object, modname)
+
+            def document(self, object, name=None, *args):
+                object = resolve_main(object)
+                if isinstance(object, PyModule):
+                    return self.docmodule(object, name, *args)
+                if isinstance(object, PyClass):
+                    return self.docclass(object, name, *args)
+                if isinstance(object, (PyFunction,
+                                       _GeneratedMethod,
+                                       _BoundGeneratedMethod,
+                                       _BoundClassMethod,
+                                       _BoundHostMethod,
+                                       _SlotWrapper,
+                                       _HostUnboundMethod)):
+                    return self.docroutine(object, name, *args)
+                real = host_builtin(object) or \
+                    host_standin_class(object)
+                if real is not None:
+                    return host.HTMLDoc.document(
+                        self, real, name, *args)
+                return host.HTMLDoc.document(
+                    self, object, name, *args)
+
+            def docroutine(self, object, name=None, mod=None,
+                           funcs={}, classes={}, methods={},
+                           cl=None, homecls=None):
+                if not isinstance(object, (
+                        PyFunction, _GeneratedMethod,
+                        _BoundGeneratedMethod,
+                        _BoundClassMethod, _BoundHostMethod,
+                        _SlotWrapper, _HostUnboundMethod)):
+                    real = host_builtin(object)
+                    return host.HTMLDoc.docroutine(
+                        self,
+                        real if real is not None else object,
+                        name, mod, funcs, classes, methods, cl,
+                        homecls)
+                info = routine_info(object, name, mod, cl,
+                                    homecls)
+                anchor = ("" if cl is None else
+                          name_of(cl)) + "-" + info["name"]
+
+                def link(target, modname, parent=None):
+                    if parent is not None:
+                        return self.parentlink(target, modname)
+                    return self.classlink(target, modname)
+
+                note = note_text(info, mod, link)
+                if info["realname"] == "<lambda>":
+                    title = "<strong>%s</strong> " \
+                        "<em>lambda</em> " % info["name"]
+                elif info["name"] == info["realname"]:
+                    title = '<a name="%s"><strong>%s</strong>' \
+                        "</a>" % (anchor, info["realname"])
+                else:
+                    if info["skipdocs"]:
+                        reallink = '<a href="#%s">%s</a>' % (
+                            name_of(cl) + "-" +
+                            info["realname"], info["realname"])
+                    else:
+                        reallink = info["realname"]
+                    title = '<a name="%s"><strong>%s</strong>' \
+                        "</a> = %s" % (
+                            anchor, info["name"], reallink)
+                decl = info["async"] + title + \
+                    self.escape(info["argspec"]) + (
+                        note and self.grey(
+                            '<span class="heading-text">%s'
+                            "</span>" % note))
+                if info["skipdocs"]:
+                    return "<dl><dt>%s</dt></dl>\n" % decl
+                doc = self.markup(
+                    info["doc"], self.preformat, funcs, classes,
+                    methods)
+                doc = doc and '<dd><span class="code">%s' \
+                    "</span></dd>" % doc
+                return "<dl><dt>%s</dt>%s</dl>\n" % (decl, doc)
+
+            def docclass(self, object, name=None, mod=None,
+                         funcs={}, classes={}, *ignored):
+                standin = host_standin_class(object)
+                if standin is not None:
+                    return host.HTMLDoc.docclass(
+                        self, standin, name, mod, funcs, classes,
+                        *ignored)
+                if not isinstance(object, PyClass):
+                    real = host_builtin(object)
+                    return host.HTMLDoc.docclass(
+                        self, real if real is not None else object,
+                        name, mod, funcs, classes, *ignored)
+                realname = object.name
+                name = name or realname
+                bases = tuple(
+                    _host_builtins.object if base is OBJECT_CLASS else
+                    _resolve_type(base) for base in object.bases)
+                module_name = object.namespace.get(
+                    "__module__", "__main__")
+                contents = []
+                push = contents.append
+                need_rule = [0]
+
+                def rule():
+                    if need_rule[0]:
+                        push("<hr>\n")
+                    need_rule[0] = 1
+
+                mro, sections = class_sections(object)
+                if len(mro) > 2:
+                    rule()
+                    push("<dl><dt>Method resolution order:"
+                         "</dt>\n")
+                    for base in mro:
+                        push("<dd>%s</dd>\n" % self.classlink(
+                            base, module_name))
+                    push("</dl>\n")
+                mdict = {}
+                for _thisclass, attrs in sections:
+                    for attr_name, _kind, _home, _raw in attrs:
+                        mdict[attr_name] = "#" + name + "-" + \
+                            attr_name
+
+                def spill(msg, attrs, predicate):
+                    ok = [attr for attr in attrs
+                          if predicate(attr)]
+                    rest = [attr for attr in attrs
+                            if not predicate(attr)]
+                    if ok:
+                        rule()
+                        push(msg)
+                        for attr_name, kind, homecls, raw in ok:
+                            if kind in ("readonly property",
+                                        "data descriptor"):
+                                push(self.docdata(
+                                    raw, attr_name, mod))
+                            elif kind == "data":
+                                try:
+                                    value = get_attr(
+                                        object, attr_name)
+                                except _Raise:
+                                    value = raw
+                                base = self.docother(
+                                    value, attr_name, mod)
+                                value_doc = getdoc(raw)
+                                if not value_doc:
+                                    push("<dl><dt>%s</dl>\n"
+                                         % base)
+                                else:
+                                    marked = self.markup(
+                                        value_doc,
+                                        self.preformat, funcs,
+                                        classes, mdict)
+                                    push(
+                                        "<dl><dt>%s<dd><span "
+                                        'class="code">%s</span>'
+                                        "</dl>\n"
+                                        % (base, marked))
+                            else:
+                                try:
+                                    value = get_attr(
+                                        object, attr_name)
+                                except _Raise:
+                                    push(self.docdata(
+                                        raw, attr_name, mod))
+                                else:
+                                    push(self.document(
+                                        value, attr_name, mod,
+                                        funcs, classes, mdict,
+                                        object, homecls))
+                            push("\n")
+                    return rest
+
+                for thisclass, attrs in sections:
+                    if thisclass is object:
+                        tag = "defined here"
+                    else:
+                        tag = "inherited from %s" % \
+                            self.classlink(thisclass,
+                                           module_name)
+                    tag += ":<br>\n"
+                    attrs = spill(
+                        "Methods %s" % tag, attrs,
+                        lambda t: t[1] == "method")
+                    attrs = spill(
+                        "Class methods %s" % tag, attrs,
+                        lambda t: t[1] == "class method")
+                    attrs = spill(
+                        "Static methods %s" % tag, attrs,
+                        lambda t: t[1] == "static method")
+                    attrs = spill(
+                        "Readonly properties %s" % tag, attrs,
+                        lambda t: t[1] == "readonly property")
+                    attrs = spill(
+                        "Data descriptors %s" % tag, attrs,
+                        lambda t: t[1] == "data descriptor")
+                    attrs = spill(
+                        "Data and other attributes %s" % tag,
+                        attrs, lambda t: t[1] == "data")
+                contents = "".join(contents)
+                if name == realname:
+                    title = '<a name="%s">class <strong>%s' \
+                        "</strong></a>" % (name, realname)
+                else:
+                    title = '<strong>%s</strong> = <a name="%s">' \
+                        "class %s</a>" % (name, name, realname)
+                if bases:
+                    title = title + "(%s)" % ", ".join(
+                        self.classlink(base, module_name)
+                        for base in bases)
+                decl = ""
+                argspec = signature_text(object)
+                if argspec and argspec != "()":
+                    decl = name + self.escape(argspec) + "\n\n"
+                doc = getdoc(object)
+                if decl:
+                    doc = decl + (doc or "")
+                doc = self.markup(doc, self.preformat, funcs,
+                                  classes, mdict)
+                doc = doc and '<span class="code">%s<br>' \
+                    "&nbsp;</span>" % doc
+                return self.section(title, "title", contents, 3,
+                                    doc)
+
+            def docdata(self, object, name=None, mod=None,
+                        cl=None, *ignored):
+                if isinstance(object, (_Property,
+                                       member_descriptor,
+                                       _tuplegetter,
+                                       _DictDescriptor,
+                                       _WeakrefDescriptor)):
+                    results = []
+                    if name:
+                        results.append(
+                            "<dl><dt><strong>%s</strong></dt>\n"
+                            % name)
+                    doc = getdoc(object) or \
+                        getattr(object, "__doc__", None) or ""
+                    if isinstance(object, _Property):
+                        doc = object.doc or ""
+                        doc = host_inspect.cleandoc(doc) \
+                            if doc else ""
+                    marked = self.markup(doc, self.preformat)
+                    if marked:
+                        results.append(
+                            '<dd><span class="code">%s</span>'
+                            "</dd>\n" % marked)
+                    results.append("</dl>\n")
+                    return "".join(results)
+                return host.HTMLDoc.docdata(
+                    self, object, name, mod, cl, *ignored)
+
+            def docother(self, object, name=None, mod=None,
+                         *ignored):
+                try:
+                    text = interp.to_repr(object)
+                except BaseException:
+                    text = None
+                if text is not None:
+                    lhs = name and "<strong>%s</strong> = " \
+                        % name or ""
+                    return lhs + self.escape(
+                        host.cram(host.stripid(text), 70))
+                return host.HTMLDoc.docother(
+                    self, object, name, mod, *ignored)
+
+            def docmodule(self, object, name=None, mod=None,
+                          *ignored):
+                if not isinstance(object, PyModule):
+                    return host.HTMLDoc.docmodule(
+                        self, resolve_main(object), name, mod,
+                        *ignored)
+                name, all_names, classes, funcs, data = \
+                    module_parts(object)
+                parts = name.split(".")
+                links = []
+                for index in range(len(parts) - 1):
+                    links.append(
+                        '<a href="%s.html" class="white">%s</a>'
+                        % (".".join(parts[:index + 1]),
+                           parts[index]))
+                linkedname = ".".join(links + parts[-1:])
+                head = '<strong class="title">%s</strong>' \
+                    % linkedname
+                filename = object.env.vars.get("__file__")
+                if filename:
+                    import urllib.parse
+                    filelink = self.filelink(
+                        urllib.parse.quote(filename), filename)
+                else:
+                    filelink = "(built-in)"
+                info = []
+                if "__version__" in object.env.vars:
+                    version = str(object.env.vars["__version__"])
+                    if version[:11] == "$" + "Revision: " and \
+                            version[-1:] == "$":
+                        version = version[11:-1].strip()
+                    info.append("version %s"
+                                % self.escape(version))
+                if "__date__" in object.env.vars:
+                    info.append(self.escape(
+                        str(object.env.vars["__date__"])))
+                if info:
+                    head = head + " (%s)" % ", ".join(info)
+                result = self.heading(
+                    head, '<a href=".">index</a><br>' + filelink)
+                cdict = {}
+                for key, value in classes:
+                    cdict[key] = cdict[value] = "#" + key
+                for _key, value in classes:
+                    for base in (value.bases
+                                 if isinstance(value, PyClass)
+                                 else value.__bases__):
+                        base = _host_builtins.object if base is OBJECT_CLASS \
+                            else _resolve_type(base)
+                        base_name = name_of(base)
+                        base_module = module_name_of(base)
+                        if base_module != name and \
+                                base_name not in cdict:
+                            module = module_of(base)
+                            if module is not None:
+                                try:
+                                    found = get_attr(
+                                        module, base_name)
+                                except _Raise:
+                                    found = None
+                                if found is base:
+                                    cdict[base_name] = \
+                                        cdict[base] = \
+                                        base_module + ".html#" + \
+                                        base_name
+                fdict = {}
+                for key, value in funcs:
+                    fdict[key] = "#-" + key
+                    if isinstance(value, PyFunction):
+                        fdict[value] = fdict[key]
+                doc = self.markup(getdoc(object),
+                                  self.preformat, fdict, cdict)
+                doc = doc and '<span class="code">%s</span>' \
+                    % doc
+                result = result + "<p>%s</p>\n" % doc
+                if "__path__" in object.env.vars:
+                    modpkgs = []
+                    for _importer, modname, ispkg in \
+                            host_pkgutil.iter_modules(
+                                object.env.vars["__path__"]):
+                        modpkgs.append((modname, name, ispkg, 0))
+                    modpkgs.sort()
+                    result = result + self.bigsection(
+                        "Package Contents", "pkg-content",
+                        self.multicolumn(modpkgs,
+                                         self.modpkglink))
+                else:
+                    modules = [
+                        (key, value)
+                        for key, value in module_members(object)
+                        if is_module(value)]
+                    if modules:
+                        result = result + self.bigsection(
+                            "Modules", "pkg-content",
+                            self.multicolumn(
+                                modules,
+                                lambda t: self.modulelink(t[1])))
+                if classes:
+                    contents = [self.formattree(
+                        inspect_shim()["getclasstree"](
+                            [value for _key, value in classes],
+                            1), name)]
+                    for key, value in classes:
+                        contents.append(self.document(
+                            value, key, name, fdict, cdict))
+                    result = result + self.bigsection(
+                        "Classes", "index", " ".join(contents))
+                if funcs:
+                    contents = [
+                        self.document(value, key, name, fdict,
+                                      cdict)
+                        for key, value in funcs]
+                    result = result + self.bigsection(
+                        "Functions", "functions",
+                        " ".join(contents))
+                if data:
+                    contents = [
+                        self.document(value, key)
+                        for key, value in data]
+                    result = result + self.bigsection(
+                        "Data", "data", "<br>\n".join(contents))
+                for attr, title in (("__author__", "Author"),
+                                    ("__credits__", "Credits")):
+                    if attr in object.env.vars:
+                        result = result + self.bigsection(
+                            title, title.lower(), self.markup(
+                                str(object.env.vars[attr]),
+                                self.preformat))
+                return result
+
+        for renderer in (TextDoc, _PlainTextDoc, HTMLDoc):
+            renderer.__module__ = "pydoc"
+        TextDoc.__qualname__ = "TextDoc"
+        _PlainTextDoc.__qualname__ = "_PlainTextDoc"
+        HTMLDoc.__qualname__ = "HTMLDoc"
+        text_renderer = TextDoc()
+        plaintext_renderer = _PlainTextDoc()
+        html_renderer = HTMLDoc()
+
+        # -- resolve / locate / import ------------------------
+
+        def safeimport(path, forceload=0):
+            if forceload and path in interp.modules and \
+                    path not in sys.builtin_module_names:
+                for key in [path] + [
+                        name for name in list(interp.modules)
+                        if name.startswith(path + ".")]:
+                    del interp.modules[key]
+            try:
+                return interp.import_module(path, None)
+            except _Raise as exc:
+                value = exc.value
+                if path in interp.modules:
+                    module = interp.modules[path]
+                    filename = module.env.vars.get(
+                        "__file__", path) \
+                        if isinstance(module, PyModule) else path
+                    raise _Raise(host.ErrorDuringImport(
+                        filename, value))
+                if isinstance(value, SyntaxError):
+                    raise _Raise(host.ErrorDuringImport(
+                        value.filename, value))
+                if isinstance(value, ImportError) and \
+                        getattr(value, "name", None) == path:
+                    return None
+                raise _Raise(host.ErrorDuringImport(path, value))
+            except BaseException as err:
+                if isinstance(err, ImportError) and \
+                        getattr(err, "name", None) == path:
+                    return None
+                raise _Raise(host.ErrorDuringImport(path, err))
+
+        def locate(path, forceload=0):
+            parts = [part for part in path.split(".") if part]
+            module = None
+            count = 0
+            while count < len(parts):
+                nextmodule = safeimport(
+                    ".".join(parts[:count + 1]), forceload)
+                if nextmodule:
+                    module, count = nextmodule, count + 1
+                else:
+                    break
+            if module:
+                object = module
+            else:
+                object = safeimport("builtins") or \
+                    interp._builtins_module()
+            for part in parts[count:]:
+                try:
+                    object = get_attr(object, part)
+                except _Raise as exc:
+                    if interp._is_attribute_error(exc):
+                        return None
+                    raise
+            return object
+
+        def resolve(thing, forceload=0):
+            if isinstance(thing, str):
+                object = locate(thing, forceload)
+                if object is None:
+                    raise _Raise(ImportError(
+                        "No Python documentation found for %r.\n"
+                        "Use help() to get the interactive help "
+                        "utility.\nUse help(str) for help on the "
+                        "str class." % thing))
+                return object, thing
+            thing = resolve_main(thing)
+            return thing, name_of(thing)
+
+        def importfile(path):
+            if not path.endswith(".py"):
+                try:
+                    return host.importfile(path)
+                except BaseException as err:
+                    if isinstance(err, host.ErrorDuringImport):
+                        raise _Raise(err)
+                    raise
+            filename = os.path.basename(path)
+            name = os.path.splitext(filename)[0]
+            env = Env()
+            env.vars["__name__"] = name
+            env.vars["__file__"] = path
+            env.vars["__package__"] = ""
+            machinery = importlib.import_module(
+                "importlib.machinery")
+            loader = machinery.SourceFileLoader(name, path)
+            env.vars["__loader__"] = loader
+            env.vars["__spec__"] = machinery.ModuleSpec(
+                name, loader, origin=path)
+            module = PyModule(name, env)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    source = handle.read()
+                old_base = interp.base_dir
+                interp.base_dir = os.path.dirname(
+                    os.path.abspath(path))
+                try:
+                    interp.run(source, path, env)
+                finally:
+                    interp.base_dir = old_base
+            except BaseException as err:
+                value = err.value if isinstance(err, _Raise) \
+                    else err
+                raise _Raise(host.ErrorDuringImport(path, value))
+            return module
+
+        # -- render / doc / help ------------------------------
+
+        def render_doc(thing, title="Python Library "
+                       "Documentation: %s", forceload=0,
+                       renderer=None):
+            if renderer is None:
+                renderer = text_renderer
+            object, name = resolve(thing, forceload)
+            desc = describe(object)
+            module = module_of(object)
+            if name and "." in name:
+                desc += " in " + name[:name.rfind(".")]
+            elif module is not None and module is not object:
+                desc += " in module " + name_of(module)
+            if not (is_module(object) or is_class(object) or
+                    is_routine(object) or
+                    host_inspect.isdatadescriptor(object) or
+                    isinstance(object, (_Property,
+                                        member_descriptor)) or
+                    getdoc(object)):
+                origin = None
+                try:
+                    origin = get_attr(object, "__origin__")
+                except _Raise:
+                    origin = None
+                if origin is not None:
+                    object = origin
+                else:
+                    if isinstance(object, PyInstance):
+                        object = object.cls
+                    elif host_builtin(object) is not None:
+                        object = host_builtin(object)
+                    else:
+                        object = type(object)
+                    desc += " object"
+            return title % desc + "\n\n" + renderer.document(
+                object, name)
+
+        def write_to(output, text):
+            if isinstance(output, (PyInstance, PyFunction)):
+                method = None
+                if isinstance(output, PyInstance):
+                    raw = output.cls.find("write")
+                    if raw is not _MISSING:
+                        method = interp.bind_maybe(raw, output)
+                if method is not None:
+                    interp.call_value(method, [text], {}, None)
+                    return
+            output.write(text)
+
+        def pager(text):
+            # host.pager dies when stdin is a closed file
+            # (getpager calls isatty on it); a non-terminal
+            # stdout gets the plain text either way.
+            try:
+                tty = sys.stdin.isatty() and \
+                    sys.stdout.isatty()
+            except Exception:
+                tty = False
+            if tty:
+                host.pager(text)
+            else:
+                write_to(sys.stdout, host.plain(text))
+
+        def doc(thing, title="Python Library Documentation: %s",
+                forceload=0, output=None, is_cli=False):
+            if output is None:
+                try:
+                    pager(render_doc(thing, title,
+                                     forceload))
+                except _Raise as exc:
+                    if isinstance(exc.value, ImportError):
+                        if is_cli:
+                            raise
+                        write_to(sys.stdout,
+                                 str(exc.value) + "\n")
+                    else:
+                        raise
+                except ImportError as exc:
+                    if is_cli:
+                        raise _Raise(exc)
+                    write_to(sys.stdout, str(exc) + "\n")
+            else:
+                try:
+                    text = render_doc(thing, title, forceload,
+                                      plaintext_renderer)
+                except _Raise as exc:
+                    if not isinstance(exc.value, ImportError):
+                        raise
+                    text = str(exc.value)
+                except ImportError as exc:
+                    text = str(exc)
+                write_to(output, text)
+
+        class Helper(host.Helper):
+            def help(self, request, is_cli=False):
+                if isinstance(request, str):
+                    request = request.strip()
+                    if request == "keywords":
+                        self.listkeywords()
+                    elif request == "symbols":
+                        self.listsymbols()
+                    elif request == "topics":
+                        self.listtopics()
+                    elif request == "modules":
+                        self.listmodules()
+                    elif request[:8] == "modules ":
+                        self.listmodules(request.split()[1])
+                    elif request in self.symbols:
+                        self.showsymbol(request)
+                    elif request in ("True", "False", "None"):
+                        doc({"True": True, "False": False,
+                             "None": None}[request],
+                            "Help on %s:", is_cli=is_cli)
+                    elif request in self.keywords:
+                        self.showtopic(request)
+                    elif request in self.topics:
+                        self.showtopic(request)
+                    elif request:
+                        doc(request, "Help on %s:",
+                            output=self._output, is_cli=is_cli)
+                    else:
+                        doc(_host_builtins.str, "Help on %s:",
+                            output=self._output, is_cli=is_cli)
+                elif isinstance(request, Helper):
+                    self()
+                else:
+                    doc(request, "Help on %s:",
+                        output=self._output, is_cli=is_cli)
+                self.output.write("\n")
+
+            def listmodules(self, key=""):
+                if key:
+                    self.output.write(
+                        "\nHere is a list of modules whose name "
+                        "or summary contains '{}'.\nIf there are "
+                        "any, enter a module name to get more "
+                        "help.\n\n".format(key))
+                    apropos(key)
+                else:
+                    host.Helper.listmodules(self, key)
+
+        Helper.__module__ = "pydoc"
+        Helper.__qualname__ = "Helper"
+        help_instance = Helper()
+
+        def apropos(key):
+            def callback(path, modname, desc):
+                if modname[-9:] == ".__init__":
+                    modname = modname[:-9] + " (package)"
+                write_to(sys.stdout, modname + (
+                    " - " + desc if desc else "") + "\n")
+
+            def onerror(modname):
+                pass
+
+            import warnings
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore")
+                host.ModuleScanner().run(
+                    callback, key, onerror=onerror)
+
+        def writedoc(thing, forceload=0):
+            object, name = resolve(thing, forceload)
+            page = html_renderer.page(
+                describe(object),
+                html_renderer.document(object, name))
+            with open(name + ".html", "w",
+                      encoding="utf-8") as file:
+                file.write(page)
+            write_to(sys.stdout, "wrote " + name + ".html\n")
+
+        def writedocs(dir, pkgpath="", done=None):
+            for _importer, modname, _ispkg in \
+                    host_pkgutil.walk_packages([dir], pkgpath):
+                writedoc(modname)
+
+        def cli():
+            import getopt
+
+            class BadUsage(Exception):
+                pass
+
+            try:
+                opts, args = getopt.getopt(
+                    sys.argv[1:], "bk:n:p:w")
+                writing = False
+                start_server = False
+                open_browser = False
+                port = 0
+                hostname = "localhost"
+                for opt, val in opts:
+                    if opt == "-b":
+                        start_server = True
+                        open_browser = True
+                    if opt == "-k":
+                        apropos(val)
+                        return
+                    if opt == "-p":
+                        start_server = True
+                        port = val
+                    if opt == "-w":
+                        writing = True
+                    if opt == "-n":
+                        start_server = True
+                        hostname = val
+                if start_server:
+                    host.browse(port, hostname=hostname,
+                                open_browser=open_browser)
+                    return
+                if not args:
+                    raise BadUsage
+                for arg in args:
+                    if host.ispath(arg) and \
+                            not os.path.exists(arg):
+                        write_to(sys.stdout,
+                                 "file %r does not exist\n" % arg)
+                        sys.exit(1)
+                    try:
+                        if host.ispath(arg) and \
+                                os.path.isfile(arg):
+                            arg = importfile(arg)
+                        if writing:
+                            if isinstance(arg, str) and \
+                                    host.ispath(arg) and \
+                                    os.path.isdir(arg):
+                                writedocs(arg)
+                            else:
+                                writedoc(arg)
+                        else:
+                            help_instance.help(arg, is_cli=True)
+                    except _Raise as exc:
+                        if isinstance(exc.value, (
+                                ImportError,
+                                host.ErrorDuringImport)):
+                            write_to(sys.stdout,
+                                     str(exc.value) + "\n")
+                            sys.exit(1)
+                        raise
+                    except (ImportError,
+                            host.ErrorDuringImport) as value:
+                        write_to(sys.stdout, str(value) + "\n")
+                        sys.exit(1)
+            except (getopt.error, BadUsage):
+                cmd = os.path.splitext(
+                    os.path.basename(sys.argv[0]))[0]
+                write_to(sys.stdout, host_cli_usage(cmd))
+
+        def host_cli_usage(cmd):
+            return (
+                "pydoc - the Python documentation tool\n\n"
+                "%s <name> ...\n"
+                "    Show text documentation on something.  "
+                "<name> may be the name of a\n"
+                "    Python keyword, topic, function, module, "
+                "or package, or a dotted\n"
+                "    reference to a class or function within a "
+                "module or module in a\n"
+                "    package.  If <name> contains a '%s', it is "
+                "used as the path to a\n"
+                "    Python source file to document. If name "
+                "is 'keywords', 'topics',\n"
+                "    or 'modules', a listing of these things is "
+                "displayed.\n\n"
+                "%s -k <keyword>\n"
+                "    Search for a keyword in the synopsis lines "
+                "of all available modules.\n\n"
+                "%s -n <hostname>\n"
+                "    Start an HTTP server with the given "
+                "hostname (default: localhost).\n\n"
+                "%s -p <port>\n"
+                "    Start an HTTP server on an arbitrary "
+                "unused port.\n\n"
+                "%s -b\n"
+                "    Start an HTTP server on an arbitrary "
+                "unused port and open a web browser\n"
+                "    to interactively browse documentation.  "
+                "This option can be used in\n"
+                "    combination with -n and/or -p.\n\n"
+                "%s -w <name> ...\n"
+                "    Write out the HTML documentation for a "
+                "module to a file in the current\n"
+                "    directory.  If <name> contains a '%s', it "
+                "is treated as a filename; if\n"
+                "    it names a directory, documentation is "
+                "written for all the contents.\n"
+                % (cmd, os.sep, cmd, cmd, cmd, cmd, cmd,
+                   os.sep))
+
+        env = Env()
+        env.vars.update(host.__dict__)
+        env.vars["__name__"] = "pydoc"
+        env.vars.update({
+            "describe": describe,
+            "render_doc": render_doc,
+            "doc": doc,
+            "help": help_instance,
+            "Helper": Helper,
+            "TextDoc": TextDoc,
+            "HTMLDoc": HTMLDoc,
+            "_PlainTextDoc": _PlainTextDoc,
+            "text": text_renderer,
+            "plaintext": plaintext_renderer,
+            "html": html_renderer,
+            "resolve": resolve,
+            "locate": locate,
+            "safeimport": safeimport,
+            "importfile": importfile,
+            "allmethods": allmethods,
+            "classname": classname,
+            "parentname": parentname,
+            "getdoc": getdoc,
+            "visiblename": visiblename,
+            "sort_attributes": sort_attributes,
+            "isdata": isdata,
+            "apropos": apropos,
+            "writedoc": writedoc,
+            "writedocs": writedocs,
+            "cli": cli,
+            "pager": pager,
+        })
+        for name in ("describe", "render_doc", "doc", "resolve",
+                     "locate", "safeimport", "importfile",
+                     "allmethods", "classname", "parentname",
+                     "getdoc", "visiblename", "sort_attributes",
+                     "isdata", "apropos", "writedoc", "writedocs",
+                     "cli", "pager"):
+            env.vars[name].__module__ = "pydoc"
+            env.vars[name].__qualname__ = name
+        return PyModule("pydoc", env)
+
+
+    def _dis_module(self):
+        """The dis module, implemented here: the host module
+        cannot see interpreted code, so dis(f) died on the
+        descriptive code object and dis(len) disassembled the
+        interpreter's own builtin wrapper.  `import dis`
+        therefore returns the host namespace with dis/
+        get_instructions/Bytecode/code_info and friends
+        replaced by versions that compile the interpreted
+        body with Pyroboros's own bytecode compiler and
+        present its instructions (Pyroboros opcode numbering,
+        CPython-like names, offset = instruction index);
+        host functions/code and raw bytes delegate to the
+        real dis, and a builtin wrapper is disassembled as
+        the host builtin it stands for.  A local dis.py still
+        wins (checked in import_module)."""
+        interp = self
+        host = importlib.import_module("dis")
+
+        # -- helpers -------------------------------------------------
+
+        def builtin_name(obj):
+            for name, value in interp.builtins.items():
+                if value is obj:
+                    return name
+            return None
+
+        def host_builtin(obj):
+            name = builtin_name(obj)
+            if name is not None:
+                return getattr(_host_builtins, name, None)
+            # Nested level: a builtin wrapper from the level
+            # below is a plain function named like the builtin
+            # in a module that is not user code.
+            name = getattr(obj, "__name__", None)
+            if isinstance(name, str) and \
+                    name in interp.builtins and \
+                    getattr(obj, "__module__", None) in (
+                        "__main__", "pyroboros", "builtins") and \
+                    type(obj) is types.FunctionType:
+                return getattr(_host_builtins, name, None)
+            return None
+
+        def resolve_main(obj):
+            if isinstance(obj, types.ModuleType) and \
+                    obj.__name__ == "__main__":
+                module = interp.modules.get("__main__")
+                if module is not None:
+                    return module
+            return obj
+
+        def type_name(obj):
+            if isinstance(obj, PyClass):
+                return "type"
+            if isinstance(obj, PyInstance):
+                return obj.cls.name
+            if isinstance(obj, PyModule):
+                return "module"
+            if isinstance(obj, PyFunction):
+                return "method" if obj.bound_self is not None \
+                    else "function"
+            if isinstance(obj, _BoundClassMethod):
+                return "method"
+            if isinstance(obj, _GeneratedMethod):
+                return "function"
+            if isinstance(obj, _BoundGeneratedMethod):
+                return "method"
+            real = host_builtin(obj)
+            if real is not None:
+                return type(real).__name__
+            return type(obj).__name__
+
+        def dont_know(obj):
+            raise _Raise(TypeError(
+                "don't know how to disassemble %s objects"
+                % type_name(obj)))
+
+        class _DisCompiler(_BytecodeCompiler):
+            # Disassembly-only relaxations: a generic class
+            # body and a star import still have bytecode worth
+            # showing even though execution stays on the
+            # tree-walker for them.  The result is never cached
+            # into func._code, so execution semantics do not
+            # change.
+            def stmt_class(self, node):
+                type_params = getattr(node, "type_params", None)
+                if type_params:
+                    node.type_params = None
+                    try:
+                        return _BytecodeCompiler.stmt_class(
+                            self, node)
+                    finally:
+                        node.type_params = type_params
+                return _BytecodeCompiler.stmt_class(self, node)
+
+            def stmt(self, node):
+                if node.kind == "fromimport" and node.star:
+                    self.emit(_OP_IMPORT_FROM,
+                              (node.module, "*"), node.line)
+                    self.emit(_OP_POP, None, node.line)
+                    return
+                return _BytecodeCompiler.stmt(self, node)
+
+        def compile_body(body, params, local_names,
+                         global_names, nonlocal_names, is_async):
+            cell_names, makes_functions = _captured_names(
+                body, local_names)
+            compiler = _DisCompiler(
+                params, local_names, global_names,
+                nonlocal_names, cell_names, makes_functions,
+                is_async=is_async)
+            return compiler.build(body)
+
+        empty_params = {"posonly": [], "args": [], "kwonly": [],
+                        "vararg": None, "kwarg": None,
+                        "defaults": {}, "kwdefaults": {}}
+
+        def compile_module_body(body):
+            bound, global_names, nonlocal_names = \
+                _analyze_scope(body, None)
+            # Module/class-body scope: loads are LOAD_NAME,
+            # stores go to the namespace (STORE_GLOBAL shown
+            # as STORE_NAME in this context).
+            return compile_body(
+                body, empty_params, set(),
+                set(bound) | set(global_names), set(), False)
+
+        def function_unit(func):
+            if func.bound_self is not None and \
+                    func._unbound is not None:
+                func = func._unbound
+            if func.local_names is None:
+                local_names, global_names, nonlocal_names = \
+                    _analyze_scope(func.body, func.params)
+            else:
+                local_names = func.local_names
+                global_names = func.global_names
+                nonlocal_names = func.nonlocal_names
+            try:
+                vm_code = compile_body(
+                    func.body, func.params, local_names,
+                    global_names, nonlocal_names, func.is_async)
+            except _VMUnsupported:
+                raise _Raise(TypeError(
+                    "don't know how to disassemble function "
+                    "objects outside the bytecode subset"))
+            return {
+                "codeobj": _function_code(func),
+                "vm": vm_code,
+                "name": func.name,
+                "qualname": func.qualname,
+                "filename": func.filename,
+                "first_line": func.line,
+                "consts": list(_function_code(func).co_consts),
+                "module_context": False,
+                "func": func,
+            }
+
+        def node_function_unit(node, filename, qualname_prefix):
+            # A nested def/lambda seen through MAKE_FUNCTION:
+            # build a throwaway PyFunction to reuse the scope
+            # analysis and code-object description.  Defaults
+            # and annotations are not evaluated.
+            name = getattr(node, "name", "<lambda>")
+            body = node.body
+            if not isinstance(body, list):
+                body = [Node("return", node.line, value=body)]
+            func = PyFunction(interp, name, node.params, body,
+                              None, {}, {})
+            func.filename = filename
+            func.line = node.line
+            func.qualname = qualname_prefix + name
+            func.is_async = bool(getattr(node, "is_async", False))
+            func.doc = getattr(node, "doc", None)
+            local_names, global_names, nonlocal_names = \
+                _analyze_scope(body, node.params)
+            func.local_names = local_names
+            func.global_names = global_names
+            func.nonlocal_names = nonlocal_names
+            return function_unit(func)
+
+        def class_body_unit(node, filename, qualname_prefix):
+            name = getattr(node, "name", "<class>")
+            try:
+                vm_code = compile_module_body(node.body)
+            except _VMUnsupported:
+                raise _Raise(TypeError(
+                    "don't know how to disassemble class "
+                    "objects outside the bytecode subset"))
+            codeobj = _FunctionCode(
+                name=name, qualname=qualname_prefix + name,
+                filename=filename, firstlineno=node.line,
+                consts=_body_consts(node.body, None))
+            return {
+                "codeobj": codeobj, "vm": vm_code, "name": name,
+                "qualname": qualname_prefix + name,
+                "filename": filename,
+                "first_line": node.line,
+                "consts": list(codeobj.co_consts),
+                "module_context": True, "func": None,
+            }
+
+        def genexp_unit(vm_code, filename, line, qualname):
+            codeobj = _FunctionCode(
+                name="<genexpr>", qualname=qualname,
+                filename=filename, firstlineno=line,
+                varnames=(".0",), flags=0x23, argcount=1)
+            return {
+                "codeobj": codeobj, "vm": vm_code,
+                "name": "<genexpr>", "qualname": qualname,
+                "filename": filename, "first_line": line,
+                "consts": [None], "module_context": False,
+                "func": None,
+            }
+
+        def unit_for_codeobj(codeobj):
+            func = getattr(codeobj, "_co_func", None)
+            if func is not None:
+                unit = function_unit(func)
+                unit["codeobj"] = codeobj
+                return unit
+            tree = getattr(codeobj, "_co_tree", None)
+            if tree is not None:
+                mode = getattr(codeobj, "_co_mode", None)
+                if mode == "eval":
+                    body = [Node(
+                        "return", codeobj.co_firstlineno,
+                        value=tree.body[0].value)]
+                else:
+                    body = tree.body
+                try:
+                    vm_code = compile_module_body(body)
+                except _VMUnsupported:
+                    raise _Raise(TypeError(
+                        "don't know how to disassemble code "
+                        "objects outside the bytecode subset"))
+                return {
+                    "codeobj": codeobj, "vm": vm_code,
+                    "name": codeobj.co_name,
+                    "qualname": codeobj.co_qualname,
+                    "filename": codeobj.co_filename,
+                    "first_line": codeobj.co_firstlineno,
+                    "consts": list(codeobj.co_consts),
+                    "module_context": True, "func": None,
+                }
+            vm_code = getattr(codeobj, "_co_vm_code", None)
+            if vm_code is not None:
+                return {
+                    "codeobj": codeobj, "vm": vm_code,
+                    "name": codeobj.co_name,
+                    "qualname": codeobj.co_qualname,
+                    "filename": codeobj.co_filename,
+                    "first_line": codeobj.co_firstlineno,
+                    "consts": list(codeobj.co_consts),
+                    "module_context": False, "func": None,
+                }
+            raise _Raise(TypeError(
+                "don't know how to disassemble code objects "
+                "without a body"))
+
+        def unit_for(obj):
+            obj = resolve_main(obj)
+            if isinstance(obj, PyFunction):
+                return function_unit(obj)
+            if isinstance(obj, _BoundClassMethod):
+                func = obj.func
+                if isinstance(func, PyFunction):
+                    return function_unit(func)
+                dont_know(obj)
+            if isinstance(obj, _FunctionCode):
+                return unit_for_codeobj(obj)
+            if isinstance(obj, (_ThreadGenerator, PyroCoroutine,
+                                PyroAsyncGenerator)):
+                codeobj = None
+                record = getattr(obj, "_frame_record", None)
+                if record is not None:
+                    codeobj = record.code
+                if codeobj is not None:
+                    return unit_for_codeobj(codeobj)
+                dont_know(obj)
+            if isinstance(obj, str):
+                try:
+                    tree = parse(obj, "<disassembly>")
+                except PyroborosError as exc:
+                    raise _Raise(_syntax_error_value(exc, obj))
+                try:
+                    vm_code = compile_module_body(tree.body)
+                except _VMUnsupported:
+                    raise _Raise(TypeError(
+                        "don't know how to disassemble source "
+                        "outside the bytecode subset"))
+                codeobj = _FunctionCode(
+                    name="<module>", qualname="<module>",
+                    filename="<disassembly>", firstlineno=1,
+                    consts=_body_consts(tree.body, None))
+                return {
+                    "codeobj": codeobj, "vm": vm_code,
+                    "name": "<module>", "qualname": "<module>",
+                    "filename": "<disassembly>",
+                    "first_line": 1,
+                    "consts": list(codeobj.co_consts),
+                    "module_context": True, "func": None,
+                }
+            dont_know(obj)
+
+        def is_host_code(obj):
+            return isinstance(obj, types.CodeType) or \
+                isinstance(obj, types.FunctionType) or \
+                host_builtin(obj) is not None or \
+                isinstance(obj, (bytes, bytearray))
+
+        def host_target(obj):
+            real = host_builtin(obj)
+            return real if real is not None else obj
+
+        # -- instructions --------------------------------------------
+
+        jump_ops = frozenset((
+            _OP_JUMP, _OP_POP_JUMP_IF_FALSE,
+            _OP_POP_JUMP_IF_TRUE, _OP_JUMP_IF_FALSE_OR_POP,
+            _OP_JUMP_IF_TRUE_OR_POP, _OP_CHAIN_JUMP_IF_FALSE,
+            _OP_FOR_ITER, _OP_ASYNC_FOR_ITER,
+            _OP_SETUP_EXCEPT, _OP_SETUP_FINALLY,
+            _OP_SETUP_WITH, _OP_EXC_STAR_ARM))
+
+        _BIN_OPS = ("+", "-", "*", "@", "/", "//", "%", "**",
+                    "<<", ">>", "|", "^", "&")
+        _UNARY_OPS = ("+", "-", "~", "not")
+        _CMP_OPS = ("<", "<=", "==", "!=", ">", ">=", "in",
+                    "not in", "is", "is not")
+
+        def slot_name(vm_code, slot):
+            if isinstance(slot, int) and \
+                    0 <= slot < len(vm_code.slot_names):
+                return vm_code.slot_names[slot] or str(slot)
+            return str(slot)
+
+        def name_index(unit, name):
+            names = unit.setdefault(
+                "names", list(unit["codeobj"].co_names))
+            if name not in names:
+                names.append(name)
+            return names.index(name)
+
+        def const_index(unit, value):
+            consts = unit["consts"]
+            for index, existing in enumerate(consts):
+                if type(existing) is type(value) and \
+                        existing == value:
+                    return index
+            consts.append(value)
+            return len(consts) - 1
+
+        def nested_units(unit):
+            # Code units created by MAKE_FUNCTION / MAKE_CLASS /
+            # MAKE_GENEXP in this unit, in instruction order.
+            result = []
+            vm_code = unit["vm"]
+            prefix = ""
+            if unit["qualname"] and \
+                    unit["name"] not in ("<module>",):
+                prefix = unit["qualname"] + "."
+            for op, arg, line in vm_code.instrs:
+                try:
+                    if op == _OP_MAKE_FUNCTION:
+                        node = arg[0]
+                        result.append(node_function_unit(
+                            node, unit["filename"], prefix))
+                    elif op == _OP_MAKE_CLASS:
+                        node = arg[0]
+                        result.append(class_body_unit(
+                            node, unit["filename"], prefix))
+                    elif op == _OP_MAKE_GENEXP:
+                        result.append(genexp_unit(
+                            arg[0], unit["filename"], line,
+                            prefix + "<genexpr>"))
+                except _Raise:
+                    continue
+            return result
+
+        def arg_info(unit, op, arg, line):
+            """(arg, argval, argrepr) for one instruction."""
+            vm_code = unit["vm"]
+            if op == _OP_LOAD_CONST:
+                return const_index(unit, arg), arg, \
+                    interp.to_repr(arg)
+            if arg is None:
+                return None, None, ""
+            if op in (_OP_LOAD_FAST, _OP_STORE_FAST,
+                      _OP_DEL_FAST, _OP_MATCH_EXC,
+                      _OP_RERAISE_SLOT, _OP_END_FINALLY,
+                      _OP_EXC_STAR_BEGIN, _OP_EXC_STAR_PUSH,
+                      _OP_EXC_STAR_DONE, _OP_EXC_STAR_FINISH):
+                if isinstance(arg, int):
+                    return arg, slot_name(vm_code, arg), \
+                        slot_name(vm_code, arg)
+                return None, None, ""
+            if op in jump_ops:
+                if isinstance(arg, int):
+                    return arg, arg, "to %d" % arg
+                return None, None, ""
+            if op in (_OP_LOAD_NAME, _OP_LOAD_ATTR,
+                      _OP_STORE_ATTR, _OP_DEL_ATTR,
+                      _OP_LOAD_CELL, _OP_STORE_CELL,
+                      _OP_DEL_CELL, _OP_STORE_GLOBAL,
+                      _OP_STORE_NONLOCAL, _OP_DEL_GLOBAL,
+                      _OP_DEL_NONLOCAL):
+                return name_index(unit, arg), arg, str(arg)
+            if op in (_OP_BINARY, _OP_AUGMENTED, _OP_UNARY,
+                      _OP_COMPARE):
+                table = _BIN_OPS if op in (
+                    _OP_BINARY, _OP_AUGMENTED) else \
+                    _UNARY_OPS if op == _OP_UNARY else _CMP_OPS
+                index = table.index(arg) \
+                    if arg in table else 0
+                return index, arg, str(arg)
+            if op == _OP_CALL:
+                nargs, kw_names = arg
+                text = "keywords %s" % (
+                    ", ".join(kw_names),) if kw_names else ""
+                return nargs, nargs, text
+            if op in (_OP_BUILD_LIST, _OP_BUILD_TUPLE,
+                      _OP_BUILD_SET, _OP_BUILD_DICT,
+                      _OP_BUILD_STRING):
+                return arg, arg, ""
+            if op == _OP_UNPACK:
+                if isinstance(arg, tuple):
+                    count, starred = arg
+                    text = ""
+                    if starred is not None and starred >= 0:
+                        text = "starred at %d" % starred
+                    return count, count, text
+                return arg, arg, ""
+            if op == _OP_FORMAT_VALUE:
+                return arg, arg, ""
+            if op == _OP_IMPORT:
+                dotted, top = arg
+                return name_index(unit, dotted), dotted, dotted
+            if op == _OP_IMPORT_FROM:
+                module, name = arg
+                text = "%s.%s" % (module, name) if module \
+                    else name
+                return name_index(unit, text), text, text
+            if op == _OP_MAKE_FUNCTION:
+                node = arg[0]
+                name = getattr(node, "name", "<lambda>")
+                return 0, name, name
+            if op == _OP_MAKE_CLASS:
+                node = arg[0]
+                name = getattr(node, "name", "<class>")
+                return 0, name, name
+            if op == _OP_MAKE_GENEXP:
+                return 0, "<genexpr>", "<genexpr>"
+            if op == _OP_MATCH_PATTERN:
+                descriptors = arg[1]
+                names = [d[0] for d in descriptors]
+                text = ", ".join(names)
+                return 0, tuple(names), text
+            if op == _OP_MAKE_COMP_ENV:
+                return None, None, ""
+            if op == _OP_STORE_COMP_CELL:
+                return arg[1], arg[1], str(arg[1])
+            if op in (_OP_PUSH_EXC, _OP_POP_EXC,
+                      _OP_SET_HANDLER_BINDING,
+                      _OP_EXC_STAR_SPLIT):
+                return None, None, ""
+            if isinstance(arg, (int, str)):
+                return arg, arg, str(arg)
+            return None, None, ""
+
+        def opname_for(unit, op):
+            name = _OP_NAMES[op]
+            if unit["module_context"] and \
+                    name == "STORE_GLOBAL":
+                return "STORE_NAME"
+            if unit["module_context"] and \
+                    name == "DELETE_GLOBAL":
+                return "DELETE_NAME"
+            return name
+
+        def instructions(unit, first_line=None):
+            vm_code = unit["vm"]
+            targets = set()
+            for op, arg, _line in vm_code.instrs:
+                if op in jump_ops and isinstance(arg, int):
+                    targets.add(arg)
+            result = []
+            previous_line = None
+            for pc, (op, arg, line) in enumerate(vm_code.instrs):
+                shown_arg, argval, argrepr = arg_info(
+                    unit, op, arg, line)
+                starts_line = line if line != previous_line \
+                    else None
+                if pc == 0 and first_line is not None:
+                    starts_line = first_line
+                previous_line = line
+                result.append(host.Instruction(
+                    opname_for(unit, op), op, shown_arg, argval,
+                    argrepr, pc, starts_line, pc in targets,
+                    host.Positions(line, line, None, None)))
+            return result
+
+        def format_instructions(unit, first_line=None):
+            lines = []
+            previous_line = None
+            for instr in instructions(unit, first_line):
+                if instr.starts_line is not None and \
+                        previous_line is not None:
+                    lines.append("")
+                if instr.starts_line is not None:
+                    line_text = str(instr.starts_line)
+                    previous_line = instr.starts_line
+                else:
+                    line_text = ""
+                marker = ">>" if instr.is_jump_target else "  "
+                text = "%4s %s %4d %-24s" % (
+                    line_text, marker, instr.offset,
+                    instr.opname)
+                if instr.arg is not None:
+                    text += " %s" % (instr.arg,)
+                    if instr.argrepr:
+                        text += " (%s)" % (instr.argrepr,)
+                lines.append(text.rstrip())
+            return "\n".join(lines)
+
+        def write_to(file, text):
+            if file is None:
+                file = sys.stdout
+            if isinstance(file, PyInstance):
+                write = interp.get_attr(file, "write", None)
+                interp.call_value(write, [text], {}, None)
+            else:
+                file.write(text)
+
+        # -- public functions -----------------------------------------
+
+        def get_instructions(x, *, first_line=None):
+            if is_host_code(x):
+                return host.get_instructions(
+                    host_target(x), first_line=first_line)
+            unit = unit_for(x)
+            return iter(instructions(unit, first_line))
+
+        def disassemble(x=None, file=None, *, depth=None,
+                        show_caches=False, adaptive=False):
+            if x is None:
+                return distb(file=file)
+            if isinstance(x, (PyClass, PyModule)) or \
+                    (isinstance(x, types.ModuleType)):
+                return dis_members(x, file, depth)
+            if is_host_code(x):
+                return host.dis(
+                    host_target(x), file=file, depth=depth,
+                    show_caches=show_caches, adaptive=adaptive)
+            unit = unit_for(x)
+            text = format_instructions(unit)
+            if depth is None or depth > 0:
+                for nested in nested_units(unit):
+                    heading = \
+                        "Disassembly of %s:" % (nested["codeobj"],)
+                    body = format_instructions(nested)
+                    text += "\n\n" + heading + "\n" + body
+                    if depth is not None and depth > 1:
+                        text += nested_text(nested, depth - 1)
+                    elif depth is None:
+                        text += nested_text(nested, None)
+            write_to(file, text + "\n")
+            return None
+
+        def nested_text(unit, depth):
+            text = ""
+            if depth is not None and depth <= 0:
+                return text
+            for nested in nested_units(unit):
+                text += "\n\nDisassembly of %s:\n%s" % (
+                    nested["codeobj"],
+                    format_instructions(nested))
+                text += nested_text(
+                    nested,
+                    None if depth is None else depth - 1)
+            return text
+
+        def member_items(obj):
+            obj = resolve_main(obj)
+            if isinstance(obj, PyClass):
+                items = []
+                for name in sorted(obj.namespace):
+                    items.append((name, obj.namespace[name]))
+                return items
+            if isinstance(obj, PyModule):
+                return [(name, obj.env.vars[name])
+                        for name in sorted(obj.env.vars)]
+            if isinstance(obj, types.ModuleType):
+                return [(name, getattr(obj, name))
+                        for name in sorted(dir(obj))
+                        if hasattr(obj, name)]
+            return []
+
+        def dis_members(obj, file, depth):
+            # CPython: dis(class/module) disassembles each
+            # member with code, headed "Disassembly of name:",
+            # in sorted order, recursing into classes.
+            for name, member in member_items(obj):
+                if isinstance(member, _StaticMethod) or \
+                        isinstance(member, _ClassMethod):
+                    member = member.func
+                if isinstance(member, PyClass):
+                    write_to(file, "Disassembly of %s:\n" % name)
+                    dis_members(member, file, depth)
+                    write_to(file, "\n")
+                    continue
+                if isinstance(member, (PyFunction,
+                                       _BoundClassMethod)) or \
+                        isinstance(member, types.FunctionType):
+                    write_to(file, "Disassembly of %s:\n" % name)
+                    try:
+                        disassemble(member, file=file,
+                                    depth=depth)
+                    except _Raise as exc:
+                        write_to(file, "Sorry: %s\n" % (
+                            _exception_message(exc),))
+                    write_to(file, "\n")
+
+        def _exception_message(exc):
+            value = exc.value if isinstance(exc, _Raise) else exc
+            args = getattr(value, "args", ())
+            return str(args[0]) if args else str(value)
+
+        def distb(tb=None, file=None):
+            # No interpreted traceback at hand: CPython prints
+            # nothing when there is no last traceback.
+            if tb is None:
+                last = getattr(sys, "last_traceback", None)
+                if last is None:
+                    return None
+                return host.distb(last, file=file)
+            return host.distb(tb, file=file)
+
+        def code_info(x):
+            if is_host_code(x) and not isinstance(x, str):
+                return host.code_info(host_target(x))
+            unit = unit_for(x)
+            codeobj = unit["codeobj"]
+            lines = []
+            lines.append("Name:              %s" % codeobj.co_name)
+            lines.append("Filename:          %s"
+                         % codeobj.co_filename)
+            lines.append("Argument count:    %d"
+                         % codeobj.co_argcount)
+            lines.append("Positional-only arguments: %d"
+                         % codeobj.co_posonlyargcount)
+            lines.append("Kw-only arguments: %d"
+                         % codeobj.co_kwonlyargcount)
+            lines.append("Number of locals:  %d"
+                         % len(codeobj.co_varnames))
+            lines.append("Stack size:        %d"
+                         % stack_size(unit))
+            flags = codeobj.co_flags
+            lines.append("Flags:             %s" % (
+                pretty_flags(flags) if flags else "0x0"))
+            if unit["consts"]:
+                lines.append("Constants:")
+                for index, value in enumerate(unit["consts"]):
+                    lines.append("   %d: %s" % (
+                        index, interp.to_repr(value)))
+            if codeobj.co_varnames:
+                lines.append("Variable names:")
+                for index, name in enumerate(codeobj.co_varnames):
+                    lines.append("   %d: %s" % (index, name))
+            if codeobj.co_names:
+                lines.append("Names:")
+                for index, name in enumerate(codeobj.co_names):
+                    lines.append("   %d: %s" % (index, name))
+            if codeobj.co_freevars:
+                lines.append("Free variables:")
+                for index, name in enumerate(codeobj.co_freevars):
+                    lines.append("   %d: %s" % (index, name))
+            if codeobj.co_cellvars:
+                lines.append("Cell variables:")
+                for index, name in enumerate(codeobj.co_cellvars):
+                    lines.append("   %d: %s" % (index, name))
+            return "\n".join(lines)
+
+        def show_code(x, file=None):
+            write_to(file, code_info(x) + "\n")
+            return None
+
+        def stack_size(unit):
+            # Estimate by simulating stack effects along the
+            # instruction stream (jumps restart from the
+            # recorded depth at their target).
+            depths = {}
+            depth = 0
+            maximum = 0
+            for pc, (op, arg, _line) in enumerate(
+                    unit["vm"].instrs):
+                if pc in depths:
+                    depth = depths[pc]
+                maximum = max(maximum, depth)
+                effect = stack_effect(op, _oparg_for(op, arg),
+                                      jump=False)
+                depth = max(0, depth + effect)
+                maximum = max(maximum, depth)
+                if op in jump_ops and isinstance(arg, int):
+                    target_depth = depth
+                    if op in (_OP_POP_JUMP_IF_FALSE,
+                              _OP_POP_JUMP_IF_TRUE,
+                              _OP_FOR_ITER, _OP_ASYNC_FOR_ITER):
+                        target_depth = depth
+                    depths.setdefault(arg, target_depth)
+                if op == _OP_RETURN:
+                    depth = 0
+            return maximum
+
+        def _oparg_for(op, arg):
+            if isinstance(arg, int):
+                return arg
+            if op == _OP_CALL and isinstance(arg, tuple):
+                return arg[0]
+            if op == _OP_UNPACK and isinstance(arg, tuple):
+                return arg[0]
+            if isinstance(arg, (str, tuple)):
+                return 0
+            return 0
+
+        # Stack effects for Pyroboros opcodes: (pops, pushes)
+        # with oparg-dependent entries handled in stack_effect.
+        _effects = {
+            _OP_LOAD_CONST: (0, 1), _OP_LOAD_FAST: (0, 1),
+            _OP_STORE_FAST: (1, 0), _OP_LOAD_NAME: (0, 1),
+            _OP_POP: (1, 0), _OP_DUP: (1, 2),
+            _OP_ROT_TWO: (2, 2), _OP_ROT_THREE: (3, 3),
+            _OP_BINARY: (2, 1), _OP_AUGMENTED: (2, 1),
+            _OP_UNARY: (1, 1), _OP_COMPARE: (2, 1),
+            _OP_JUMP: (0, 0), _OP_POP_JUMP_IF_FALSE: (1, 0),
+            _OP_POP_JUMP_IF_TRUE: (1, 0),
+            _OP_JUMP_IF_FALSE_OR_POP: (1, 1),
+            _OP_JUMP_IF_TRUE_OR_POP: (1, 1),
+            _OP_CHAIN_JUMP_IF_FALSE: (2, 1),
+            _OP_RETURN: (1, 0), _OP_BUILD_SLICE: (3, 1),
+            _OP_LOAD_ATTR: (1, 1), _OP_STORE_ATTR: (2, 0),
+            _OP_BINARY_SUBSCR: (2, 1), _OP_STORE_SUBSCR: (3, 0),
+            _OP_GET_ITER: (1, 1), _OP_FOR_ITER: (1, 2),
+            _OP_CALL_EX: (3, 1), _OP_LIST_APPEND: (2, 1),
+            _OP_LIST_EXTEND: (2, 1), _OP_SET_ADD: (2, 1),
+            _OP_SET_UPDATE: (2, 1), _OP_DICT_SET: (3, 1),
+            _OP_DICT_UPDATE: (2, 1), _OP_LIST_TO_TUPLE: (1, 1),
+            _OP_DUP_TWO: (2, 4), _OP_SETUP_EXCEPT: (0, 0),
+            _OP_SETUP_FINALLY: (0, 0), _OP_SETUP_WITH: (0, 0),
+            _OP_POP_HANDLER: (0, 0), _OP_MATCH_EXC: (0, 1),
+            _OP_RERAISE_SLOT: (0, 0), _OP_PUSH_EXC: (0, 0),
+            _OP_POP_EXC: (0, 0), _OP_POP_EXC_STACK: (0, 0),
+            _OP_END_FINALLY: (0, 0), _OP_DEL_FAST: (0, 0),
+            _OP_DEL_ATTR: (1, 0), _OP_DEL_SUBSCR: (2, 0),
+            _OP_INSTANTIATE_EXC: (1, 1), _OP_RAISE_FROM: (2, 0),
+            _OP_RAISE_VALUE: (1, 0), _OP_RAISE_RERAISE: (0, 0),
+            _OP_RAISE_ASSERT: (1, 0), _OP_IMPORT: (0, 1),
+            _OP_IMPORT_FROM: (0, 1), _OP_STORE_GLOBAL: (1, 0),
+            _OP_STORE_NONLOCAL: (1, 0), _OP_DEL_GLOBAL: (0, 0),
+            _OP_DEL_NONLOCAL: (0, 0), _OP_MATCH_PATTERN: (1, 1),
+            _OP_LOAD_CELL: (0, 1), _OP_STORE_CELL: (1, 0),
+            _OP_DEL_CELL: (0, 0), _OP_MAKE_CLASS: (0, 1),
+            _OP_MAKE_COMP_ENV: (0, 1),
+            _OP_STORE_COMP_CELL: (1, 0),
+            _OP_MAKE_GENEXP: (1, 1), _OP_YIELD: (1, 1),
+            _OP_YIELD_FROM: (1, 1), _OP_AWAIT: (1, 1),
+            _OP_GET_AITER: (1, 1), _OP_ASYNC_FOR_ITER: (1, 2),
+            _OP_SET_HANDLER_BINDING: (0, 0),
+            _OP_EXC_STAR_BEGIN: (0, 0),
+            _OP_EXC_STAR_PUSH: (0, 0),
+            _OP_EXC_STAR_SPLIT: (0, 1), _OP_EXC_STAR_ARM: (0, 0),
+            _OP_EXC_STAR_DONE: (0, 0),
+            _OP_EXC_STAR_FINISH: (0, 0), _OP_LOOP_HEAD: (0, 0),
+            _OP_MAKE_FUNCTION: (0, 1),
+        }
+        _needs_arg = frozenset((
+            _OP_LOAD_CONST, _OP_LOAD_FAST, _OP_STORE_FAST,
+            _OP_LOAD_NAME, _OP_JUMP, _OP_POP_JUMP_IF_FALSE,
+            _OP_POP_JUMP_IF_TRUE, _OP_JUMP_IF_FALSE_OR_POP,
+            _OP_JUMP_IF_TRUE_OR_POP, _OP_CHAIN_JUMP_IF_FALSE,
+            _OP_CALL, _OP_BUILD_LIST, _OP_BUILD_TUPLE,
+            _OP_BUILD_SET, _OP_BUILD_DICT, _OP_BUILD_STRING,
+            _OP_LOAD_ATTR, _OP_STORE_ATTR, _OP_FOR_ITER,
+            _OP_UNPACK, _OP_FORMAT_VALUE, _OP_IMPORT,
+            _OP_IMPORT_FROM, _OP_STORE_GLOBAL,
+            _OP_STORE_NONLOCAL, _OP_DEL_FAST, _OP_DEL_ATTR,
+            _OP_DEL_GLOBAL, _OP_DEL_NONLOCAL,
+            _OP_LOAD_CELL, _OP_STORE_CELL, _OP_DEL_CELL,
+            _OP_MAKE_FUNCTION, _OP_MAKE_CLASS, _OP_MAKE_GENEXP,
+            _OP_ASYNC_FOR_ITER, _OP_MATCH_PATTERN,
+        ))
+
+        def stack_effect(opcode, oparg=None, *, jump=None):
+            if not isinstance(opcode, int) or \
+                    opcode < 0 or opcode >= len(_OP_NAMES):
+                raise _Raise(ValueError(
+                    "invalid opcode or oparg"))
+            if opcode in _needs_arg and oparg is None:
+                raise _Raise(ValueError(
+                    "stack_effect: opcode requires oparg but "
+                    "oparg was not specified"))
+            if opcode == _OP_CALL:
+                return -(oparg + 1) + 1
+            if opcode in (_OP_BUILD_LIST, _OP_BUILD_TUPLE,
+                           _OP_BUILD_SET, _OP_BUILD_STRING):
+                return -oparg + 1
+            if opcode == _OP_BUILD_DICT:
+                return -2 * oparg + 1
+            if opcode == _OP_UNPACK:
+                return -1 + oparg
+            if opcode == _OP_FORMAT_VALUE:
+                return -1
+            if opcode in (_OP_FOR_ITER, _OP_ASYNC_FOR_ITER):
+                return 1 if jump else 0
+            if opcode in (_OP_JUMP_IF_FALSE_OR_POP,
+                          _OP_JUMP_IF_TRUE_OR_POP):
+                return 0 if jump else -1
+            pops, pushes = _effects.get(opcode, (0, 0))
+            return pushes - pops
+
+        def pretty_flags(flags):
+            return host.pretty_flags(flags)
+
+        def findlabels(code):
+            if isinstance(code, (bytes, bytearray)):
+                return host.findlabels(code)
+            unit = unit_for(code)
+            return sorted({
+                arg for op, arg, _line in unit["vm"].instrs
+                if op in jump_ops and isinstance(arg, int)})
+
+        def findlinestarts(code):
+            if isinstance(code, types.CodeType):
+                return host.findlinestarts(code)
+            unit = unit_for(code)
+            result = []
+            previous = None
+            for pc, (_op, _arg, line) in enumerate(
+                    unit["vm"].instrs):
+                if line != previous:
+                    result.append((pc, line))
+                    previous = line
+            return result
+
+        class Bytecode(host.Bytecode):
+            def __init__(self, x, *, first_line=None,
+                         current_offset=None, show_caches=False,
+                         adaptive=False):
+                self._original = x
+                self._first_line = first_line
+                self._current_offset = current_offset
+                if is_host_code(x) and not isinstance(x, str):
+                    host.Bytecode.__init__(
+                        self, host_target(x),
+                        first_line=first_line,
+                        current_offset=current_offset,
+                        show_caches=show_caches,
+                        adaptive=adaptive)
+                    self._unit = None
+                    return
+                self._unit = unit_for(x)
+                self.codeobj = self._unit["codeobj"]
+                self.first_line = first_line \
+                    if first_line is not None else \
+                    self.codeobj.co_firstlineno
+
+            def __iter__(self):
+                if self._unit is None:
+                    return host.Bytecode.__iter__(self)
+                return iter(instructions(
+                    self._unit, self._first_line))
+
+            def dis(self):
+                if self._unit is None:
+                    return host.Bytecode.dis(self)
+                return format_instructions(
+                    self._unit, self._first_line)
+
+            def info(self):
+                if self._unit is None:
+                    return host.Bytecode.info(self)
+                return code_info(self._original)
+
+            def __repr__(self):
+                return "Bytecode(%r)" % (self._original,)
+
+        Bytecode.__module__ = "dis"
+        Bytecode.__qualname__ = "Bytecode"
+
+        _no_arg_ops = frozenset((
+            _OP_POP, _OP_DUP, _OP_ROT_TWO, _OP_ROT_THREE,
+            _OP_RETURN, _OP_BUILD_SLICE, _OP_BINARY_SUBSCR,
+            _OP_STORE_SUBSCR, _OP_GET_ITER, _OP_CALL_EX,
+            _OP_LIST_APPEND, _OP_LIST_EXTEND, _OP_SET_ADD,
+            _OP_SET_UPDATE, _OP_DICT_SET, _OP_DICT_UPDATE,
+            _OP_LIST_TO_TUPLE, _OP_DUP_TWO, _OP_POP_HANDLER,
+            _OP_POP_EXC_STACK, _OP_DEL_SUBSCR,
+            _OP_INSTANTIATE_EXC, _OP_RAISE_FROM,
+            _OP_RAISE_VALUE, _OP_RAISE_RERAISE,
+            _OP_RAISE_ASSERT, _OP_YIELD, _OP_YIELD_FROM,
+            _OP_AWAIT, _OP_GET_AITER, _OP_LOOP_HEAD))
+        _hasarg = [op for op in range(len(_OP_NAMES))
+                   if op not in _no_arg_ops]
+        env = Env(None)
+        env.vars.update(vars(host))
+        env.vars.update({
+            # The opcode tables describe Pyroboros bytecode,
+            # the bytecode the instructions above carry.
+            "opname": list(_OP_NAMES) + [
+                "<%d>" % index for index in range(
+                    len(_OP_NAMES), 256)],
+            "opmap": {name: index for index, name in
+                      enumerate(_OP_NAMES)},
+            "hasarg": _hasarg,
+            "hasconst": [_OP_LOAD_CONST],
+            "hasname": [_OP_LOAD_NAME, _OP_LOAD_ATTR,
+                        _OP_STORE_ATTR, _OP_DEL_ATTR,
+                        _OP_STORE_GLOBAL, _OP_STORE_NONLOCAL,
+                        _OP_DEL_GLOBAL, _OP_DEL_NONLOCAL,
+                        _OP_IMPORT, _OP_IMPORT_FROM],
+            "hasjrel": sorted(jump_ops),
+            "hasjabs": sorted(jump_ops),
+            "haslocal": [_OP_LOAD_FAST, _OP_STORE_FAST,
+                         _OP_DEL_FAST],
+            "hasfree": [_OP_LOAD_CELL, _OP_STORE_CELL,
+                        _OP_DEL_CELL],
+            "hascompare": [_OP_COMPARE],
+            "hasexc": [_OP_SETUP_EXCEPT, _OP_SETUP_FINALLY,
+                       _OP_SETUP_WITH],
+            "cmp_op": _CMP_OPS,
+            "dis": disassemble,
+            "disassemble": disassemble,
+            "disco": disassemble,
+            "get_instructions": get_instructions,
+            "Bytecode": Bytecode,
+            "code_info": code_info,
+            "show_code": show_code,
+            "findlabels": findlabels,
+            "findlinestarts": findlinestarts,
+            "distb": distb,
+            "stack_effect": stack_effect,
+            "pretty_flags": pretty_flags,
+        })
+        for name in ("dis", "disassemble", "disco",
+                     "get_instructions", "code_info",
+                     "show_code", "findlabels",
+                     "findlinestarts", "distb", "stack_effect",
+                     "pretty_flags"):
+            env.vars[name].__module__ = "dis"
+            env.vars[name].__qualname__ = name
+        return PyModule("dis", env)
+
+
     def import_module(self, dotted, node):
         if dotted in self.modules:
             return self.modules[dotted]
@@ -39107,6 +42399,23 @@ class Interpreter:
             # testmod() silently ran zero examples.  A local
             # doctest.py (checked just above) still wins.
             module = self._doctest_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "dis":
+            # Same reason: the host module cannot see
+            # interpreted code, and dis(len) disassembled the
+            # interpreter's own builtin wrapper.  A local
+            # dis.py (checked just above) still wins.
+            module = self._dis_module()
+            self.modules[dotted] = module
+            return module
+        if dotted == "pydoc":
+            # Same reason: the host module cannot see
+            # interpreted functions/classes/modules, so
+            # render_doc documented the wrapper types and
+            # help() showed them.  A local pydoc.py (checked
+            # just above) still wins.
+            module = self._pydoc_module()
             self.modules[dotted] = module
             return module
         if dotted == "atexit":
@@ -39404,6 +42713,51 @@ def _abc_class_matches(abc, cls):
 # --------------------------------------------------------------------------
 # Builtins
 # --------------------------------------------------------------------------
+
+_SITE_HELPERS = weakref.WeakKeyDictionary()
+
+
+class _SiteHelper:
+    """Define the builtin 'help'.
+
+    This is a wrapper around pydoc.help that provides a helpful message
+    when 'help' is typed at the Python interactive prompt.
+
+    Calling help() at the Python prompt starts an interactive help session.
+    Calling help(thing) prints help for the python object 'thing'.
+    """
+
+    def __init__(self, interp):
+        _SITE_HELPERS[self] = interp
+
+    def __repr__(self):
+        return ("Type help() for interactive help, or "
+                "help(object) for help about object.")
+
+    def __call__(self, *args, **kwargs):
+        # The host _sitebuiltins helper imports the host pydoc,
+        # which cannot see interpreted objects, so help(f)
+        # documented the PyFunction wrapper.  Route through
+        # this interpreter's pydoc instead (a local pydoc.py
+        # still wins, through import_module).
+        interp = _SITE_HELPERS[self]
+        module = interp.import_module("pydoc", None)
+        if isinstance(module, PyModule):
+            func = module.env.vars.get("help")
+        else:
+            func = getattr(module, "help", None)
+        if isinstance(func, (PyFunction, PyClass, PyInstance,
+                             _GeneratedMethod,
+                             _BoundClassMethod)):
+            return interp.call_value(
+                func, list(args), kwargs, None)
+        return func(*args, **kwargs)
+
+
+_SiteHelper.__module__ = "_sitebuiltins"
+_SiteHelper.__name__ = "_Helper"
+_SiteHelper.__qualname__ = "_Helper"
+
 
 def make_builtins(interp):
     def _print(*args, sep=" ", end="\n", file=None, flush=False):
@@ -41364,10 +44718,11 @@ def make_builtins(interp):
     # host objects themselves, so their reprs and texts are
     # CPython's own.
     for _site_name in ("exit", "quit", "copyright", "credits",
-                       "license", "help"):
+                       "license"):
         if hasattr(_host_builtins, _site_name):
             builtins[_site_name] = getattr(
                 _host_builtins, _site_name)
+    builtins["help"] = _SiteHelper(interp)
     return builtins
 
 

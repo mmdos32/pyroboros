@@ -12848,6 +12848,233 @@ try:
 except TypeError as e:
     print('err', e)
 """,
+    # pydoc describe/render_doc for interpreted objects (v0.59)
+    """
+import pydoc, re
+def clean(text):
+    return re.sub(r'.\\x08', '', text)
+def f(x, y=2):
+    \"\"\"Add things.
+
+    More detail here.
+    \"\"\"
+    return x + y
+class C:
+    \"\"\"A class doc.\"\"\"
+    x = 5
+    def m(self, a):
+        \"\"\"Method doc.\"\"\"
+        return a
+    @classmethod
+    def cm(cls):
+        \"\"\"CM doc.\"\"\"
+    @staticmethod
+    def s(a):
+        \"\"\"S doc.\"\"\"
+    @property
+    def p(self):
+        \"\"\"Prop doc.\"\"\"
+        return 1
+for obj in [f, C, C(), C.m, C().m, C.cm, int, len, 42, "text"]:
+    print(pydoc.describe(obj))
+print(clean(pydoc.render_doc(f)))
+print(clean(pydoc.render_doc(C)))
+print(clean(pydoc.render_doc(C())))
+print(clean(pydoc.render_doc(C().m)))
+print(clean(pydoc.render_doc('__main__.f')))
+try:
+    pydoc.render_doc('no_such_thing_xyz')
+except ImportError as e:
+    print('ImportError', str(e).splitlines()[0])
+""",
+    # pydoc subclass/dataclass/enum/ABC/host-base docs (v0.59)
+    """
+import pydoc, re, dataclasses, enum, abc
+def clean(text):
+    return re.sub(r'.\\x08', '', text)
+class Base:
+    \"\"\"Base doc.\"\"\"
+    def m(self):
+        \"\"\"M doc.\"\"\"
+class Child(Base):
+    \"\"\"Child doc.\"\"\"
+    def extra(self):
+        \"\"\"Extra doc.\"\"\"
+print(clean(pydoc.render_doc(Child)))
+@dataclasses.dataclass
+class D:
+    x: int
+    y: str = 'a'
+print(D.__doc__)
+print(clean(pydoc.render_doc(D)))
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+text = clean(pydoc.render_doc(Color))
+print('RED = <Color.RED: 1>' in text, 'Methods inherited' in text)
+class Shape(abc.ABC):
+    @abc.abstractmethod
+    def area(self):
+        \"\"\"Area doc.\"\"\"
+text = clean(pydoc.render_doc(Shape))
+print('__abstractmethods__' in text, 'area(self)' in text)
+class MyList(list):
+    \"\"\"ML doc.\"\"\"
+    def extra(self):
+        \"\"\"E doc.\"\"\"
+text = clean(pydoc.render_doc(MyList))
+print('Methods inherited from builtins.list' in text,
+      'append(self, object, /)' in text, 'extra(self)' in text)
+""",
+    # pydoc doc/Helper, builtin help, module docs (v0.59)
+    """
+import pydoc, io, contextlib, re, sys
+def clean(text):
+    return re.sub(r'.\\x08', '', text)
+def f(x):
+    \"\"\"F doc.\"\"\"
+    return x
+class C:
+    \"\"\"C doc.\"\"\"
+    def m(self):
+        \"\"\"M doc.\"\"\"
+out = io.StringIO()
+pydoc.doc(f, output=out)
+print(clean(out.getvalue()))
+out = io.StringIO()
+pydoc.Helper(output=out).help(f)
+print(clean(out.getvalue()))
+sys.stdin = io.StringIO()
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    help(f)
+print(clean(out.getvalue()))
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    help(int)
+text = clean(out.getvalue())
+print(text.splitlines()[0], 'class int(object)' in text)
+print(type(help).__name__, repr(help))
+text = clean(pydoc.render_doc(sys.modules['__main__']))
+print('function f' in text, 'class C' in text, 'M doc.' in text)
+print(clean(pydoc.render_doc('math.sqrt')).splitlines()[0])
+""",
+    # pydoc getdoc comments, allmethods, HTML, writedoc (v0.59)
+    """
+import pydoc, inspect, os, tempfile
+# comment for f
+# second line
+def f():
+    pass
+class C:
+    # comment for m
+    def m(self):
+        pass
+    __slots__ = {'x': 'x doc'}
+print(repr(pydoc.getdoc(f)), repr(inspect.getcomments(f)))
+print(repr(pydoc.getdoc(C.m)))
+print(repr(pydoc.getdoc(C.x)), pydoc.describe(C.x))
+print(sorted(pydoc.allmethods(C))[:3], 'm' in pydoc.allmethods(C))
+print(pydoc.classname(C, '__main__'), pydoc.parentname(C.m, '__main__'))
+print(pydoc.isdata(5), pydoc.isdata(f), pydoc.visiblename('x'),
+      pydoc.visiblename('_x'), pydoc.splitdoc('One.\\n\\nTwo.'))
+html = pydoc.HTMLDoc().docclass(C, 'C', '__main__')
+print('C' in html, 'm' in html)
+html = pydoc.HTMLDoc().docroutine(f, 'f', '__main__')
+print('f' in html, 'comment for f' in html)
+cwd = os.getcwd()
+with tempfile.TemporaryDirectory() as tmp:
+    os.chdir(tmp)
+    try:
+        pydoc.writedoc('math')
+        print(os.path.exists('math.html'),
+              'sqrt' in open('math.html').read())
+    finally:
+        os.chdir(cwd)
+""",
+    # dis instructions/Bytecode/code_info and errors (v0.59)
+    """
+import dis, io
+def f(x, y=2):
+    z = x + y
+    return z * 3
+names = [i.opname for i in dis.get_instructions(f)]
+print('LOAD_FAST' in names, 'BINARY_OP' in names,
+      'RETURN_VALUE' in names, 'STORE_FAST' in names)
+args = [(i.opname, i.argrepr) for i in dis.get_instructions(f)
+        if i.opname in ('LOAD_FAST', 'STORE_FAST')]
+print(args[:3])
+lines = [i.starts_line for i in dis.get_instructions(f)
+         if i.starts_line is not None]
+print(lines[-2:] == [3, 4] or lines == [3, 4], lines[-1])
+bc = dis.Bytecode(f)
+print(bc.codeobj is f.__code__, bc.first_line == f.__code__.co_firstlineno)
+print('LOAD_FAST' in bc.dis(), 'Name:' in bc.info(),
+      'Argument count:    2' in bc.info())
+print(repr(bc).startswith('Bytecode(<function f'))
+info = dis.code_info(f)
+print('Name:              f' in info, 'x' in info, '3' in info)
+out = io.StringIO()
+dis.show_code(f, file=out)
+print('Name:' in out.getvalue())
+for obj in [len, 42]:
+    try:
+        dis.dis(obj)
+    except TypeError as e:
+        print('TypeError', e)
+try:
+    list(dis.get_instructions(len))
+except TypeError as e:
+    print('TypeError', e)
+class C:
+    def m(self):
+        return 1
+out = io.StringIO()
+dis.dis(C, file=out)
+print('Disassembly of m:' in out.getvalue())
+out = io.StringIO()
+dis.dis("x = 1\\ny = x + 1", file=out)
+print('STORE_NAME' in out.getvalue())
+""",
+    # dis nested/module/generator, opcode tables (v0.59)
+    """
+import dis, io, sys
+def outer(x):
+    def inner(y):
+        return y + 1
+    return inner(x)
+out = io.StringIO()
+dis.dis(outer, file=out)
+text = out.getvalue()
+print('Disassembly of <code object inner' in text)
+out = io.StringIO()
+dis.dis(outer, file=out, depth=0)
+print('Disassembly of <code object inner' in out.getvalue())
+def gen():
+    yield 1
+out = io.StringIO()
+dis.dis(gen(), file=out)
+print('YIELD' in out.getvalue())
+code = compile("x = 1", "<s>", "exec")
+out = io.StringIO()
+dis.dis(code, file=out)
+print('STORE_NAME' in out.getvalue())
+print(dis.opname[dis.opmap['LOAD_FAST']])
+print(dis.stack_effect(dis.opmap['LOAD_FAST'], 0))
+for args in [(999999, 0), (dis.opmap['LOAD_FAST'], None)]:
+    try:
+        print(dis.stack_effect(*args))
+    except ValueError as e:
+        print('ValueError', e)
+print(dis.pretty_flags(outer.__code__.co_flags))
+starts = list(dis.findlinestarts(outer.__code__))
+print(starts[0][1] >= outer.__code__.co_firstlineno, len(starts) >= 2)
+labels = dis.findlabels(outer.__code__.co_code)
+print(isinstance(labels, list))
+out = io.StringIO()
+dis.dis(sys.modules['__main__'], file=out)
+print('Disassembly of outer:' in out.getvalue())
+""",
 ]
 
 
