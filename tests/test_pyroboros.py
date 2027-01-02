@@ -12665,6 +12665,189 @@ except Exception as e:
     print('adapt unsupported', type(e).__name__, e)
 print(sqlite3.adapt(Unsupported(), sqlite3.PrepareProtocol, 'alt'))
 """,
+    # configparser interpolation subclasses (v0.58)
+    """
+import configparser
+class MyInterp(configparser.BasicInterpolation):
+    def before_get(self, parser, section, option, value, defaults):
+        return value.upper() + '!'
+m = MyInterp()
+cfg = configparser.ConfigParser(interpolation=m)
+cfg.read_string('[s]\\nx = hi %(y)s\\ny = there\\n')
+print(cfg.get('s', 'x'), cfg._interpolation is m)
+print(isinstance(m, configparser.Interpolation))
+class ExtInterp(configparser.ExtendedInterpolation):
+    def before_get(self, parser, section, option, value, defaults):
+        return '[' + super().before_get(
+            parser, section, option, value, defaults) + ']'
+    def before_set(self, parser, section, option, value):
+        return value + ' [set]'
+cfg2 = configparser.ConfigParser(interpolation=ExtInterp())
+cfg2.read_string('[s]\\nx = hi ${y}\\ny = there\\n')
+print(cfg2.get('s', 'x'))
+cfg2.set('s', 'z', 'new')
+print(cfg2.get('s', 'z', raw=True))
+class PlainInterp(configparser.Interpolation):
+    def before_get(self, parser, section, option, value, defaults):
+        return value.replace('%', '%%')
+cfg3 = configparser.ConfigParser(interpolation=PlainInterp())
+cfg3.read_string('[s]\\nx = 100%\\n')
+print(cfg3.get('s', 'x'))
+try:
+    configparser.ConfigParser(interpolation='nope')
+except TypeError as e:
+    print('err', e)
+""",
+    # zipfile.ZipInfo subclass (v0.58)
+    """
+import zipfile, io, copy, pickle
+class MyInfo(zipfile.ZipInfo):
+    def is_dir(self):
+        return self.filename.endswith('/')
+info = MyInfo('dir/', date_time=(2020, 1, 2, 3, 4, 5))
+info.custom = 'x'
+print(info.is_dir(), vars(info), repr(info))
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, 'w') as z:
+    z.writestr(info, '')
+    z.writestr(MyInfo('a.txt', date_time=(2020, 1, 2, 3, 4, 5)),
+               'hello')
+print(info.file_size, info.header_offset)
+buf.seek(0)
+with zipfile.ZipFile(buf) as z:
+    print(z.namelist(), z.read('a.txt'))
+    print([type(i).__name__ for i in z.infolist()])
+c = copy.copy(info)
+c.filename = 'other/'
+print(info.filename, c.filename, c.custom, type(c).__name__)
+d = copy.deepcopy(info)
+print(d.filename, d.custom, d is info)
+for proto in (0, 2, 5):
+    try:
+        p = pickle.loads(pickle.dumps(info, protocol=proto))
+        print(proto, type(p).__name__, p.filename, p.custom,
+              p.is_dir())
+    except TypeError as e:
+        print(proto, 'TypeError', e)
+class SlotsInfo(zipfile.ZipInfo):
+    __slots__ = ()
+s = SlotsInfo('b.txt')
+try:
+    s.custom = 1
+except AttributeError as e:
+    print('slots', e)
+print(hasattr(s, '__dict__'), s.filename)
+""",
+    # tarfile.TarInfo subclass (v0.58)
+    """
+import tarfile, io, copy, pickle
+class MyInfo(tarfile.TarInfo):
+    pass
+info = MyInfo('a.txt')
+info.size = 5
+info.custom = 'y'
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode='w') as t:
+    t.addfile(info, io.BytesIO(b'hello'))
+print(info.name, info.size, info.isfile())
+buf.seek(0)
+with tarfile.open(fileobj=buf, mode='r') as t:
+    members = t.getmembers()
+    print([(type(m).__name__, m.name, m.size) for m in members])
+    print(t.extractfile(members[0]).read())
+c = copy.copy(info)
+c.name = 'b.txt'
+print(info.name, c.name, c.custom, type(c).__name__)
+for proto in (0, 2, 5):
+    try:
+        p = pickle.loads(pickle.dumps(info, protocol=proto))
+        print(proto, type(p).__name__, p.name, p.size, p.custom)
+    except TypeError as e:
+        print(proto, 'TypeError', e)
+""",
+    # plain host bases handed back to their library (v0.58)
+    """
+import argparse, logging, io, csv, ast
+class MyAction(argparse.Action):
+    def __call__(self, parser, namespace, values,
+                 option_string=None):
+        setattr(namespace, self.dest, values.upper())
+p = argparse.ArgumentParser(prog='x')
+p.add_argument('--name', action=MyAction, default='none')
+print(p.parse_args(['--name', 'bob']), p.parse_args([]))
+class MyFormatter(logging.Formatter):
+    def format(self, record):
+        return 'MY:' + record.getMessage()
+class MyHandler(logging.Handler):
+    def emit(self, record):
+        print('handled:', self.format(record))
+handler = MyHandler()
+fmt = MyFormatter()
+handler.setFormatter(fmt)
+print(handler.formatter is fmt)
+log = logging.getLogger('pyroboros_probe_v058')
+log.handlers = [handler]
+log.setLevel(logging.INFO)
+log.propagate = False
+log.info('hi there')
+class Visitor(ast.NodeVisitor):
+    def visit_Name(self, node):
+        print('name', node.id)
+        self.generic_visit(node)
+Visitor().visit(ast.parse('x + y'))
+class MyDialect(csv.Dialect):
+    delimiter = '|'
+    quotechar = '"'
+    doublequote = True
+    skipinitialspace = False
+    lineterminator = '\\n'
+    quoting = csv.QUOTE_MINIMAL
+out = io.StringIO()
+csv.writer(out, dialect=MyDialect).writerow(['a', 'b|c'])
+print(repr(out.getvalue()))
+print(list(csv.reader(io.StringIO('x|y\\n'), dialect=MyDialect())))
+""",
+    # plain host base __getattr__/property (v0.58)
+    """
+import configparser
+class MyInterp(configparser.BasicInterpolation):
+    def __getattr__(self, name):
+        return 'ga:' + name
+    @property
+    def doubled(self):
+        return 42
+m = MyInterp()
+print(m.whatever, m.doubled)
+cfg = configparser.ConfigParser(interpolation=m)
+cfg.read_string('[s]\\nx = hi\\n')
+print(cfg.get('s', 'x'))
+""",
+    # sys.intern exact-str rule (v0.58)
+    """
+import sys
+class S(str): pass
+class C: pass
+def f(): pass
+for value in [S('a'), C(), C, f, 123, b'a', None, True]:
+    try:
+        print(sys.intern(value))
+    except TypeError as e:
+        print('err', e)
+print(sys.intern('hello') is sys.intern('hello'))
+from sys import intern
+try:
+    intern(S('x'))
+except TypeError as e:
+    print('err', e)
+try:
+    sys.intern()
+except TypeError as e:
+    print('err', e)
+try:
+    sys.intern('a', 'b')
+except TypeError as e:
+    print('err', e)
+""",
 ]
 
 

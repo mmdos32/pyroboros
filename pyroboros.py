@@ -28,7 +28,7 @@ import typing as _host_typing
 import warnings
 import weakref
 
-VERSION = "0.57.0"
+VERSION = "0.58.0"
 
 # This file's own path: plain functions defined here are the
 # stdlib shims, which unwrap their arguments for themselves
@@ -11131,28 +11131,45 @@ class PyClass:
         and likewise for str/dict/set/tuple/float/bytes/... and
         solid library types (OrderedDict, Decimal, datetime).
         Exception and metaclass bases keep their existing
-        representation, and plain host classes / ABCs (same
-        instance size as object) carry no payload -- unless
-        the plain host base defines __reduce__ in Python
-        (ipaddress.IPv4Network/IPv6Network): its methods
-        build self.__class__(...) and name type(self)
-        (subnets, supernet, __repr__, __reduce__), which
-        only a real instance answers correctly; bound to
-        the wrapper they leak PyInstance and crash.  The
-        same holds for a plain host base whose methods call
-        zero-argument super() (html.parser.HTMLParser,
-        email.message.EmailMessage): super() rejects the
-        wrapper, so instances carry a payload of a real
-        host subclass of the base (see _payload_class_for)
-        whose attribute access delegates back to the
-        interpreted subclass, so handle_starttag and other
-        overrides dispatch like CPython.  A plain C base
-        (datetime.tzinfo: same size as object, no Python
-        methods) needs the payload too: host C code
-        type-checks its instances (datetime(tzinfo=...)
-        rejects the wrapper outright) and calls the
-        subclass's utcoffset/tzname/dst/fromutc through
-        the payload's delegating attribute access."""
+        representation.  A plain host class (same instance
+        size as object: configparser.BasicInterpolation,
+        argparse.ArgumentParser, logging.Formatter,
+        string.Template, html.parser.HTMLParser,
+        email.message.EmailMessage, ...) carries a payload
+        of a real host subclass of the base (see
+        _payload_class_for) whose attribute access delegates
+        back to the interpreted subclass, so handle_starttag
+        and other overrides dispatch like CPython, zero-
+        argument super() inside the base's methods sees a
+        real instance, and host library code that type-checks
+        its argument (ConfigParser's interpolation= must be
+        an Interpolation instance) accepts it instead of
+        rejecting the wrapper as a PyInstance.  A plain C
+        base (datetime.tzinfo: same size as object, no
+        Python methods) needs the payload for the same
+        reason: host C code type-checks its instances
+        (datetime(tzinfo=...) rejects the wrapper outright)
+        and calls the subclass's utcoffset/tzname/dst/
+        fromutc through the payload's delegating attribute
+        access.  Two exceptions keep no plain payload: a
+        base with abstract methods still unimplemented in
+        the payload class (collections.abc.Mapping and
+        friends -- the interpreted subclass implements them,
+        the payload class cannot know, so building the
+        payload would raise "Can't instantiate abstract
+        class"), and typing's Generic/Protocol, whose
+        instances must not gain a payload.  zipfile.ZipInfo
+        and tarfile.TarInfo are solid only through their
+        __slots__ state; they are plain Python classes
+        designed to be subclassed and handed back to their
+        library (ZipFile.writestr, TarFile.addfile), so
+        they take the delegating payload too, slot state
+        and all, instead of a bare host instance whose
+        overrides host code never sees.  A plain host base
+        defining __reduce__ in Python (ipaddress networks)
+        keeps its existing bare payload: its methods build
+        self.__class__(...) and the type-preserving result
+        wrapping already answers for the subclass."""
         for entry in self._full_mro[1:]:
             if not isinstance(entry, type) or \
                     entry is _host_builtins.object:
@@ -11160,28 +11177,27 @@ class PyClass:
             if issubclass(entry, BaseException) or \
                     issubclass(entry, type):
                 return None
+            if (entry.__module__, entry.__qualname__) in (
+                    ("zipfile", "ZipInfo"),
+                    ("tarfile", "TarInfo")):
+                self._plain_host_base = True
+                return entry
             if PyClass._solid_base(entry) is not None:
                 return entry
             if any(isinstance(klass.__dict__.get("__reduce__"),
                               types.FunctionType)
                    for klass in entry.__mro__[:-1]):
                 return entry
-            if type(entry) is type and \
-                    _uses_zero_arg_super(entry):
-                self._plain_host_base = True
-                return entry
-            if type(entry) is type and \
-                    entry.__module__ != "typing" and \
-                    not any(isinstance(
-                        value,
-                        (types.FunctionType, classmethod,
-                         staticmethod, property))
-                        for klass in entry.__mro__[:-1]
-                        for value in klass.__dict__.values()):
-                # A plain C base (datetime.tzinfo).  typing
-                # is excluded: Generic/Protocol carry no
-                # Python methods either, and their instances
-                # must not gain a payload.
+            if entry.__module__ == "typing":
+                # Generic/Protocol carry no Python methods
+                # either, and their instances must not gain
+                # a payload.
+                continue
+            if getattr(entry, "__abstractmethods__", None):
+                continue
+            if type(entry) is type or \
+                    type(entry) is type(
+                        collections.abc.Iterable):
                 self._plain_host_base = True
                 return entry
         return None
@@ -11195,6 +11211,24 @@ class PyClass:
         interpreted overrides and super() inside them sees
         a real instance."""
         if self._payload_class is None:
+            # The payload class mirrors the interpreted
+            # subclass's layout where the host base does not
+            # already provide it: a ZipInfo/TarInfo/tzinfo
+            # subclass without __slots__ has a __dict__ and
+            # weak references in CPython, so its payload
+            # gains both slots -- the dict is then the very
+            # dict the instance shares (see _adopt_payload),
+            # so host code reading payload.__dict__ and a
+            # host copy.copy of the payload see the custom
+            # attributes too.
+            slots = ["_pyroboros_owner"]
+            if self.has_dict and \
+                    not getattr(host_base, "__dictoffset__", 0):
+                slots.append("__dict__")
+            if _weakrefable_class(self) and \
+                    not getattr(host_base,
+                                "__weakrefoffset__", 0):
+                slots.append("__weakref__")
             namespace = {
                 "__module__": self.namespace.get(
                     "__module__", "__main__"),
@@ -11211,7 +11245,7 @@ class PyClass:
                 # __dict__, so vars() stays clean; the
                 # resulting instance<->payload cycle is
                 # collectable like any other.
-                "__slots__": ("_pyroboros_owner",),
+                "__slots__": tuple(slots),
                 "__getattribute__":
                     _plain_payload_getattribute,
                 "__getattr__": _plain_payload_getattr,
@@ -12746,10 +12780,39 @@ _PLAIN_PAYLOAD_OWNERS = {}
 _PLAIN_PAYLOAD_CLASSES = {}
 
 
+def _plain_host_slot_names(cls):
+    """The __slots__ names a plain host base itself
+    declares (ZipInfo.filename/..., TarInfo.name/...):
+    state that lives on the payload, not in the
+    interpreted instance's slot_values."""
+    if not cls._plain_host_base or cls._host_base is None:
+        return []
+    names = []
+    for klass in cls._host_base.__mro__:
+        declared = klass.__dict__.get("__slots__")
+        if declared is None:
+            continue
+        if isinstance(declared, str):
+            declared = (declared,)
+        for name in declared:
+            if name not in ("__dict__", "__weakref__") and \
+                    name not in names:
+                names.append(name)
+    return names
+
+
 def _plain_payload_owner(payload):
     try:
-        owner = object.__getattribute__(
-            payload, "_pyroboros_owner")
+        # The slot descriptor directly, for the nested
+        # level (see _plain_payload_getattribute).
+        descriptor = type(payload).__dict__.get(
+            "_pyroboros_owner")
+        if descriptor is not None and \
+                hasattr(descriptor, "__get__"):
+            owner = descriptor.__get__(payload)
+        else:
+            owner = object.__getattribute__(
+                payload, "_pyroboros_owner")
     except AttributeError:
         owner = None
     if owner is not None:
@@ -12792,13 +12855,23 @@ def _wrap_plain_payload(payload):
     adopting a payload host code built through type(self)
     (an EmailMessage subclass's parts, built by
     set_content/add_alternative) -- or None when payload
-    is not one."""
+    is not one.  A payload whose owner slot names an
+    instance carrying a different payload is a clone host
+    code made of it (tarfile's addfile copy.copy()s the
+    TarInfo it is handed and keeps the copy in members):
+    the copy is its own subclass instance in CPython, so
+    a fresh instance adopts it instead of answering the
+    original."""
     if not getattr(type(payload), "_pyroboros_plain_payload",
                    False):
         return None
     owner = _plain_payload_owner(payload)
-    if owner is not None:
+    if owner is not None and owner.host_value is payload:
         return owner
+    if owner is not None:
+        instance = PyInstance(owner.cls)
+        _adopt_payload(instance, payload)
+        return instance
     entry = _PLAIN_PAYLOAD_CLASSES.get(id(type(payload)))
     if entry is None or entry[0]() is not type(payload):
         return None
@@ -12814,8 +12887,14 @@ def _register_plain_payload(instance, payload):
     def cleanup(_ref, key=id(payload)):
         _PLAIN_PAYLOAD_OWNERS.pop(key, None)
     try:
-        object.__setattr__(
-            payload, "_pyroboros_owner", instance)
+        descriptor = type(payload).__dict__.get(
+            "_pyroboros_owner")
+        if descriptor is not None and \
+                hasattr(descriptor, "__set__"):
+            descriptor.__set__(payload, instance)
+        else:
+            object.__setattr__(
+                payload, "_pyroboros_owner", instance)
     except (AttributeError, TypeError):
         pass
     try:
@@ -12841,9 +12920,22 @@ def _plain_payload_defining_entry(cls, name):
 
 
 def _plain_payload_getattribute(payload, name):
-    if name in ("__class__", "__dict__", "__weakref__",
+    if name == "__class__":
+        return type(payload)
+    if name in ("__dict__", "__weakref__",
                 "_pyroboros_plain_payload",
                 "_pyroboros_owner"):
+        # Through the descriptor itself: at the nested
+        # self-hosting level the interpreted
+        # object.__getattribute__ could not answer these
+        # for a payload (host copy.copy of a TarInfo
+        # payload died on __dict__).
+        for klass in type(payload).__mro__:
+            if name in klass.__dict__:
+                raw = klass.__dict__[name]
+                if hasattr(raw, "__get__"):
+                    return raw.__get__(payload)
+                return raw
         return object.__getattribute__(payload, name)
     owner = _plain_payload_owner(payload)
     if owner is None:
@@ -12875,25 +12967,80 @@ def _plain_payload_getattribute(payload, name):
             # to T.failureException keeps the class itself.
             return _host_standin(result)
         return result
-    try:
-        return object.__getattribute__(payload, name)
-    except AttributeError:
-        # A __getattr__ hook or a metaclass attribute on the
-        # interpreted side may still answer.
-        return _host_get_attr(owner, name)
+    # A host-defined attribute (a ZipInfo/TarInfo slot, a
+    # base method or class attribute) or a missing one:
+    # the payload's own lookup answers, and an unset slot
+    # or missing name raises AttributeError, which the
+    # payload class's __getattr__ below then handles the
+    # way CPython would.  Delegating the miss back to the
+    # owner here recursed: _host_get_attr reads a host
+    # slot off the payload, whose __getattribute__ missed
+    # again (copy.copy of a TarInfo subclass instance
+    # died that way on the unset tarfile slot).
+    return object.__getattribute__(payload, name)
 
 
 def _plain_payload_getattr(payload, name):
     owner = _plain_payload_owner(payload)
-    if owner is not None:
-        return _host_get_attr(owner, name)
-    raise AttributeError(name)
+    if owner is None:
+        raise AttributeError(name)
+    hook = owner.cls.find("__getattr__")
+    if hook is not _MISSING:
+        if isinstance(hook, types.FunctionType):
+            # The host base's own __getattr__, bound to the
+            # payload it expects as self.
+            return hook(payload, name)
+        return _host_call(_call_instance_dunder, owner,
+                          hook, (name,))
+    raise AttributeError(
+        "%r object has no attribute %r"
+        % (owner.cls.name, name))
+
+
+def _host_descriptor_for(payload, name):
+    """The data descriptor a plain payload's class or host
+    base defines for name (the owner slot, a ZipInfo/
+    TarInfo slot, a property), or None."""
+    for klass in type(payload).__mro__:
+        if name in klass.__dict__:
+            raw = klass.__dict__[name]
+            if hasattr(raw, "__set__") or \
+                    hasattr(raw, "__delete__"):
+                return raw
+            return None
+    return None
 
 
 def _plain_payload_setattr(payload, name, value):
     owner = _plain_payload_owner(payload)
     if owner is None:
-        object.__setattr__(payload, name, value)
+        descriptor = _host_descriptor_for(payload, name)
+        if descriptor is not None:
+            descriptor.__set__(payload, value)
+        else:
+            object.__setattr__(payload, name, value)
+        return
+    if not isinstance(_plain_payload_defining_entry(
+            owner.cls, "__setattr__"), PyClass) and \
+            isinstance(_plain_payload_defining_entry(
+                owner.cls, name), type):
+        # A host slot or data descriptor of the base
+        # (ZipInfo.filename, TarInfo.size): the value
+        # lives in the payload's slot, where host code
+        # and the interpreted instance both read it.
+        # Delegating to the owner would park it in the
+        # instance __dict__ instead, leaving the slot
+        # unset for the library that owns it.  The
+        # descriptor itself is called, not
+        # object.__setattr__: at the nested self-hosting
+        # level the interpreted object.__setattr__
+        # dispatched back into this very function and
+        # recursed until the stack ran out.
+        descriptor = _host_descriptor_for(payload, name)
+        if descriptor is not None:
+            descriptor.__set__(payload, value)
+        else:
+            object.__setattr__(payload, name, value)
         return
     # Through the interpreted instance, so a __setattr__
     # hook, property or data descriptor on the subclass
@@ -12905,7 +13052,21 @@ def _plain_payload_setattr(payload, name, value):
 def _plain_payload_delattr(payload, name):
     owner = _plain_payload_owner(payload)
     if owner is None:
-        object.__delattr__(payload, name)
+        descriptor = _host_descriptor_for(payload, name)
+        if descriptor is not None:
+            descriptor.__delete__(payload)
+        else:
+            object.__delattr__(payload, name)
+        return
+    if not isinstance(_plain_payload_defining_entry(
+            owner.cls, "__delattr__"), PyClass) and \
+            isinstance(_plain_payload_defining_entry(
+                owner.cls, name), type):
+        descriptor = _host_descriptor_for(payload, name)
+        if descriptor is not None:
+            descriptor.__delete__(payload)
+        else:
+            object.__delattr__(payload, name)
         return
     owner.__delattr__(name)
 
@@ -13791,7 +13952,8 @@ def _host_get_attr(instance, name):
         # descriptor rejects the wrapper, so read it off
         # the payload, as interpreter attribute access does.
         try:
-            return getattr(instance.host_value, name)
+            return object.__getattribute__(
+                instance.host_value, name)
         except AttributeError:
             raise AttributeError(
                 "%r object has no attribute %r"
@@ -13858,7 +14020,12 @@ def _host_get_attr(instance, name):
     if payload is not _MISSING and cls._host_base is not None:
         for owner in cls._host_base.__mro__:
             if name in owner.__dict__:
-                return getattr(payload, name)
+                # object.__getattribute__, not getattr: a
+                # plain payload's __getattribute__ delegates
+                # back here, and an unset host slot
+                # (TarInfo.tarfile before addfile) recursed
+                # instead of raising AttributeError.
+                return object.__getattribute__(payload, name)
     interp = _find_interp(cls)
     if interp is not None:
         special = interp._object_special(name)
@@ -20440,6 +20607,39 @@ class Interpreter:
             self.error("TypeError: 'weakref.ProxyType' object "
                        "is not callable", node)
         if callable(func):
+            if func is sys.intern:
+                # sys.intern takes an exact str only: a str
+                # subclass instance is "can't intern S" in
+                # CPython, where the payload unwrapping
+                # below handed the host function the plain
+                # payload and interned it happily.  Validate
+                # here, naming the interpreted class; a
+                # plain host str interns as itself.
+                if kwargs:
+                    self.error(
+                        "TypeError: sys.intern() takes no "
+                        "keyword arguments", node)
+                if len(args) != 1:
+                    self.error(
+                        "TypeError: sys.intern() takes exactly "
+                        "one argument (%d given)" % len(args),
+                        node)
+                value = args[0]
+                if isinstance(value, PyInstance):
+                    if isinstance(value.host_value, str):
+                        self.error(
+                            "TypeError: can't intern %s"
+                            % value.cls.name, node)
+                    self.error(
+                        "TypeError: intern() argument must be "
+                        "str, not %s" % value.cls.name, node)
+                if isinstance(value, (PyClass, PyFunction,
+                                      PyModule)):
+                    self.error(
+                        "TypeError: intern() argument must be "
+                        "str, not %s"
+                        % self._type_name(value), node)
+                return sys.intern(value)
             if isinstance(func, type) and \
                     type(func).__name__ == "EnumType" and \
                     type(func).__module__ == "enum" and \
@@ -20549,7 +20749,7 @@ class Interpreter:
                                         func)
             try:
                 result = func(*args, **kwargs)
-            except (TypeError, KeyError) as exc:
+            except (TypeError, KeyError, AttributeError) as exc:
                 # A bound host method (date.strftime(MyStr),
                 # 'a,b'.split(MyStr), Formatter().format(
                 # MyStr), PurePath.match(MyStr)) type-checks
@@ -20572,6 +20772,21 @@ class Interpreter:
                 # (os.environ.update({MyStr: MyStr})).  A
                 # genuine KeyError surfaces as first raised,
                 # with the subclass instance as its key.
+                # AttributeError retries too: a bound method
+                # that isinstance-checks its argument and
+                # takes the other branch for the wrapper
+                # (ZipFile.writestr treating a ZipInfo
+                # subclass instance as an arcname and looking
+                # for .find, TarFile.addfile copy.copy()ing
+                # the wrapper and dying on __dict__) fails
+                # with AttributeError where CPython's
+                # subclass instance sails through; the retry
+                # hands it the payload, whose attribute
+                # access delegates back to the subclass
+                # overrides.  A genuine AttributeError -- the
+                # retry missing the same attribute on the
+                # payload -- surfaces as first raised, naming
+                # the subclass.
                 payload_args = [
                     arg for arg in list(args) +
                     list(kwargs.values())
@@ -20615,6 +20830,14 @@ class Interpreter:
                         # The retry missed too: the first
                         # KeyError is CPython's, keyed by the
                         # subclass instance itself.
+                        retry_exc = exc
+                    elif isinstance(exc, AttributeError) and \
+                            isinstance(retry_exc,
+                                       AttributeError):
+                        # The retry missed the attribute on
+                        # the payload too: the first
+                        # AttributeError is CPython's, naming
+                        # the subclass instance.
                         retry_exc = exc
                     elif isinstance(retry_exc, KeyError) and \
                             len(args) == 1 and \
@@ -20660,7 +20883,9 @@ class Interpreter:
                 if profile_record is not None:
                     self._profile_event(profile_record,
                                         "c_return", func)
-                return result
+                wrapped_result = _wrap_plain_payload(result)
+                return wrapped_result \
+                    if wrapped_result is not None else result
             except BaseException as exc:
                 if profile_record is not None:
                     self._profile_event(profile_record,
@@ -20695,7 +20920,14 @@ class Interpreter:
             if profile_record is not None:
                 self._profile_event(profile_record, "c_return",
                                     func)
-            return result
+            # A host call answering a plain host base's
+            # payload (a library handing back the
+            # interpolation/formatter/info object it was
+            # given, or one it built through type(self))
+            # answers the interpreted instance it is.
+            wrapped_result = _wrap_plain_payload(result)
+            return wrapped_result \
+                if wrapped_result is not None else result
         self.error("TypeError: %r object is not callable"
                    % _operand_name(func), node)
 
@@ -22460,6 +22692,25 @@ class Interpreter:
         for name in obj.cls.all_slots():
             if name in obj.slot_values:
                 slot_state[name] = obj.slot_values[name]
+        if obj.cls._plain_host_base and \
+                obj.host_value is not _MISSING:
+            # The plain host base's own __slots__ state
+            # (ZipInfo.filename/date_time/..., TarInfo.name/
+            # size/...) lives on the payload, not in
+            # slot_values: without it a copy/pickle rebuilt
+            # an instance whose slots were never set, and
+            # reading .filename raised AttributeError where
+            # CPython's copy keeps it.  The payload class's
+            # owner slot is bookkeeping, never state.
+            for name in _plain_host_slot_names(obj.cls):
+                if name in slot_state:
+                    continue
+                try:
+                    slot_state[name] = \
+                        object.__getattribute__(
+                            obj.host_value, name)
+                except AttributeError:
+                    pass
         if dict_state is not None and slot_state:
             return (dict_state, slot_state)
         if slot_state:
@@ -22501,6 +22752,18 @@ class Interpreter:
                     for arg in result[1])
                 result = (func, args) + tuple(result[2:])
             return result
+        if protocol < 2 and (cls.all_slots() or
+                             _plain_host_slot_names(cls)) and \
+                cls.find("__getstate__") is _MISSING and \
+                not _is_exception_value(obj) and \
+                not _is_group_value(obj):
+            # copyreg._reduce_ex: a slots class (the
+            # interpreted class's own slots, or a plain
+            # host base's like ZipInfo's) without
+            # __getstate__ cannot pickle below protocol 2.
+            raise _Raise(TypeError(
+                "a class that defines __slots__ without "
+                "defining __getstate__ cannot be pickled"))
         getstate = cls.find("__getstate__")
         if getstate is not _MISSING:
             state = self.call_value(
@@ -23429,7 +23692,13 @@ class Interpreter:
         original = _standin_original(value)
         if original is not None:
             return original
-        return value
+        # A host object holding a plain host base's
+        # payload (ConfigParser._interpolation, a
+        # datetime's tzinfo, a handler's formatter)
+        # answers the interpreted instance it is, so
+        # identity and type() match CPython.
+        wrapped = _wrap_plain_payload(value)
+        return wrapped if wrapped is not None else value
 
     def _ascii_value(self, value):
         text = self.to_repr(value)
@@ -32369,9 +32638,13 @@ class Interpreter:
                             % (obj.cls.name, repr_obj(obj))))
                     return call_any(
                         interp.bind_maybe(reduce_method, obj), [])
-                if proto < 2 and obj.cls.all_slots() and \
+                if proto < 2 and (obj.cls.all_slots() or
+                                  _plain_host_slot_names(
+                                      obj.cls)) and \
                         obj.cls.find("__getstate__") is _MISSING \
-                        and obj.cls.find("__reduce__") is _MISSING:
+                        and obj.cls.find("__reduce__") is _MISSING \
+                        and not _is_exception_value(obj) \
+                        and not _is_group_value(obj):
                     raise _Raise(TypeError(
                         "a class that defines __slots__ without "
                         "defining __getstate__ cannot be pickled"))

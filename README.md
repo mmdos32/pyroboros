@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.57.0
+## What works in v0.58.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1165,6 +1165,42 @@ python3 pyroboros.py examples/demo.py
   Pyroboros itself for this (the rest of both modules
   keeps its host identity)
 
+- Plain host base classes handed back to their library
+  like CPython: subclassing a plain Python library class
+  (`configparser.BasicInterpolation`/
+  `ExtendedInterpolation`/`Interpolation`,
+  `argparse.ArgumentParser`/`Action`, `logging.Handler`/
+  `Formatter`, `string.Template`, `ast.NodeVisitor`,
+  `csv.Dialect`, `collections.UserDict`/`UserList`/
+  `UserString`, ...) carries a real host-subclass payload
+  whose attribute access delegates to the interpreted
+  subclass, so library code that type-checks its argument
+  (`ConfigParser(interpolation=...)` must be an
+  `Interpolation` instance) accepts it and overrides
+  (`before_get`/`before_set`, `emit`, `format`, a custom
+  action's `__call__`, `visit_Name`) dispatch from host
+  code, with `super()` calls, `__getattr__` and properties
+  honoured and identity preserved where the library hands
+  the object back (`cfg._interpolation is mine`,
+  `handler.formatter is fmt`).  `zipfile.ZipInfo` and
+  `tarfile.TarInfo` subclasses work the same way, slot
+  state and all: `ZipFile.writestr(info, data)` and
+  `TarFile.addfile(info, fileobj)` accept them (the
+  library's mutations land on the instance), custom
+  attributes live in a real `__dict__` (a `__slots__ = ()`
+  subclass has none, like CPython), and `copy`/`deepcopy`/
+  pickle keep filename/name, size, comment and custom
+  attributes, with protocols 0/1 raising CPython's
+  slots-without-`__getstate__` `TypeError`.  A bound host
+  method that isinstance-checks its argument and takes
+  the wrong branch for a subclass instance now retries
+  with the payload on `AttributeError` too, surfacing the
+  original error when the attribute is genuinely missing.
+  `sys.intern` takes an exact `str` only: a `str` subclass
+  instance is `TypeError: can't intern S`, other types
+  name their class, and arity/keyword errors match
+  CPython
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1215,7 +1251,12 @@ python3 pyroboros.py examples/demo.py
   an interpreted `tzinfo` and `sqlite3` adapter
   registration do not work yet, though buffer/`__bytes__`,
   `print` pieces, unraisable reporting and subclass
-  parameter binding do).
+  parameter binding do; likewise at the nested level a
+  `configparser` interpolation override is not dispatched
+  and `TarFile.addfile` with a `TarInfo` subclass instance
+  fails, though `ZipFile.writestr`, `copy`/pickle of
+  `ZipInfo`/`TarInfo` subclasses and `sys.intern`'s
+  exact-`str` rule work there).
   PEP 695 type parameters/aliases are implemented in Pyroboros
   itself (the host `typing` objects evaluate eagerly);
   `isinstance` and `typing.get_origin`/`get_args` recognise
@@ -1224,7 +1265,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-583 differential tests: every snippet must print exactly what CPython
+589 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 
