@@ -56,7 +56,7 @@ python3 pyroboros.py                # REPL
 python3 pyroboros.py examples/demo.py
 ```
 
-## What works in v0.59.0
+## What works in v0.60.0
 
 - Numbers (int/float/complex, hex/oct/bin, underscores), strings,
   f-strings, bytes, lists, tuples, dicts, sets
@@ -1238,6 +1238,27 @@ python3 pyroboros.py examples/demo.py
   and the literal constants the body itself loads, in
   first-use order.
 
+- `sys.monitoring` (PEP 669) is implemented in Pyroboros
+  itself (the host module reported the interpreter's own
+  internals and never the interpreted program): tool ids
+  0-5 with `use_tool_id`/`free_tool_id`/`get_tool`,
+  `register_callback` (returns the previous callback),
+  global and per-code-object local events, `DISABLE`
+  (per location, until `restart_events()`), `MISSING`,
+  and every event -- `PY_START`/`PY_RESUME`/`PY_RETURN`/
+  `PY_YIELD`/`PY_UNWIND`/`PY_THROW`, `CALL` with
+  `C_RETURN`/`C_RAISE` for host and builtin callables,
+  `LINE`, `RAISE`/`EXCEPTION_HANDLED`/`RERAISE`,
+  `STOP_ITERATION`, and `INSTRUCTION`/`JUMP`/`BRANCH`
+  on the bytecode VM -- for module, class-body,
+  function, genexp, generator, coroutine and async
+  generator frames, on both the tree-walker and the VM.
+  Callbacks are never monitored themselves, several
+  tools can watch at once, and with no tool enabled the
+  cost is one mask test at each hook point.  Offsets are
+  Pyroboros instruction indices (line numbers on the
+  tree-walker), not CPython bytecode offsets.
+
 ## Honest limitations
 
 - **Speed**: still much slower than CPython. The bytecode VM
@@ -1305,7 +1326,7 @@ python3 pyroboros.py examples/demo.py
 
 ## Tests
 
-595 differential tests: every snippet must print exactly what CPython
+603 differential tests: every snippet must print exactly what CPython
 prints, plus traceback tests and a self-hosting test (Pyroboros
 running Pyroboros).
 

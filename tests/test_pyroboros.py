@@ -13075,6 +13075,323 @@ out = io.StringIO()
 dis.dis(sys.modules['__main__'], file=out)
 print('Disassembly of outer:' in out.getvalue())
 """,
+    # monitoring tool lifecycle, validation, register_callback (v0.60)
+    """
+import sys
+m = sys.monitoring
+E = m.events
+print(m.DEBUGGER_ID, m.COVERAGE_ID, m.PROFILER_ID, m.OPTIMIZER_ID)
+print(E.PY_START, E.CALL, E.LINE, E.C_RAISE, E.NO_EVENTS)
+print(m.DISABLE is m.MISSING)
+def t(fn):
+    try:
+        print(repr(fn()))
+    except BaseException as e:
+        print(type(e).__name__, str(e))
+t(lambda: m.use_tool_id(6, 'x'))
+t(lambda: m.use_tool_id(3, 123))
+t(lambda: m.set_events(3, E.PY_START))
+print(m.get_events(3), m.get_tool(3), m.free_tool_id(3))
+m.use_tool_id(3, 'tool')
+t(lambda: m.use_tool_id(3, 'again'))
+t(lambda: m.set_events(3, E.C_RETURN))
+t(lambda: m.set_events(3, 1 << 30))
+t(lambda: m.register_callback(3, E.PY_START | E.PY_RETURN, None))
+def cb(code, offset):
+    pass
+print(m.register_callback(3, E.PY_START, cb))
+print(m.register_callback(3, E.PY_START, None) is cb)
+print(m.register_callback(3, E.PY_START, None))
+m.set_events(3, E.PY_START)
+print(m.get_events(3), m._all_events())
+m.free_tool_id(3)
+print(m.get_tool(3), m.get_events(3))
+m.use_tool_id(3, 'again')
+m.set_events(3, 0)
+m.free_tool_id(3)
+from sys import monitoring
+print(monitoring is m)
+""",
+    # monitoring PY_START/LINE/CALL/C_RETURN/PY_RETURN sequence (v0.60)
+    """
+import sys
+m = sys.monitoring
+E = m.events
+log = []
+def g(x):
+    return x + 1
+def f():
+    a = g(1)
+    b = len([1, 2])
+    return a + b
+m.use_tool_id(3, 't')
+for name in ['PY_START', 'PY_RETURN', 'LINE', 'CALL', 'C_RETURN', 'C_RAISE']:
+    def cb(code, offset, *rest, name=name):
+        if code.co_name in ('f', 'g'):
+            log.append((name, code.co_name,
+                        [getattr(r, '__name__', type(r).__name__)
+                         for r in rest]))
+    m.register_callback(3, getattr(E, name), cb)
+m.set_events(3, E.PY_START | E.PY_RETURN | E.LINE | E.CALL
+             | E.C_RETURN | E.C_RAISE)
+print(f())
+m.set_events(3, 0)
+m.free_tool_id(3)
+for entry in log:
+    print(entry)
+""",
+    # monitoring generator yield/resume/throw, yield-from (v0.60)
+    """
+import sys
+m = sys.monitoring
+E = m.events
+log = []
+def gen():
+    yield 1
+    try:
+        yield 2
+    except KeyError:
+        yield 3
+    return 9
+def sub():
+    yield 10
+    return 5
+def outer():
+    r = yield from sub()
+    yield r
+m.use_tool_id(3, 't')
+for name in ['PY_START', 'PY_RESUME', 'PY_YIELD', 'PY_RETURN',
+             'PY_THROW', 'PY_UNWIND', 'RAISE',
+             'EXCEPTION_HANDLED', 'STOP_ITERATION']:
+    def cb(code, offset, *rest, name=name):
+        if code.co_name in ('gen', 'sub', 'outer'):
+            log.append((name, code.co_name,
+                        [type(r).__name__ for r in rest]))
+    m.register_callback(3, getattr(E, name), cb)
+m.set_events(3, E.PY_START | E.PY_RESUME | E.PY_YIELD
+             | E.PY_RETURN | E.PY_THROW | E.PY_UNWIND | E.RAISE
+             | E.EXCEPTION_HANDLED | E.STOP_ITERATION)
+it = gen()
+print(next(it), next(it), it.throw(KeyError))
+try:
+    next(it)
+except StopIteration as e:
+    print('stop', e.value)
+print(list(outer()))
+m.set_events(3, 0)
+m.free_tool_id(3)
+for entry in log:
+    print(entry)
+""",
+    # monitoring raise/handled/unwind/reraise (v0.60)
+    """
+import sys
+m = sys.monitoring
+E = m.events
+log = []
+def boom():
+    raise ValueError('x')
+def catcher():
+    try:
+        boom()
+    except ValueError:
+        return 'caught'
+def reraise_fn():
+    try:
+        raise KeyError()
+    except KeyError:
+        raise
+m.use_tool_id(3, 't')
+for name in ['PY_START', 'PY_RETURN', 'PY_UNWIND', 'RAISE',
+             'EXCEPTION_HANDLED', 'RERAISE']:
+    def cb(code, offset, *rest, name=name):
+        if code.co_name in ('boom', 'catcher', 'reraise_fn'):
+            log.append((name, code.co_name,
+                        [type(r).__name__ for r in rest]))
+    m.register_callback(3, getattr(E, name), cb)
+m.set_events(3, E.PY_START | E.PY_RETURN | E.PY_UNWIND
+             | E.RAISE | E.EXCEPTION_HANDLED | E.RERAISE)
+print(catcher())
+try:
+    reraise_fn()
+except KeyError:
+    print('reraised')
+m.set_events(3, 0)
+m.free_tool_id(3)
+for entry in log:
+    print(entry)
+""",
+    # monitoring local events, multiple tools, DISABLE, callback exception (v0.60)
+    """
+import sys
+m = sys.monitoring
+E = m.events
+log = []
+def f():
+    return len([1])
+def g():
+    return 2
+m.use_tool_id(3, 't3')
+m.use_tool_id(4, 't4')
+m.register_callback(3, E.PY_START,
+    lambda c, o: log.append(('t3', c.co_name))
+    if c.co_name in ('f', 'g') else None)
+m.register_callback(3, E.CALL,
+    lambda c, o, fn, a: log.append(('t3call', c.co_name))
+    if c.co_name in ('f', 'g') else None)
+m.register_callback(3, E.C_RETURN,
+    lambda c, o, fn, a: log.append(('t3cret', c.co_name))
+    if c.co_name in ('f', 'g') else None)
+m.register_callback(4, E.PY_START,
+    lambda c, o: log.append(('t4', c.co_name))
+    if c.co_name in ('f', 'g') else None)
+m.set_events(4, E.PY_START)
+m.set_local_events(3, f.__code__, E.PY_START | E.CALL)
+print(f(), g(), m.get_local_events(3, f.__code__),
+      m.get_local_events(3, g.__code__))
+m.set_local_events(3, f.__code__, 0)
+m.set_events(4, 0)
+m.free_tool_id(4)
+print(log)
+log.clear()
+cnt = [0]
+def dis(code, offset):
+    if code.co_name in ('f', 'g'):
+        cnt[0] += 1
+        return m.DISABLE
+m.register_callback(3, E.PY_START, dis)
+m.set_events(3, E.PY_START)
+f(); f(); g(); g()
+print('disabled count', cnt[0])
+m.set_events(3, 0)
+m.set_events(3, E.PY_START)
+f()
+print('after reset', cnt[0])
+m.restart_events()
+f(); g()
+print('after restart', cnt[0])
+def bad(code, offset):
+    if code.co_name == 'f':
+        raise RuntimeError('cb boom')
+m.register_callback(3, E.PY_START, bad)
+try:
+    f()
+except RuntimeError as e:
+    print('callback exc', e, m.get_events(3))
+m.set_events(3, 0)
+m.free_tool_id(3)
+""",
+    # monitoring CALL classification, MISSING, C_RAISE (v0.60)
+    """
+import sys, functools
+m = sys.monitoring
+E = m.events
+log = []
+class C:
+    def __init__(self):
+        pass
+    def meth(self):
+        return 1
+    def __call__(self):
+        return 2
+def inner():
+    return 3
+def caller():
+    c = C()
+    a = c.meth()
+    b = c()
+    d = functools.partial(inner)()
+    try:
+        len(1)
+    except TypeError:
+        pass
+    return a + b + d
+m.use_tool_id(3, 't')
+for name in ['CALL', 'C_RETURN', 'C_RAISE', 'PY_START']:
+    def cb(code, offset, *rest, name=name):
+        if code.co_name == 'caller':
+            log.append((name,
+                        getattr(rest[0], '__name__',
+                                type(rest[0]).__name__),
+                        rest[1] is m.MISSING))
+    m.register_callback(3, getattr(E, name), cb)
+m.set_events(3, E.CALL | E.C_RETURN | E.C_RAISE)
+print(caller())
+m.set_events(3, 0)
+m.free_tool_id(3)
+for entry in log:
+    print(entry)
+""",
+    # monitoring coroutine/async-generator events (v0.60)
+    """
+import sys, asyncio
+m = sys.monitoring
+E = m.events
+log = []
+async def other():
+    return 7
+async def coro():
+    r = await other()
+    return r + 1
+async def agen():
+    yield 1
+    yield 2
+m.use_tool_id(3, 't')
+for name in ['PY_START', 'PY_RESUME', 'PY_YIELD', 'PY_RETURN',
+             'STOP_ITERATION']:
+    def cb(code, offset, *rest, name=name):
+        if code.co_name in ('coro', 'other', 'agen'):
+            log.append((name, code.co_name))
+    m.register_callback(3, getattr(E, name), cb)
+m.set_events(3, E.PY_START | E.PY_RESUME | E.PY_YIELD
+             | E.PY_RETURN | E.STOP_ITERATION)
+co = coro()
+try:
+    co.send(None)
+except StopIteration as e:
+    print('coro', e.value)
+async def drain():
+    out = []
+    async for x in agen():
+        out.append(x)
+    return out
+print(asyncio.run(drain()))
+m.set_events(3, 0)
+m.free_tool_id(3)
+for entry in log:
+    print(entry)
+""",
+    # monitoring INSTRUCTION/JUMP/BRANCH local events (v0.60)
+    """
+import sys
+m = sys.monitoring
+E = m.events
+seen = []
+def loop_fn(x):
+    s = 0
+    for i in range(3):
+        if i == x:
+            continue
+        s += i
+    while s < 10:
+        s += 1
+        break
+    return s
+m.use_tool_id(3, 't')
+for name in ['INSTRUCTION', 'JUMP', 'BRANCH']:
+    def cb(code, offset, *rest, name=name):
+        if code.co_name == 'loop_fn':
+            seen.append((name, type(offset).__name__,
+                         tuple(type(r).__name__ for r in rest)))
+    m.register_callback(3, getattr(E, name), cb)
+m.set_local_events(3, loop_fn.__code__,
+                   E.INSTRUCTION | E.JUMP | E.BRANCH)
+print(loop_fn(1))
+m.set_local_events(3, loop_fn.__code__, 0)
+m.free_tool_id(3)
+print(sorted(set(seen)))
+print(len(seen) > 5)
+""",
 ]
 
 
